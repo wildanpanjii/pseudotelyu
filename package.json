@@ -26,7 +26,21 @@
         ],
         "extensions": [
           ".alg"
-        ]
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "telu-pseudo",
+        "scopeName": "source.telu-pseudo",
+        "path": "./syntaxes/telu-pseudo.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "telu-pseudo",
+        "path": "./snippets/telu-pseudo.json"
       }
     ],
     "commands": [
