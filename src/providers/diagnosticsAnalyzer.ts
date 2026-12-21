@@ -22,17 +22,31 @@ interface OpenBlock {
 const OPENER_TO_PAIR = new Map(BLOCK_PAIRS.map((p) => [p.open, p]));
 const CLOSER_TO_PAIR = new Map(BLOCK_PAIRS.map((p) => [p.close, p]));
 
+interface UnclosedComment {
+	readonly line: number;
+	readonly col: number;
+	readonly kind: '{' | '/*';
+}
+
+interface MaskResult {
+	readonly lines: string[];
+	readonly unclosedComments: UnclosedComment[];
+}
+
 /**
  * Replaces comments (`{...}`, `/*...*\/`, `//...`) and string/char literals with spaces
- * while keeping exact line breaks and column offsets intact.
+ * while keeping exact line breaks and column offsets intact, and records unclosed block comments.
  */
-function maskCommentsAndStrings(text: string): string[] {
+function maskCommentsAndStrings(text: string): MaskResult {
 	const chars = text.split('');
 	let i = 0;
+	let line = 0;
+	let col = 0;
 	let inCurly = false;
 	let inBlock = false;
 	let inLine = false;
 	let quote: '"' | "'" | null = null;
+	let commentOpen: UnclosedComment | null = null;
 
 	while (i < chars.length) {
 		const ch = chars[i];
@@ -41,6 +55,8 @@ function maskCommentsAndStrings(text: string): string[] {
 		if (ch === '\n') {
 			inLine = false;
 			quote = null;
+			line++;
+			col = 0;
 			i++;
 			continue;
 		}
@@ -52,14 +68,17 @@ function maskCommentsAndStrings(text: string): string[] {
 		if (inLine) {
 			chars[i] = ' ';
 			i++;
+			col++;
 			continue;
 		}
 		if (inCurly) {
 			chars[i] = ' ';
 			if (ch === '}') {
 				inCurly = false;
+				commentOpen = null;
 			}
 			i++;
+			col++;
 			continue;
 		}
 		if (inBlock) {
@@ -67,10 +86,13 @@ function maskCommentsAndStrings(text: string): string[] {
 			if (ch === '*' && next === '/') {
 				chars[i + 1] = ' ';
 				inBlock = false;
+				commentOpen = null;
 				i += 2;
+				col += 2;
 				continue;
 			}
 			i++;
+			col++;
 			continue;
 		}
 		if (quote) {
@@ -78,12 +100,14 @@ function maskCommentsAndStrings(text: string): string[] {
 			if (ch === '\\' && next && next !== '\n') {
 				chars[i + 1] = ' ';
 				i += 2;
+				col += 2;
 				continue;
 			}
 			if (ch === quote) {
 				quote = null;
 			}
 			i++;
+			col++;
 			continue;
 		}
 
@@ -92,32 +116,42 @@ function maskCommentsAndStrings(text: string): string[] {
 			chars[i] = ' ';
 			chars[i + 1] = ' ';
 			i += 2;
+			col += 2;
 			continue;
 		}
 		if (ch === '/' && next === '*') {
 			inBlock = true;
+			commentOpen = { line, col, kind: '/*' };
 			chars[i] = ' ';
 			chars[i + 1] = ' ';
 			i += 2;
+			col += 2;
 			continue;
 		}
 		if (ch === '{') {
 			inCurly = true;
+			commentOpen = { line, col, kind: '{' };
 			chars[i] = ' ';
 			i++;
+			col++;
 			continue;
 		}
 		if (ch === '"' || ch === "'") {
 			quote = ch;
 			chars[i] = ' ';
 			i++;
+			col++;
 			continue;
 		}
 
 		i++;
+		col++;
 	}
 
-	return chars.join('').split(/\r?\n/);
+	return {
+		lines: chars.join('').split(/\r?\n/),
+		unclosedComments: commentOpen ? [commentOpen] : [],
+	};
 }
 
 /** Extracts parameter identifiers from a procedure/function header parameter list */
@@ -141,12 +175,32 @@ function extractParamNames(paramList: string): string[] {
 	return names;
 }
 
+/** Returns true if a trimmed line looks like an algorithmic instruction rather than a kamus declaration */
+function looksLikeInstruction(trimmed: string): boolean {
+	return (
+		/^(if|else|while|for|repeat|until|return)\b/i.test(trimmed) ||
+		/^[A-Za-z_]\w*\s*\(/.test(trimmed) ||
+		/(?:<-|←|=)/.test(trimmed)
+	);
+}
+
 /**
  * Pure linter analyzer for Tel-U pseudocode documents (no VS Code host dependency).
  */
 export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict'): LintIssue[] {
 	const issues: LintIssue[] = [];
-	const maskedLines = maskCommentsAndStrings(text);
+	const { lines: maskedLines, unclosedComments } = maskCommentsAndStrings(text);
+	for (const uc of unclosedComments) {
+		const expected = uc.kind === '{' ? '}' : '*/';
+		issues.push({
+			line: uc.line,
+			startCol: uc.col,
+			endCol: uc.col + uc.kind.length,
+			message: `Komentar '${uc.kind}' belum ditutup dengan '${expected}' sehingga sisa berkas terabaikan.`,
+			severity: mode === 'strict' ? 'error' : 'warning',
+			code: 'unclosed-comment',
+		});
+	}
 	const blockStack: OpenBlock[] = [];
 
 	const globalDeclared = new Set<string>();
@@ -296,19 +350,31 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 				if (parsedDeclaration) {
 					continue;
 				}
-				// Instruction inside `kamus` because `algoritma` header was omitted
-				if (currentUnit !== 'none' && !sawAlgoritmaInUnit && !reportedMissingAlgoritma) {
+				// Only switch out of `kamus` if the line is an actual instruction, not a typo like `x integer`
+				if (looksLikeInstruction(trimmed)) {
+					if (currentUnit !== 'none' && !sawAlgoritmaInUnit && !reportedMissingAlgoritma) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: rawLine.length,
+							message: `Instruksi ditulis tanpa didahului blok 'algoritma' di dalam '${currentUnit}'.`,
+							severity: 'error',
+							code: 'missing-algoritma',
+						});
+						reportedMissingAlgoritma = true;
+						currentSection = 'algoritma';
+					} else {
+						continue;
+					}
+				} else {
 					issues.push({
 						line: lineIdx,
 						startCol: firstCol,
 						endCol: rawLine.length,
-						message: `Instruksi ditulis tanpa didahului blok 'algoritma' di dalam '${currentUnit}'.`,
-						severity: 'error',
-						code: 'missing-algoritma',
+						message: "Format deklarasi di 'kamus' harus 'nama : tipe' (kurang tanda ':').",
+						severity: mode === 'strict' ? 'error' : 'warning',
+						code: 'invalid-declaration',
 					});
-					reportedMissingAlgoritma = true;
-					currentSection = 'algoritma';
-				} else {
 					continue;
 				}
 			}

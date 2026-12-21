@@ -161,6 +161,65 @@ runTest('diagnostics QA fixes: missing then, do, unexpected else, and missing al
 	);
 });
 
+runTest('diagnostics QA round 2: typo in kamus & unclosed comment in relaxed mode', () => {
+	const typoInKamus = [
+		'program UjiKamus',
+		'kamus',
+		'    x integer',
+		'    y : integer',
+		'algoritma',
+		'    y <- 1',
+		'endprogram',
+	].join('\n');
+
+	const kamusIssues = analyzeTeluDocument(typoInKamus, 'strict');
+	const kamusCodes = kamusIssues.map((i) => i.code);
+	assert.ok(kamusCodes.includes('invalid-declaration'), 'should flag missing colon in kamus');
+	assert.ok(!kamusCodes.includes('missing-algoritma'), 'must NOT falsely flag missing-algoritma');
+	assert.ok(!kamusCodes.includes('undeclared-variable'), 'y must remain recognized as declared');
+
+	const unclosedComment = [
+		'program Komentar',
+		'kamus',
+		'    { komentar lupa ditutup',
+		'    x : integer',
+		'algoritma',
+		'    x <- 1',
+		'endprogram',
+	].join('\n');
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		const issues = analyzeTeluDocument(unclosedComment, mode);
+		assert.ok(
+			issues.some((i) => i.code === 'unclosed-comment'),
+			`${mode}: should flag unclosed '{' comment`
+		);
+	}
+});
+
+runTest('converter QA round 2: char output prints rune as string & inline if converts', () => {
+	const src = [
+		'program UjiCharDanInlineIf',
+		'kamus',
+		'    c : char',
+		'    x : integer',
+		'algoritma',
+		"    c <- '='",
+		'    x <- 5',
+		'    if x > 0 then x <- 2 endif',
+		'    if x == 2 then output(c) else output("no") endif',
+		'endprogram',
+	].join('\n');
+
+	const go = convertPseudocodeToGo(src);
+	assert.ok(go.includes('fmt.Println(string(c))'), 'char var in output() must wrap with string()');
+	assert.ok(go.includes('if x > 0 {\n\t\tx = 2\n\t}'), 'inline if ... then ... endif must convert');
+	assert.ok(
+		go.includes('if x == 2 {\n\t\tfmt.Println(string(c))\n\t} else {\n\t\tfmt.Println("no")\n\t}'),
+		'inline if ... then ... else ... endif must convert'
+	);
+});
+
 runTest('converter: converts 01_konversi_suhu.alg cleanly', () => {
 	const src = fs.readFileSync(path.join(examplesDir, '01_konversi_suhu.alg'), 'utf8');
 	const go = convertPseudocodeToGo(src);

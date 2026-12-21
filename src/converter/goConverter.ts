@@ -350,7 +350,96 @@ export function convertPseudocodeToGo(source: string): string {
 	let inBlockComment = false;
 	let indentLevel = 0;
 	let activePointerParams = new Set<string>();
+	const globalCharVars = new Set<string>();
+	let scopeCharVars = new Set<string>();
+	const charAliasTypes = new Set<string>();
 	let currentStructLines: string[] = [];
+
+	const isCharTeluType = (rawType: string): boolean => {
+		const normalized = rawType.trim().toLowerCase();
+		return normalized === 'char' || charAliasTypes.has(normalized);
+	};
+
+	const formatOutputArg = (arg: string): string => {
+		const converted = applyPointerDereference(convertExpressionToGo(arg), activePointerParams);
+		const trimmedArg = arg.trim();
+		const isCharLiteral = /^'(?:\\.|[^'\\])'$/.test(trimmedArg);
+		const isCharVar = /^[A-Za-z_]\w*$/.test(trimmedArg) && scopeCharVars.has(trimmedArg);
+		if (isCharLiteral || isCharVar) {
+			return `string(${converted})`;
+		}
+		return converted;
+	};
+
+	/** Converts a single simple statement (assignment, I/O, return, call, or TODO fallback) */
+	const emitSimpleStatement = (stmt: string): void => {
+		const inputMatch = /^(?:input|read|scan)\s*\((.*)\)$/i.exec(stmt);
+		if (inputMatch) {
+			usesFmt = true;
+			const args = splitTopLevelArgs(inputMatch[1]).map((arg) =>
+				activePointerParams.has(arg) ? arg : `&${arg}`
+			);
+			emitLine(`${indent()}fmt.Scan(${args.join(', ')})`);
+			return;
+		}
+
+		const outputMatch = /^(?:output|write|print)\s*\((.*)\)$/i.exec(stmt);
+		if (outputMatch) {
+			usesFmt = true;
+			const args = splitTopLevelArgs(outputMatch[1]).map(formatOutputArg);
+			emitLine(`${indent()}fmt.Println(${args.join(', ')})`);
+			return;
+		}
+
+		const returnMatch = /^return(?:\s+(.*))?$/i.exec(stmt);
+		if (returnMatch) {
+			if (returnMatch[1]) {
+				const val = applyPointerDereference(
+					convertExpressionToGo(returnMatch[1]),
+					activePointerParams
+				);
+				emitLine(`${indent()}return ${val}`);
+			} else {
+				emitLine(`${indent()}return`);
+			}
+			return;
+		}
+
+		const assignMatch =
+			/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*(?:\[[^\]]*\])*)*)\s*(?:<-|←|(?<![=!<>])=(?!=))\s*(.+)$/.exec(
+				stmt
+			);
+		if (assignMatch) {
+			const lhs = applyPointerDereference(assignMatch[1].trim(), activePointerParams);
+			const rhs = applyPointerDereference(
+				convertExpressionToGo(assignMatch[2]),
+				activePointerParams
+			);
+			emitLine(`${indent()}${lhs} = ${rhs}`);
+			return;
+		}
+
+		const callMatch = /^([A-Za-z_]\w*)\s*\((.*)\)$/.exec(stmt);
+		if (callMatch) {
+			const callee = callMatch[1];
+			const meta = procMetaMap.get(callee);
+			const args = splitTopLevelArgs(callMatch[2]).map((arg, idx) => {
+				if (meta?.pointerParamIndices.has(idx) && !arg.startsWith('&')) {
+					return activePointerParams.has(arg) ? arg : `&${arg}`;
+				}
+				return applyPointerDereference(convertExpressionToGo(arg), activePointerParams);
+			});
+			emitLine(`${indent()}${callee}(${args.join(', ')})`);
+			return;
+		}
+
+		if (procMetaMap.has(stmt)) {
+			emitLine(`${indent()}${stmt}()`);
+			return;
+		}
+
+		emitLine(`${indent()}// TODO: ${stmt}`);
+	};
 
 	const indent = (level = indentLevel): string => '\t'.repeat(Math.max(0, level));
 
@@ -482,6 +571,9 @@ export function convertPseudocodeToGo(source: string): string {
 		// Type alias / array type: `type tabInt : array [0..NMAX-1] of integer`
 		const typeAliasMatch = /^type\s+([A-Za-z_]\w*)\s*:\s*(.+)$/i.exec(trimmed);
 		if (typeAliasMatch) {
+			if (isCharTeluType(typeAliasMatch[2])) {
+				charAliasTypes.add(typeAliasMatch[1].toLowerCase());
+			}
 			const goType = convertTeluTypeToGo(typeAliasMatch[2]);
 			emitLine(`type ${typeAliasMatch[1]} ${goType}`, 'package');
 			attachTrailingComment();
@@ -493,6 +585,13 @@ export function convertPseudocodeToGo(source: string): string {
 			trimmed
 		);
 		if (constMatch) {
+			if (isCharTeluType(constMatch[2])) {
+				if (!inSubprogram) {
+					globalCharVars.add(constMatch[1]);
+				} else {
+					scopeCharVars.add(constMatch[1]);
+				}
+			}
 			const goType = convertTeluTypeToGo(constMatch[2]);
 			const target = !inSubprogram ? 'package' : 'body';
 			const prefix = target === 'body' ? indent() : '';
@@ -514,6 +613,7 @@ export function convertPseudocodeToGo(source: string): string {
 			inKamus = false;
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
+			scopeCharVars = new Set<string>(globalCharVars);
 			emitLine(`// Program ${progMatch[1]}`);
 			emitLine(trailingComment ? `func main() { ${trailingComment}` : 'func main() {');
 			indentLevel = 1;
@@ -529,10 +629,14 @@ export function convertPseudocodeToGo(source: string): string {
 			inAlgoritma = false;
 			const params = parseSubprogramParams(procMatch[2] ?? '', true);
 			activePointerParams = new Set<string>();
+			scopeCharVars = new Set<string>(globalCharVars);
 			for (const p of params) {
-				if (p.isPointer) {
-					for (const name of p.names) {
+				for (const name of p.names) {
+					if (p.isPointer) {
 						activePointerParams.add(name);
+					}
+					if (p.goType === 'rune') {
+						scopeCharVars.add(name);
 					}
 				}
 			}
@@ -554,6 +658,14 @@ export function convertPseudocodeToGo(source: string): string {
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
 			const params = parseSubprogramParams(funcMatch[2] ?? '', false);
+			scopeCharVars = new Set<string>(globalCharVars);
+			for (const p of params) {
+				if (p.goType === 'rune') {
+					for (const name of p.names) {
+						scopeCharVars.add(name);
+					}
+				}
+			}
 			const retType = convertTeluTypeToGo(funcMatch[3]);
 			emitLine('');
 			const declLine = `func ${funcMatch[1]}(${formatGoParams(params)}) ${retType} {`;
@@ -600,10 +712,13 @@ export function convertPseudocodeToGo(source: string): string {
 			for (const seg of segments) {
 				const varMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(seg);
 				if (varMatch) {
-					const names = varMatch[1]
-						.split(',')
-						.map((n) => n.trim())
-						.join(', ');
+					const nameList = varMatch[1].split(',').map((n) => n.trim()).filter(Boolean);
+					if (isCharTeluType(varMatch[2])) {
+						for (const name of nameList) {
+							scopeCharVars.add(name);
+						}
+					}
+					const names = nameList.join(', ');
 					const goType = convertTeluTypeToGo(varMatch[2]);
 					emitLine(`${indent()}var ${names} ${goType}`);
 					matchedAny = true;
@@ -618,6 +733,41 @@ export function convertPseudocodeToGo(source: string): string {
 
 		// Statements inside `algoritma`
 		if (inAlgoritma) {
+			// Inline `if <cond> then <stmt> [else <elseStmt>] endif`
+			const inlineIfElseMatch =
+				/^if\s+(.+?)\s+then\s+(.+?)\s+else\s+(.+?)\s+endif$/i.exec(trimmed);
+			if (inlineIfElseMatch) {
+				const cond = applyPointerDereference(
+					convertExpressionToGo(inlineIfElseMatch[1]),
+					activePointerParams
+				);
+				emitLine(`${indent()}if ${cond} {`);
+				attachTrailingComment();
+				indentLevel++;
+				emitSimpleStatement(inlineIfElseMatch[2].trim());
+				indentLevel = Math.max(1, indentLevel - 1);
+				emitLine(`${indent()}} else {`);
+				indentLevel++;
+				emitSimpleStatement(inlineIfElseMatch[3].trim());
+				indentLevel = Math.max(1, indentLevel - 1);
+				emitLine(`${indent()}}`);
+				continue;
+			}
+
+			const inlineIfMatch = /^if\s+(.+?)\s+then\s+(.+?)\s+endif$/i.exec(trimmed);
+			if (inlineIfMatch) {
+				const cond = applyPointerDereference(
+					convertExpressionToGo(inlineIfMatch[1]),
+					activePointerParams
+				);
+				emitLine(`${indent()}if ${cond} {`);
+				attachTrailingComment();
+				indentLevel++;
+				emitSimpleStatement(inlineIfMatch[2].trim());
+				indentLevel = Math.max(1, indentLevel - 1);
+				emitLine(`${indent()}}`);
+				continue;
+			}
 			// `else if <cond> then` or `elseif <cond> then`
 			const elseIfMatch = /^(?:else\s+if|elseif)\s+(.+?)\s+then$/i.exec(trimmed);
 			if (elseIfMatch) {
@@ -713,87 +863,8 @@ export function convertPseudocodeToGo(source: string): string {
 				continue;
 			}
 
-			// `input(...)` / `read(...)` / `scan(...)`
-			const inputMatch = /^(?:input|read|scan)\s*\((.*)\)$/i.exec(trimmed);
-			if (inputMatch) {
-				usesFmt = true;
-				const args = splitTopLevelArgs(inputMatch[1]).map((arg) =>
-					activePointerParams.has(arg) ? arg : `&${arg}`
-				);
-				emitLine(`${indent()}fmt.Scan(${args.join(', ')})`);
-				attachTrailingComment();
-				continue;
-			}
-
-			// `output(...)` / `write(...)` / `print(...)`
-			const outputMatch = /^(?:output|write|print)\s*\((.*)\)$/i.exec(trimmed);
-			if (outputMatch) {
-				usesFmt = true;
-				const args = splitTopLevelArgs(outputMatch[1]).map((arg) =>
-					applyPointerDereference(convertExpressionToGo(arg), activePointerParams)
-				);
-				emitLine(`${indent()}fmt.Println(${args.join(', ')})`);
-				attachTrailingComment();
-				continue;
-			}
-
-			// `return <expr>`
-			const returnMatch = /^return(?:\s+(.*))?$/i.exec(trimmed);
-			if (returnMatch) {
-				if (returnMatch[1]) {
-					const val = applyPointerDereference(
-						convertExpressionToGo(returnMatch[1]),
-						activePointerParams
-					);
-					emitLine(`${indent()}return ${val}`);
-				} else {
-					emitLine(`${indent()}return`);
-				}
-				attachTrailingComment();
-				continue;
-			}
-
-			// Assignment: `lhs <- rhs` (also handles `←` and relaxed `lhs = rhs`)
-			const assignMatch =
-				/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*(?:\[[^\]]*\])*)*)\s*(?:<-|←|(?<![=!<>])=(?!=))\s*(.+)$/.exec(
-					trimmed
-				);
-			if (assignMatch) {
-				const lhs = applyPointerDereference(assignMatch[1].trim(), activePointerParams);
-				const rhs = applyPointerDereference(
-					convertExpressionToGo(assignMatch[2]),
-					activePointerParams
-				);
-				emitLine(`${indent()}${lhs} = ${rhs}`);
-				attachTrailingComment();
-				continue;
-			}
-
-			// Procedure / function call statement: `namaProc(arg1, arg2)` or `namaProc()`
-			const callMatch = /^([A-Za-z_]\w*)\s*\((.*)\)$/.exec(trimmed);
-			if (callMatch) {
-				const callee = callMatch[1];
-				const meta = procMetaMap.get(callee);
-				const args = splitTopLevelArgs(callMatch[2]).map((arg, idx) => {
-					if (meta?.pointerParamIndices.has(idx) && !arg.startsWith('&')) {
-						return activePointerParams.has(arg) ? arg : `&${arg}`;
-					}
-					return applyPointerDereference(convertExpressionToGo(arg), activePointerParams);
-				});
-				emitLine(`${indent()}${callee}(${args.join(', ')})`);
-				attachTrailingComment();
-				continue;
-			}
-
-			// Standalone procedure call without parentheses if declared in file
-			if (procMetaMap.has(trimmed)) {
-				emitLine(`${indent()}${trimmed}()`);
-				attachTrailingComment();
-				continue;
-			}
-
-			// Fallback: unrecognized semi-natural text -> `// TODO: ...`
-			emitLine(`${indent()}// TODO: ${trimmed}`);
+			// Simple single-line statements (I/O, return, assignment, call, TODO fallback)
+			emitSimpleStatement(trimmed);
 			attachTrailingComment();
 			continue;
 		}
