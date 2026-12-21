@@ -2,12 +2,18 @@ import { mapBasicTypeToGo, mapExpressionOperatorsToGo } from '../rules/teluSynta
 
 interface ParsedParam {
 	readonly names: string[];
+	readonly rawType: string;
 	readonly goType: string;
 	readonly isPointer: boolean;
 }
 
 interface ProcedureMeta {
 	readonly pointerParamIndices: Set<number>;
+}
+
+interface SubprogramMetadata {
+	readonly procMetaMap: Map<string, ProcedureMeta>;
+	readonly funcReturnTypes: Map<string, string>;
 }
 
 /**
@@ -227,10 +233,11 @@ function parseSubprogramParams(paramText: string, isProcedure: boolean): ParsedP
 			.split(',')
 			.map((n) => n.trim())
 			.filter(Boolean);
-		const goType = convertTeluTypeToGo(match[3]);
+		const rawType = match[3].trim();
+		const goType = convertTeluTypeToGo(rawType);
 		const isPointer = isProcedure && (activeMode === 'in/out' || activeMode === 'out');
 
-		result.push({ names, goType, isPointer });
+		result.push({ names, rawType, goType, isPointer });
 	}
 
 	return result;
@@ -305,29 +312,111 @@ function applyPointerDereference(expr: string, pointerParams: ReadonlySet<string
 	});
 }
 
-/** First pass: collect procedure pointer parameter positions so call sites get `&arg` */
-function collectProcedureMetadata(lines: string[]): Map<string, ProcedureMeta> {
-	const map = new Map<string, ProcedureMeta>();
+/** First pass: collect procedure pointer parameter positions and function return types */
+function collectSubprogramMetadata(lines: string[]): SubprogramMetadata {
+	const procMetaMap = new Map<string, ProcedureMeta>();
+	const funcReturnTypes = new Map<string, string>();
 	for (const line of lines) {
-		const match = /^\s*procedure\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?/i.exec(line);
-		if (!match) {
+		const code = splitCodeAndComment(line).code;
+		const procMatch = /^procedure\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?/i.exec(code);
+		if (procMatch) {
+			const procName = procMatch[1];
+			const params = parseSubprogramParams(procMatch[2] ?? '', true);
+			const pointerIndices = new Set<number>();
+			let idx = 0;
+			for (const group of params) {
+				for (let k = 0; k < group.names.length; k++) {
+					if (group.isPointer) {
+						pointerIndices.add(idx);
+					}
+					idx++;
+				}
+			}
+			procMetaMap.set(procName, { pointerParamIndices: pointerIndices });
 			continue;
 		}
-		const procName = match[1];
-		const params = parseSubprogramParams(match[2] ?? '', true);
-		const pointerIndices = new Set<number>();
-		let idx = 0;
-		for (const group of params) {
-			for (let k = 0; k < group.names.length; k++) {
-				if (group.isPointer) {
-					pointerIndices.add(idx);
+		const funcMatch = /^function\s+([A-Za-z_]\w*)(?:\s*\([^)]*\))?\s*(?:->|→)\s*(.+)$/i.exec(code);
+		if (funcMatch) {
+			funcReturnTypes.set(funcMatch[1], funcMatch[2].trim());
+		}
+	}
+	return { procMetaMap, funcReturnTypes };
+}
+
+/** Strips a pair of outer matching parentheses, e.g. `(T[1])` -> `T[1]` */
+function stripOuterParens(expr: string): string {
+	let s = expr.trim();
+	while (s.startsWith('(') && s.endsWith(')')) {
+		let depth = 0;
+		let matchesOuter = true;
+		for (let i = 0; i < s.length; i++) {
+			if (s[i] === '(') {
+				depth++;
+			} else if (s[i] === ')') {
+				depth--;
+				if (depth === 0 && i < s.length - 1) {
+					matchesOuter = false;
+					break;
 				}
-				idx++;
 			}
 		}
-		map.set(procName, { pointerParamIndices: pointerIndices });
+		if (!matchesOuter) {
+			break;
+		}
+		s = s.slice(1, -1).trim();
 	}
-	return map;
+	return s;
+}
+
+/** Finds the index of the matching opening bracket `[` for a closing `]` at the end of `expr` */
+function findMatchingBracketStart(expr: string): number {
+	let depth = 0;
+	for (let i = expr.length - 1; i >= 0; i--) {
+		if (expr[i] === ']') {
+			depth++;
+		} else if (expr[i] === '[') {
+			depth--;
+			if (depth === 0) {
+				return i;
+			}
+		}
+	}
+	return -1;
+}
+
+/** Finds the last top-level `.` outside `(...)`, `[...]`, and quotes */
+function findLastTopLevelDot(expr: string): number {
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	let quote: '"' | "'" | null = null;
+	let lastDot = -1;
+	for (let i = 0; i < expr.length; i++) {
+		const ch = expr[i];
+		if (quote) {
+			if (ch === '\\' && i + 1 < expr.length) {
+				i++;
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === '(') {
+			parenDepth++;
+		} else if (ch === ')') {
+			parenDepth = Math.max(0, parenDepth - 1);
+		} else if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+		} else if (ch === '.' && parenDepth === 0 && bracketDepth === 0) {
+			lastDot = i;
+		}
+	}
+	return lastDot;
 }
 
 /**
@@ -336,7 +425,7 @@ function collectProcedureMetadata(lines: string[]): Map<string, ProcedureMeta> {
  */
 export function convertPseudocodeToGo(source: string): string {
 	const rawLines = source.split(/\r?\n/);
-	const procMetaMap = collectProcedureMetadata(rawLines);
+	const { procMetaMap, funcReturnTypes } = collectSubprogramMetadata(rawLines);
 
 	const packageDecls: string[] = [];
 	const bodyLines: string[] = [];
@@ -350,22 +439,105 @@ export function convertPseudocodeToGo(source: string): string {
 	let inBlockComment = false;
 	let indentLevel = 0;
 	let activePointerParams = new Set<string>();
-	const globalCharVars = new Set<string>();
-	let scopeCharVars = new Set<string>();
-	const charAliasTypes = new Set<string>();
+	const globalVarTypes = new Map<string, string>();
+	let scopeVarTypes = new Map<string, string>();
+	const typeAliasRawMap = new Map<string, string>();
+	const structFieldTypes = new Map<string, Map<string, string>>();
+	let currentStructName = '';
 	let currentStructLines: string[] = [];
 
-	const isCharTeluType = (rawType: string): boolean => {
-		const normalized = rawType.trim().toLowerCase();
-		return normalized === 'char' || charAliasTypes.has(normalized);
+	const resolveTypeAlias = (rawType: string): string => {
+		let cur = rawType.trim();
+		const visited = new Set<string>();
+		while (true) {
+			const key = cur.toLowerCase();
+			if (visited.has(key)) {
+				break;
+			}
+			visited.add(key);
+			const mapped = typeAliasRawMap.get(key);
+			if (!mapped) {
+				break;
+			}
+			cur = mapped;
+		}
+		return cur;
+	};
+
+	const recordStructFields = (structName: string, namesCsv: string, rawFieldType: string): void => {
+		const key = structName.toLowerCase();
+		let fieldMap = structFieldTypes.get(key);
+		if (!fieldMap) {
+			fieldMap = new Map<string, string>();
+			structFieldTypes.set(key, fieldMap);
+		}
+		for (const name of namesCsv.split(',').map((n) => n.trim()).filter(Boolean)) {
+			fieldMap.set(name, rawFieldType.trim());
+		}
+	};
+
+	const resolveExprTeluType = (rawExpr: string): string | undefined => {
+		const expr = stripOuterParens(rawExpr);
+		if (!expr) {
+			return undefined;
+		}
+		if (/^'(?:\\.|[^'\\])'$/.test(expr)) {
+			return 'char';
+		}
+
+		// Trailing field access: `m.nilai`, `T[i].nilai`, `getMhs().nilai`
+		const dotIdx = findLastTopLevelDot(expr);
+		if (dotIdx > 0) {
+			const baseExpr = expr.slice(0, dotIdx).trim();
+			const fieldName = expr.slice(dotIdx + 1).trim();
+			if (/^[A-Za-z_]\w*$/.test(fieldName)) {
+				const baseType = resolveExprTeluType(baseExpr);
+				if (baseType) {
+					const resolvedBase = resolveTypeAlias(baseType).toLowerCase();
+					const fieldType = structFieldTypes.get(resolvedBase)?.get(fieldName);
+					if (fieldType) {
+						return resolveTypeAlias(fieldType);
+					}
+				}
+			}
+		}
+
+		// Trailing array indexing: `T[1]`, `m.huruf[i]`
+		if (expr.endsWith(']')) {
+			const openIdx = findMatchingBracketStart(expr);
+			if (openIdx > 0) {
+				const baseExpr = expr.slice(0, openIdx).trim();
+				const baseType = resolveExprTeluType(baseExpr);
+				if (baseType) {
+					const resolvedBase = resolveTypeAlias(baseType);
+					const arrMatch = /^array\s*\[[^\]]+\]\s*of\s+(.+)$/i.exec(resolvedBase);
+					if (arrMatch) {
+						return resolveTypeAlias(arrMatch[1].trim());
+					}
+				}
+			}
+		}
+
+		// Function call: `f()`, `ambilHuruf(x)`
+		const fnCallMatch = /^([A-Za-z_]\w*)\s*\((.*)\)$/.exec(expr);
+		if (fnCallMatch) {
+			const retType = funcReturnTypes.get(fnCallMatch[1]);
+			return retType ? resolveTypeAlias(retType) : undefined;
+		}
+
+		// Simple identifier: `c`
+		if (/^[A-Za-z_]\w*$/.test(expr)) {
+			const t = scopeVarTypes.get(expr) ?? globalVarTypes.get(expr);
+			return t ? resolveTypeAlias(t) : undefined;
+		}
+
+		return undefined;
 	};
 
 	const formatOutputArg = (arg: string): string => {
 		const converted = applyPointerDereference(convertExpressionToGo(arg), activePointerParams);
-		const trimmedArg = arg.trim();
-		const isCharLiteral = /^'(?:\\.|[^'\\])'$/.test(trimmedArg);
-		const isCharVar = /^[A-Za-z_]\w*$/.test(trimmedArg) && scopeCharVars.has(trimmedArg);
-		if (isCharLiteral || isCharVar) {
+		const resolvedType = resolveExprTeluType(arg);
+		if (resolvedType && resolvedType.toLowerCase() === 'char') {
 			return `string(${converted})`;
 		}
 		return converted;
@@ -511,6 +683,7 @@ export function convertPseudocodeToGo(source: string): string {
 						beforeClose
 					);
 					if (fieldMatch) {
+						recordStructFields(currentStructName, fieldMatch[1], fieldMatch[2]);
 						currentStructLines.push(
 							`\t${fieldMatch[1].trim()} ${convertTeluTypeToGo(fieldMatch[2])}`
 						);
@@ -519,11 +692,13 @@ export function convertPseudocodeToGo(source: string): string {
 				currentStructLines.push('}');
 				emitLine(currentStructLines.join('\n'), 'package');
 				currentStructLines = [];
+				currentStructName = '';
 				inStruct = false;
 				continue;
 			}
 			const fieldMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(trimmed);
 			if (fieldMatch) {
+				recordStructFields(currentStructName, fieldMatch[1], fieldMatch[2]);
 				currentStructLines.push(
 					`\t${fieldMatch[1].trim()} ${convertTeluTypeToGo(fieldMatch[2])}`
 				);
@@ -548,6 +723,7 @@ export function convertPseudocodeToGo(source: string): string {
 				for (const f of fields) {
 					const fm = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(f);
 					if (fm) {
+						recordStructFields(typeName, fm[1], fm[2]);
 						linesOut.push(`\t${fm[1].trim()} ${convertTeluTypeToGo(fm[2])}`);
 					} else {
 						linesOut.push(`\t// TODO: ${f}`);
@@ -557,10 +733,12 @@ export function convertPseudocodeToGo(source: string): string {
 				emitLine(linesOut.join('\n'), 'package');
 			} else {
 				inStruct = true;
+				currentStructName = typeName;
 				currentStructLines = [`type ${typeName} struct {`];
 				if (rest) {
 					const fm = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(rest);
 					if (fm) {
+						recordStructFields(typeName, fm[1], fm[2]);
 						currentStructLines.push(`\t${fm[1].trim()} ${convertTeluTypeToGo(fm[2])}`);
 					}
 				}
@@ -571,9 +749,7 @@ export function convertPseudocodeToGo(source: string): string {
 		// Type alias / array type: `type tabInt : array [0..NMAX-1] of integer`
 		const typeAliasMatch = /^type\s+([A-Za-z_]\w*)\s*:\s*(.+)$/i.exec(trimmed);
 		if (typeAliasMatch) {
-			if (isCharTeluType(typeAliasMatch[2])) {
-				charAliasTypes.add(typeAliasMatch[1].toLowerCase());
-			}
+			typeAliasRawMap.set(typeAliasMatch[1].toLowerCase(), typeAliasMatch[2].trim());
 			const goType = convertTeluTypeToGo(typeAliasMatch[2]);
 			emitLine(`type ${typeAliasMatch[1]} ${goType}`, 'package');
 			attachTrailingComment();
@@ -585,12 +761,10 @@ export function convertPseudocodeToGo(source: string): string {
 			trimmed
 		);
 		if (constMatch) {
-			if (isCharTeluType(constMatch[2])) {
-				if (!inSubprogram) {
-					globalCharVars.add(constMatch[1]);
-				} else {
-					scopeCharVars.add(constMatch[1]);
-				}
+			if (!inSubprogram) {
+				globalVarTypes.set(constMatch[1], constMatch[2].trim());
+			} else {
+				scopeVarTypes.set(constMatch[1], constMatch[2].trim());
 			}
 			const goType = convertTeluTypeToGo(constMatch[2]);
 			const target = !inSubprogram ? 'package' : 'body';
@@ -613,7 +787,7 @@ export function convertPseudocodeToGo(source: string): string {
 			inKamus = false;
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
-			scopeCharVars = new Set<string>(globalCharVars);
+			scopeVarTypes = new Map<string, string>(globalVarTypes);
 			emitLine(`// Program ${progMatch[1]}`);
 			emitLine(trailingComment ? `func main() { ${trailingComment}` : 'func main() {');
 			indentLevel = 1;
@@ -629,15 +803,13 @@ export function convertPseudocodeToGo(source: string): string {
 			inAlgoritma = false;
 			const params = parseSubprogramParams(procMatch[2] ?? '', true);
 			activePointerParams = new Set<string>();
-			scopeCharVars = new Set<string>(globalCharVars);
+			scopeVarTypes = new Map<string, string>(globalVarTypes);
 			for (const p of params) {
 				for (const name of p.names) {
 					if (p.isPointer) {
 						activePointerParams.add(name);
 					}
-					if (p.goType === 'rune') {
-						scopeCharVars.add(name);
-					}
+					scopeVarTypes.set(name, p.rawType);
 				}
 			}
 			emitLine('');
@@ -658,12 +830,10 @@ export function convertPseudocodeToGo(source: string): string {
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
 			const params = parseSubprogramParams(funcMatch[2] ?? '', false);
-			scopeCharVars = new Set<string>(globalCharVars);
+			scopeVarTypes = new Map<string, string>(globalVarTypes);
 			for (const p of params) {
-				if (p.goType === 'rune') {
-					for (const name of p.names) {
-						scopeCharVars.add(name);
-					}
+				for (const name of p.names) {
+					scopeVarTypes.set(name, p.rawType);
 				}
 			}
 			const retType = convertTeluTypeToGo(funcMatch[3]);
@@ -713,10 +883,8 @@ export function convertPseudocodeToGo(source: string): string {
 				const varMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(seg);
 				if (varMatch) {
 					const nameList = varMatch[1].split(',').map((n) => n.trim()).filter(Boolean);
-					if (isCharTeluType(varMatch[2])) {
-						for (const name of nameList) {
-							scopeCharVars.add(name);
-						}
+					for (const name of nameList) {
+						scopeVarTypes.set(name, varMatch[2].trim());
 					}
 					const names = nameList.join(', ');
 					const goType = convertTeluTypeToGo(varMatch[2]);
@@ -733,41 +901,6 @@ export function convertPseudocodeToGo(source: string): string {
 
 		// Statements inside `algoritma`
 		if (inAlgoritma) {
-			// Inline `if <cond> then <stmt> [else <elseStmt>] endif`
-			const inlineIfElseMatch =
-				/^if\s+(.+?)\s+then\s+(.+?)\s+else\s+(.+?)\s+endif$/i.exec(trimmed);
-			if (inlineIfElseMatch) {
-				const cond = applyPointerDereference(
-					convertExpressionToGo(inlineIfElseMatch[1]),
-					activePointerParams
-				);
-				emitLine(`${indent()}if ${cond} {`);
-				attachTrailingComment();
-				indentLevel++;
-				emitSimpleStatement(inlineIfElseMatch[2].trim());
-				indentLevel = Math.max(1, indentLevel - 1);
-				emitLine(`${indent()}} else {`);
-				indentLevel++;
-				emitSimpleStatement(inlineIfElseMatch[3].trim());
-				indentLevel = Math.max(1, indentLevel - 1);
-				emitLine(`${indent()}}`);
-				continue;
-			}
-
-			const inlineIfMatch = /^if\s+(.+?)\s+then\s+(.+?)\s+endif$/i.exec(trimmed);
-			if (inlineIfMatch) {
-				const cond = applyPointerDereference(
-					convertExpressionToGo(inlineIfMatch[1]),
-					activePointerParams
-				);
-				emitLine(`${indent()}if ${cond} {`);
-				attachTrailingComment();
-				indentLevel++;
-				emitSimpleStatement(inlineIfMatch[2].trim());
-				indentLevel = Math.max(1, indentLevel - 1);
-				emitLine(`${indent()}}`);
-				continue;
-			}
 			// `else if <cond> then` or `elseif <cond> then`
 			const elseIfMatch = /^(?:else\s+if|elseif)\s+(.+?)\s+then$/i.exec(trimmed);
 			if (elseIfMatch) {

@@ -184,6 +184,36 @@ function looksLikeInstruction(trimmed: string): boolean {
 	);
 }
 
+/** Returns true if a trimmed line looks like a typo'd kamus declaration using `=` instead of `:` */
+function looksLikeTypoDeclaration(trimmed: string, knownTypes: ReadonlySet<string>): boolean {
+	const eqMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*=\s*(.+)$/.exec(trimmed);
+	if (!eqMatch) {
+		return false;
+	}
+	const rhs = eqMatch[2].trim().toLowerCase();
+	if (/^array\b/.test(rhs)) {
+		return true;
+	}
+	return knownTypes.has(rhs);
+}
+
+/** Looks ahead in the current unit to check whether an `algoritma` header appears later */
+function hasAlgoritmaAhead(maskedLines: readonly string[], fromLineIdx: number): boolean {
+	for (let k = fromLineIdx + 1; k < maskedLines.length; k++) {
+		const t = maskedLines[k].trim().toLowerCase();
+		if (!t) {
+			continue;
+		}
+		if (/^algoritma\b/.test(t)) {
+			return true;
+		}
+		if (/^(endprogram|endprocedure|endfunction|program)\b/.test(t)) {
+			return false;
+		}
+	}
+	return false;
+}
+
 /**
  * Pure linter analyzer for Tel-U pseudocode documents (no VS Code host dependency).
  */
@@ -204,6 +234,7 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 	const blockStack: OpenBlock[] = [];
 
 	const globalDeclared = new Set<string>();
+	const knownTypes = new Set<string>(['integer', 'real', 'char', 'string', 'boolean']);
 	let scopeDeclared = new Set<string>();
 	let currentSection: 'top' | 'kamus' | 'algoritma' = 'top';
 	let currentUnit: 'none' | 'program' | 'procedure' | 'function' = 'none';
@@ -228,7 +259,9 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 			}
 			continue;
 		}
-		if (/^type\s+[A-Za-z_]\w*/i.test(trimmed)) {
+		const typeDeclMatch = /^type\s+([A-Za-z_]\w*)/i.exec(trimmed);
+		if (typeDeclMatch) {
+			knownTypes.add(typeDeclMatch[1].toLowerCase());
 			if (trimmed.includes('<') && !trimmed.includes('>')) {
 				inStructType = true;
 			}
@@ -350,8 +383,11 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 				if (parsedDeclaration) {
 					continue;
 				}
-				// Only switch out of `kamus` if the line is an actual instruction, not a typo like `x integer`
-				if (looksLikeInstruction(trimmed)) {
+				const isTypoDecl =
+					looksLikeTypoDeclaration(trimmed, knownTypes) ||
+					hasAlgoritmaAhead(maskedLines, lineIdx);
+				// Only switch out of `kamus` when there is NO `algoritma` ahead and line is a real instruction
+				if (!isTypoDecl && looksLikeInstruction(trimmed)) {
 					if (currentUnit !== 'none' && !sawAlgoritmaInUnit && !reportedMissingAlgoritma) {
 						issues.push({
 							line: lineIdx,
@@ -367,11 +403,14 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 						continue;
 					}
 				} else {
+					const usesEquals = /=/.test(trimmed);
 					issues.push({
 						line: lineIdx,
 						startCol: firstCol,
 						endCol: rawLine.length,
-						message: "Format deklarasi di 'kamus' harus 'nama : tipe' (kurang tanda ':').",
+						message: usesEquals
+							? "Format deklarasi di 'kamus' harus 'nama : tipe' (gunakan ':', bukan '=')."
+							: "Format deklarasi di 'kamus' harus 'nama : tipe' (kurang tanda ':').",
 						severity: mode === 'strict' ? 'error' : 'warning',
 						code: 'invalid-declaration',
 					});
@@ -403,6 +442,26 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					severity: 'error',
 					code: 'missing-then',
 				});
+			} else if (isElseIf && /\bthen\s+\S/i.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Blok 'else if' tidak boleh ditulis dalam satu baris; pisahkan isi ke baris baru.",
+					severity: 'error',
+					code: 'inline-block',
+				});
+			} else if (isStandaloneElse && /^else\s+\S/i.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Blok 'else' tidak boleh ditulis dalam satu baris; pisahkan isi ke baris baru.",
+					severity: 'error',
+					code: 'inline-block',
+				});
 			}
 		}
 
@@ -418,6 +477,16 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					severity: 'error',
 					code: 'missing-then',
 				});
+			} else if (kw === 'if' && /\bthen\s+\S/i.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Blok 'if' tidak boleh ditulis dalam satu baris; pisahkan isi dan 'endif' ke baris baru.",
+					severity: 'error',
+					code: 'inline-block',
+				});
 			} else if ((kw === 'while' || kw === 'for') && !/\bdo\b/i.test(trimmed)) {
 				issues.push({
 					line: lineIdx,
@@ -426,6 +495,25 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					message: `Perulangan '${kw}' harus disertai kata kunci 'do'.`,
 					severity: 'error',
 					code: 'missing-do',
+				});
+			} else if ((kw === 'while' || kw === 'for') && /\bdo\s+\S/i.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message: `Perulangan '${kw}' tidak boleh ditulis dalam satu baris; pisahkan isi dan 'end${kw}' ke baris baru.`,
+					severity: 'error',
+					code: 'inline-block',
+				});
+			} else if (kw === 'repeat' && /^repeat\s+\S/i.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Perulangan 'repeat' tidak boleh ditulis dalam satu baris; pisahkan isi dan 'until' ke baris baru.",
+					severity: 'error',
+					code: 'inline-block',
 				});
 			}
 
@@ -443,7 +531,8 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 
 		const closeMatch =
 			/^(endprogram|endprocedure|endfunction|endif|endwhile|endfor|until)\b/i.exec(trimmed) ??
-			/\b(endif|endwhile|endfor)\s*$/i.exec(trimmed);
+			/\b(endif|endwhile|endfor)\s*$/i.exec(trimmed) ??
+			(/^repeat\b/i.test(trimmed) ? /\b(until)\b/i.exec(trimmed) : null);
 
 		if (closeMatch) {
 			const closeKw = closeMatch[1].toLowerCase();

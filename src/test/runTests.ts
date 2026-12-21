@@ -161,8 +161,8 @@ runTest('diagnostics QA fixes: missing then, do, unexpected else, and missing al
 	);
 });
 
-runTest('diagnostics QA round 2: typo in kamus & unclosed comment in relaxed mode', () => {
-	const typoInKamus = [
+runTest('diagnostics QA round 2: typo in kamus (missing : and =), unclosed comment, inline blocks', () => {
+	const typoMissingColon = [
 		'program UjiKamus',
 		'kamus',
 		'    x integer',
@@ -172,11 +172,16 @@ runTest('diagnostics QA round 2: typo in kamus & unclosed comment in relaxed mod
 		'endprogram',
 	].join('\n');
 
-	const kamusIssues = analyzeTeluDocument(typoInKamus, 'strict');
-	const kamusCodes = kamusIssues.map((i) => i.code);
-	assert.ok(kamusCodes.includes('invalid-declaration'), 'should flag missing colon in kamus');
-	assert.ok(!kamusCodes.includes('missing-algoritma'), 'must NOT falsely flag missing-algoritma');
-	assert.ok(!kamusCodes.includes('undeclared-variable'), 'y must remain recognized as declared');
+	for (const sample of [
+		typoMissingColon,
+		typoMissingColon.replace('x integer', 'x = integer'),
+	]) {
+		const kamusIssues = analyzeTeluDocument(sample, 'strict');
+		const kamusCodes = kamusIssues.map((i) => i.code);
+		assert.ok(kamusCodes.includes('invalid-declaration'), 'should flag invalid declaration in kamus');
+		assert.ok(!kamusCodes.includes('missing-algoritma'), 'must NOT falsely flag missing-algoritma');
+		assert.ok(!kamusCodes.includes('undeclared-variable'), 'y must remain recognized as declared');
+	}
 
 	const unclosedComment = [
 		'program Komentar',
@@ -195,28 +200,61 @@ runTest('diagnostics QA round 2: typo in kamus & unclosed comment in relaxed mod
 			`${mode}: should flag unclosed '{' comment`
 		);
 	}
+
+	const inlineBlocks = [
+		'program InlineBlocks',
+		'kamus',
+		'    x, i : integer',
+		'algoritma',
+		'    x <- 1',
+		'    if x > 0 then output("ya else tidak") endif',
+		'    if x == 1 then output("1") else if x == 2 then output("2") else output("3") endif',
+		'    while x > 0 do x <- x - 1 endwhile',
+		'    for i <- 1 to 3 do output(i) endfor',
+		'    repeat x <- x + 1 until x > 3',
+		'endprogram',
+	].join('\n');
+
+	const inlineIssues = analyzeTeluDocument(inlineBlocks, 'strict');
+	const inlineErrors = inlineIssues.filter((i) => i.code === 'inline-block');
+	assert.equal(inlineErrors.length, 5, `expected 5 inline-block errors, got ${inlineErrors.length}`);
+	assert.ok(
+		!inlineIssues.some((i) => i.code === 'unclosed-block'),
+		'inline blocks with matching closers must NOT cascade into unclosed-block errors'
+	);
 });
 
-runTest('converter QA round 2: char output prints rune as string & inline if converts', () => {
+runTest('converter QA round 2: char output wraps var, array elem, struct field, and func call', () => {
 	const src = [
-		'program UjiCharDanInlineIf',
+		'type Mhs <',
+		'    nilai : char',
+		'    nim : integer',
+		'>',
+		'type tabChar : array [1..5] of char',
+		'',
+		'function f() -> char',
+		'algoritma',
+		"    return 'A'",
+		'endfunction',
+		'',
+		'program UjiChar',
 		'kamus',
 		'    c : char',
-		'    x : integer',
+		'    T : tabChar',
+		'    m : Mhs',
 		'algoritma',
 		"    c <- '='",
-		'    x <- 5',
-		'    if x > 0 then x <- 2 endif',
-		'    if x == 2 then output(c) else output("no") endif',
+		"    T[1] <- 'A'",
+		"    m.nilai <- 'A'",
+		'    m.nim <- 10',
+		'    output(c, T[1], m.nilai, f(), m.nim)',
 		'endprogram',
 	].join('\n');
 
 	const go = convertPseudocodeToGo(src);
-	assert.ok(go.includes('fmt.Println(string(c))'), 'char var in output() must wrap with string()');
-	assert.ok(go.includes('if x > 0 {\n\t\tx = 2\n\t}'), 'inline if ... then ... endif must convert');
 	assert.ok(
-		go.includes('if x == 2 {\n\t\tfmt.Println(string(c))\n\t} else {\n\t\tfmt.Println("no")\n\t}'),
-		'inline if ... then ... else ... endif must convert'
+		go.includes('fmt.Println(string(c), string(T[1]), string(m.nilai), string(f()), m.nim)'),
+		`expected char args wrapped with string(), got:\n${go}`
 	);
 });
 
