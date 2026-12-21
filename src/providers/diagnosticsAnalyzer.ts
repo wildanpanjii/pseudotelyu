@@ -17,6 +17,7 @@ interface OpenBlock {
 	readonly line: number;
 	readonly col: number;
 	readonly strictOnly: boolean;
+	hasElse?: boolean;
 }
 
 const OPENER_TO_PAIR = new Map(BLOCK_PAIRS.map((p) => [p.open, p]));
@@ -200,9 +201,23 @@ function collectDeclaredProcedureNames(maskedLines: readonly string[]): Set<stri
 	return names;
 }
 
-/** Returns true if a trimmed line looks like a typo'd kamus declaration using `=` instead of `:` */
+/** Formats an accurate Indonesian error message for a malformed kamus declaration */
+function formatInvalidDeclarationMessage(text: string): string {
+	if (/:=/.test(text)) {
+		return "Format deklarasi di 'kamus' harus 'nama : tipe' (gunakan ':', bukan ':=').";
+	}
+	if (/:\s*$/.test(text)) {
+		return "Tipe data belum dituliskan setelah tanda ':' pada deklarasi di 'kamus'.";
+	}
+	if (/=/.test(text)) {
+		return "Format deklarasi di 'kamus' harus 'nama : tipe' (gunakan ':', bukan '=').";
+	}
+	return "Format deklarasi di 'kamus' harus 'nama : tipe' (kurang tanda ':').";
+}
+
+/** Returns true if a trimmed line looks like a typo'd kamus declaration using `=` or `:=` instead of `:` */
 function looksLikeTypoDeclaration(trimmed: string, knownTypes: ReadonlySet<string>): boolean {
-	const eqMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*=\s*(.+)$/.exec(trimmed);
+	const eqMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:?=\s*(.+)$/.exec(trimmed);
 	if (!eqMatch) {
 		return false;
 	}
@@ -394,7 +409,9 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					const absEnd = absStart + segTrimmed.length;
 
 					const varMatch =
-						/^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*\S/.exec(segTrimmed);
+						/^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(?!=)([A-Za-z_]\w*(?:\s*\[[^\]]*\]\s*of\s+.+)?)\s*$/i.exec(
+							segTrimmed
+						);
 					if (varMatch) {
 						validCount++;
 						for (const namePart of varMatch[1].split(',')) {
@@ -410,14 +427,11 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 
 				if (validCount > 0) {
 					for (const bad of invalidSegments) {
-						const usesEquals = /=/.test(bad.text);
 						issues.push({
 							line: lineIdx,
 							startCol: bad.startCol,
 							endCol: bad.endCol,
-							message: usesEquals
-								? "Format deklarasi di 'kamus' harus 'nama : tipe' (gunakan ':', bukan '=')."
-								: "Format deklarasi di 'kamus' harus 'nama : tipe' (kurang tanda ':').",
+							message: formatInvalidDeclarationMessage(bad.text),
 							severity: mode === 'strict' ? 'error' : 'warning',
 							code: 'invalid-declaration',
 						});
@@ -445,14 +459,11 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 						continue;
 					}
 				} else {
-					const usesEquals = /=/.test(trimmed);
 					issues.push({
 						line: lineIdx,
 						startCol: firstCol,
 						endCol: rawLine.length,
-						message: usesEquals
-							? "Format deklarasi di 'kamus' harus 'nama : tipe' (gunakan ':', bukan '=')."
-							: "Format deklarasi di 'kamus' harus 'nama : tipe' (kurang tanda ':').",
+						message: formatInvalidDeclarationMessage(trimmed),
 						severity: mode === 'strict' ? 'error' : 'warning',
 						code: 'invalid-declaration',
 					});
@@ -476,7 +487,19 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					severity: 'error',
 					code: 'unexpected-else',
 				});
+			} else if (top.hasElse) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: firstCol + kwLabel.length,
+					message: `'${kwLabel}' tidak boleh muncul setelah blok 'else'.`,
+					severity: 'error',
+					code: 'unexpected-else',
+				});
+			} else if (isStandaloneElse) {
+				top.hasElse = true;
 			}
+
 			if (isElseIf && !/\bthen\b/i.test(trimmed)) {
 				issues.push({
 					line: lineIdx,
@@ -486,15 +509,28 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					severity: 'error',
 					code: 'missing-then',
 				});
-			} else if (isElseIf && /\bthen\s+\S/i.test(trimmed)) {
-				issues.push({
-					line: lineIdx,
-					startCol: firstCol,
-					endCol: rawLine.length,
-					message: `Blok '${kwLabel}' tidak boleh ditulis dalam satu baris; pisahkan isi ke baris baru.`,
-					severity: 'error',
-					code: 'inline-block',
-				});
+			} else if (isElseIf) {
+				const condMatch = /^(?:else\s+if|elseif)\b(.*?)\bthen\b/i.exec(trimmed);
+				if (condMatch && !condMatch[1].trim()) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: `Percabangan '${kwLabel}' harus memiliki kondisi sebelum 'then'.`,
+						severity: 'error',
+						code: 'missing-condition',
+					});
+				}
+				if (/\bthen\s+\S/i.test(trimmed)) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: `Blok '${kwLabel}' tidak boleh ditulis dalam satu baris; pisahkan isi ke baris baru.`,
+						severity: 'error',
+						code: 'inline-block',
+					});
+				}
 			} else if (isStandaloneElse && /^else\s+\S/i.test(trimmed)) {
 				issues.push({
 					line: lineIdx,
@@ -520,16 +556,29 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					severity: 'error',
 					code: 'missing-then',
 				});
-			} else if (kw === 'if' && /\bthen\s+\S/i.test(trimmed)) {
-				issues.push({
-					line: lineIdx,
-					startCol: firstCol,
-					endCol: rawLine.length,
-					message:
-						"Blok 'if' tidak boleh ditulis dalam satu baris; pisahkan isi dan 'endif' ke baris baru.",
-					severity: 'error',
-					code: 'inline-block',
-				});
+			} else if (kw === 'if') {
+				const condMatch = /^if\b(.*?)\bthen\b/i.exec(trimmed);
+				if (condMatch && !condMatch[1].trim()) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: "Percabangan 'if' harus memiliki kondisi sebelum 'then'.",
+						severity: 'error',
+						code: 'missing-condition',
+					});
+				}
+				if (/\bthen\s+\S/i.test(trimmed)) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message:
+							"Blok 'if' tidak boleh ditulis dalam satu baris; pisahkan isi dan 'endif' ke baris baru.",
+						severity: 'error',
+						code: 'inline-block',
+					});
+				}
 			} else if ((kw === 'while' || kw === 'for') && !/\bdo\b/i.test(trimmed)) {
 				issues.push({
 					line: lineIdx,
@@ -539,15 +588,30 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					severity: 'error',
 					code: 'missing-do',
 				});
-			} else if ((kw === 'while' || kw === 'for') && /\bdo\s+\S/i.test(trimmed)) {
-				issues.push({
-					line: lineIdx,
-					startCol: firstCol,
-					endCol: rawLine.length,
-					message: `Perulangan '${kw}' tidak boleh ditulis dalam satu baris; pisahkan isi dan 'end${kw}' ke baris baru.`,
-					severity: 'error',
-					code: 'inline-block',
-				});
+			} else if (kw === 'while' || kw === 'for') {
+				if (kw === 'while') {
+					const condMatch = /^while\b(.*?)\bdo\b/i.exec(trimmed);
+					if (condMatch && !condMatch[1].trim()) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: rawLine.length,
+							message: "Perulangan 'while' harus memiliki kondisi sebelum 'do'.",
+							severity: 'error',
+							code: 'missing-condition',
+						});
+					}
+				}
+				if (/\bdo\s+\S/i.test(trimmed)) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: `Perulangan '${kw}' tidak boleh ditulis dalam satu baris; pisahkan isi dan 'end${kw}' ke baris baru.`,
+						severity: 'error',
+						code: 'inline-block',
+					});
+				}
 			} else if (kw === 'repeat' && /^repeat\s+\S/i.test(trimmed)) {
 				issues.push({
 					line: lineIdx,

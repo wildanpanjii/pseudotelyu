@@ -1,9 +1,49 @@
 import * as assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { convertPseudocodeToGo, convertTeluTypeToGo } from '../converter/goConverter';
 import { analyzeTeluDocument } from '../providers/diagnosticsAnalyzer';
 import { findSyntaxEntry, mapBasicTypeToGo, mapExpressionOperatorsToGo } from '../rules/teluSyntax';
+
+const HAS_GO = spawnSync('go', ['version'], { encoding: 'utf8' }).status === 0;
+
+/**
+ * Compiles generated Go source with `go build` (when Go is available on PATH)
+ * and optionally executes the binary to verify exact stdout.
+ */
+function verifyGoProgram(label: string, goCode: string, expectedStdout?: string): void {
+	if (!HAS_GO) {
+		return;
+	}
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telu-pseudo-go-'));
+	try {
+		const goFile = path.join(tmpDir, 'main.go');
+		const binFile = path.join(tmpDir, process.platform === 'win32' ? 'app.exe' : 'app');
+		fs.writeFileSync(goFile, goCode, 'utf8');
+
+		const build = spawnSync('go', ['build', '-o', binFile, 'main.go'], {
+			cwd: tmpDir,
+			env: { ...process.env, GO111MODULE: 'off' },
+			encoding: 'utf8',
+		});
+		assert.equal(
+			build.status,
+			0,
+			`[${label}] go build failed:\n${build.stderr}\n--- Go source ---\n${goCode}`
+		);
+
+		if (expectedStdout !== undefined) {
+			const run = spawnSync(binFile, [], { cwd: tmpDir, encoding: 'utf8' });
+			assert.equal(run.status, 0, `[${label}] binary exited with ${run.status}: ${run.stderr}`);
+			const actual = run.stdout.replace(/\r\n/g, '\n').trimEnd();
+			assert.equal(actual, expectedStdout, `[${label}] unexpected stdout`);
+		}
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+}
 
 function runTest(name: string, fn: () => void): void {
 	try {
@@ -97,6 +137,7 @@ runTest('converter QA fixes: string literals, 1-based array, trailing comments, 
 		'    T[10] <- 1',
 		'    if x > 0 then // cek',
 		'        Cetak',
+		'        output(T[10])',
 		'    endif',
 		'endprogram',
 	].join('\n');
@@ -112,6 +153,7 @@ runTest('converter QA fixes: string literals, 1-based array, trailing comments, 
 	assert.ok(go.includes('x = 1 // nilai awal'), 'trailing {comment} on assignment should convert');
 	assert.ok(go.includes('if x > 0 { // cek'), 'trailing // comment on if should convert');
 	assert.ok(go.includes('\t\tCetak()'), 'call to zero-arg procedure without () should become Cetak()');
+	verifyGoProgram('QA round 1', go, 'Budi and Ani = teman, 7 mod 2\n1');
 });
 
 runTest('diagnostics QA fixes: missing then, do, unexpected else, and missing algoritma', () => {
@@ -256,6 +298,7 @@ runTest('converter QA round 2: char output wraps var, array elem, struct field, 
 		go.includes('fmt.Println(string(c), string(T[1]), string(m.nilai), string(f()), m.nim)'),
 		`expected char args wrapped with string(), got:\n${go}`
 	);
+	verifyGoProgram('char exprs', go, '= A A A 10');
 });
 
 runTest('converter QA round 2b: f()==f() bool not wrapped, multiline comment ignored, parens in char literals', () => {
@@ -267,9 +310,7 @@ runTest('converter QA round 2b: f()==f() bool not wrapped, multiline comment ign
 		'',
 		'program UjiRegresi',
 		'kamus',
-		'    x : integer',
 		'algoritma',
-		'    x <- 1',
 		'    output(f() == f())',
 		"    output(')', (')'), ('A'))",
 		'endprogram',
@@ -284,6 +325,7 @@ runTest('converter QA round 2b: f()==f() bool not wrapped, multiline comment ign
 		go1.includes("fmt.Println(string(')'), string((')')), string(('A')))"),
 		`char literals inside parens must all wrap with string(), got:\n${go1}`
 	);
+	verifyGoProgram('f()==f() and parens', go1, 'true\n) ) A');
 
 	const commentedFuncCurly = [
 		'function f() -> integer',
@@ -295,9 +337,7 @@ runTest('converter QA round 2b: f()==f() bool not wrapped, multiline comment ign
 		'}',
 		'program UjiKomentar',
 		'kamus',
-		'    x : integer',
 		'algoritma',
-		'    x <- 0',
 		'    output(f())',
 		'endprogram',
 	].join('\n');
@@ -306,13 +346,137 @@ runTest('converter QA round 2b: f()==f() bool not wrapped, multiline comment ign
 		.replace('{ contoh dokumentasi:', '/* contoh dokumentasi:')
 		.replace('}', '*/');
 
-	for (const src of [commentedFuncCurly, commentedFuncSlash]) {
+	for (const [label, src] of [
+		['commented curly', commentedFuncCurly],
+		['commented slash', commentedFuncSlash],
+	] as const) {
 		const go = convertPseudocodeToGo(src);
 		assert.ok(
 			go.includes('fmt.Println(f())') && !go.includes('string(f())'),
 			`multiline comment must NOT override function return type, got:\n${go}`
 		);
+		verifyGoProgram(label, go, '65');
 	}
+});
+
+runTest('converter QA round 2c: pointer multiply/div without spaces, backslash & emoji char literals', () => {
+	const pointerSrc = [
+		'procedure gandakan(in/out x : integer)',
+		'algoritma',
+		'    if 2*x > 4 then',
+		'        x <- 2*x',
+		'    endif',
+		'endprocedure',
+		'',
+		'procedure bagiSepuluh(in/out x : integer)',
+		'algoritma',
+		'    x <- 12/x',
+		'endprocedure',
+		'',
+		'program UjiPointerDanChar',
+		'kamus',
+		'    v : integer',
+		'algoritma',
+		'    v <- 3',
+		'    gandakan(v)',
+		'    output(v)',
+		'    bagiSepuluh(v)',
+		'    output(v)',
+		"    output('\\\\', 'A')",
+		"    output('😀')",
+		'endprogram',
+	].join('\n');
+
+	const go = convertPseudocodeToGo(pointerSrc);
+	assert.ok(go.includes('if 2*(*x) > 4 {'), `2*x in condition must deref safely, got:\n${go}`);
+	assert.ok(go.includes('*x = 2*(*x)'), `2*x in assignment must deref safely, got:\n${go}`);
+	assert.ok(go.includes('*x = 12/(*x)'), `12/x must not form /* comment, got:\n${go}`);
+	assert.ok(
+		go.includes("fmt.Println(string('\\\\'), string('A'))"),
+		`escaped backslash char literal must split cleanly, got:\n${go}`
+	);
+	assert.ok(go.includes("fmt.Println(string('😀'))"), `emoji char literal must wrap with string(), got:\n${go}`);
+	verifyGoProgram('pointer & slash/emoji char', go, '6\n2\n\\ A\n😀');
+});
+
+runTest('diagnostics QA round 2c: := typo, empty type msg, empty elseif/if cond, elseif after else', () => {
+	const mixedTypo = [
+		'program MixedTypo',
+		'kamus',
+		'    x := integer; y : integer',
+		'algoritma',
+		'    y <- 1',
+		'endprogram',
+	].join('\n');
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		const issues = analyzeTeluDocument(mixedTypo, mode);
+		assert.ok(
+			issues.some((i) => i.code === 'invalid-declaration' && i.message.includes(':=')),
+			`${mode}: x := integer must be flagged as invalid-declaration`
+		);
+		assert.ok(
+			!issues.some((i) => i.code === 'undeclared-variable'),
+			`${mode}: y on same line must still be declared`
+		);
+	}
+
+	const emptyType = [
+		'program EmptyType',
+		'kamus',
+		'    x : ; y : integer',
+		'algoritma',
+		'    y <- 1',
+		'endprogram',
+	].join('\n');
+
+	const emptyIssues = analyzeTeluDocument(emptyType, 'strict');
+	const emptyDiag = emptyIssues.find((i) => i.code === 'invalid-declaration');
+	assert.ok(emptyDiag, 'x : must be flagged as invalid-declaration');
+	assert.ok(
+		emptyDiag.message.toLowerCase().includes('tipe') && !emptyDiag.message.includes('kurang tanda'),
+		`empty type message should mention missing type, got: ${emptyDiag.message}`
+	);
+
+	const elseifEmpty = [
+		'program ElseIfEmpty',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    x <- 1',
+		'    if x > 0 then',
+		'        output(x)',
+		'    elseif then',
+		'        output(0)',
+		'    endif',
+		'endprogram',
+	].join('\n');
+
+	assert.ok(
+		analyzeTeluDocument(elseifEmpty, 'strict').some((i) => i.code === 'missing-condition'),
+		'elseif then without condition must be flagged as missing-condition'
+	);
+
+	const afterElse = [
+		'program AfterElse',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    x <- -1',
+		'    if x > 0 then',
+		'        output(1)',
+		'    else',
+		'        output(0)',
+		'    elseif x < 0 then',
+		'        output(-1)',
+		'    endif',
+		'endprogram',
+	].join('\n');
+
+	assert.ok(
+		analyzeTeluDocument(afterElse, 'strict').some((i) => i.code === 'unexpected-else'),
+		'elseif after else must be flagged as unexpected-else'
+	);
 });
 
 runTest('diagnostics QA round 2b: semicolon kamus typo, inline elseif, zero-arg proc call without algoritma', () => {
@@ -384,6 +548,7 @@ runTest('converter: converts 01_konversi_suhu.alg cleanly', () => {
 	assert.ok(go.includes('var celcius, reamur, fahrenheit, kelvin float64'));
 	assert.ok(go.includes('fmt.Scan(&celcius)'));
 	assert.ok(go.includes('fmt.Println(reamur, fahrenheit, kelvin)'));
+	verifyGoProgram('01_konversi_suhu.alg', go);
 });
 
 runTest('converter: converts 02_percabangan_perulangan.alg cleanly', () => {
@@ -394,6 +559,7 @@ runTest('converter: converts 02_percabangan_perulangan.alg cleanly', () => {
 	assert.ok(go.includes('} else if x < 0 {'));
 	assert.ok(go.includes('for jumlahGenap > 0 {'));
 	assert.ok(go.includes('if n > 0 {\n\t\t\tbreak'));
+	verifyGoProgram('02_percabangan_perulangan.alg', go);
 });
 
 runTest('converter: converts 03_subprogram_struct_array.alg with pointers & TODO fallback', () => {
@@ -410,6 +576,7 @@ runTest('converter: converts 03_subprogram_struct_array.alg with pointers & TODO
 	assert.ok(go.includes('func cariIndex(T tabMhs, n int, targetNim int) int {'));
 	assert.ok(go.includes('tukar(&x, &y)'));
 	assert.ok(go.includes('// TODO: Tampilkan ringkasan akhir ke layar'));
+	verifyGoProgram('03_subprogram_struct_array.alg', go);
 });
 
 console.log('\nAll Tel-U Pseudocode tests passed!');

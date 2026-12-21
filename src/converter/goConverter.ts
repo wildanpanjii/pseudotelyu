@@ -261,7 +261,12 @@ function splitTopLevelArgs(argString: string): string[] {
 		const ch = argString[i];
 		if (quote) {
 			current += ch;
-			if (ch === quote && argString[i - 1] !== '\\') {
+			if (ch === '\\' && i + 1 < argString.length) {
+				current += argString[i + 1];
+				i++;
+				continue;
+			}
+			if (ch === quote) {
 				quote = null;
 			}
 			continue;
@@ -298,7 +303,8 @@ function splitTopLevelArgs(argString: string): string[] {
 
 /**
  * Dereferences scalar pointer parameters inside a procedure body (`param` -> `*param`),
- * leaving array indexing (`arr[i]`) and struct field access (`rec.field`) intact since Go auto-dereferences those.
+ * wrapping as `(*param)` right after `*` or `/` so `2*x` becomes `2*(*x)` and `10/x` never forms `/*`.
+ * Leaves array indexing (`arr[i]`) and struct field access (`rec.field`) intact since Go auto-dereferences those.
  */
 function applyPointerDereference(expr: string, pointerParams: ReadonlySet<string>): string {
 	if (pointerParams.size === 0) {
@@ -307,8 +313,11 @@ function applyPointerDereference(expr: string, pointerParams: ReadonlySet<string
 	return transformOutsideLiterals(expr, (span) => {
 		let result = span;
 		for (const param of pointerParams) {
-			const re = new RegExp(`(?<!\\.|\\*|&)\\b${param}\\b(?!\\s*[\\[.])`, 'g');
-			result = result.replace(re, `*${param}`);
+			const re = new RegExp(`(?<!\\.|&)\\b${param}\\b(?!\\s*[\\[.])`, 'g');
+			result = result.replace(re, (_match, offset: number, str: string) => {
+				const prev = offset > 0 ? str[offset - 1] : '';
+				return prev === '*' || prev === '/' ? `(*${param})` : `*${param}`;
+			});
 		}
 		return result;
 	});
@@ -566,12 +575,15 @@ export function convertPseudocodeToGo(source: string): string {
 		}
 	};
 
+	const charLiteralRegex =
+		/^'(?:\\(?:[abfnrtv\\'"]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{3})|[^'\\])'$/u;
+
 	const resolveExprTeluType = (rawExpr: string): string | undefined => {
 		const expr = stripOuterParens(rawExpr);
 		if (!expr) {
 			return undefined;
 		}
-		if (/^'(?:\\.|[^'\\])'$/.test(expr)) {
+		if (charLiteralRegex.test(expr)) {
 			return 'char';
 		}
 
@@ -976,7 +988,10 @@ export function convertPseudocodeToGo(source: string): string {
 			const segments = trimmed.split(';').map((s) => s.trim()).filter(Boolean);
 			let matchedAny = false;
 			for (const seg of segments) {
-				const varMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(seg);
+				const varMatch =
+					/^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(?!=)([A-Za-z_]\w*(?:\s*\[[^\]]*\]\s*of\s+.+)?)\s*$/i.exec(
+						seg
+					);
 				if (varMatch) {
 					const nameList = varMatch[1].split(',').map((n) => n.trim()).filter(Boolean);
 					for (const name of nameList) {
