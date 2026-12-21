@@ -1,0 +1,298 @@
+# Spesifikasi Sintaks Baku Notasi Algoritmik Telkom University (Go Edition)
+
+> **Acuan Tunggal (*Single Source of Truth*)** untuk **Orang 1** (Grammar & Snippets), **Orang 2** (Autocomplete, Hover, Linter & Go Converter), dan **Orang 3** (QA & Dokumentasi).
+>
+> Disusun berdasarkan PRD serta materi resmi LMS Telkom University: **CAK1BAB3 (Alpro 1, Week 01–16)** dan **CAK1IAB4 (Alpro 2, Week 01–12 & Latihan UTS/UAS)**.
+
+---
+
+## 1. Identitas Bahasa & Mode Validasi
+
+- **Language ID:** `telu-pseudo`
+- **Ekstensi File:** `.alg`
+- **Mode Validasi (`teluPseudo.mode`):**
+  - `strict` *(default)*: mewajibkan `endprogram`, penugasan wajib `<-`, blok wajib ditutup eksplisit, variabel wajib dideklarasikan di `kamus`.
+  - `relaxed`: mengizinkan alias umum (`const`, `read`, `write`, `print`, `elseif`, `=`), dan tidak mewajibkan `endprogram`.
+
+---
+
+## 2. Struktur Program & Komentar
+
+### Struktur Utama
+```pseudo
+program Nama_Program
+{deskripsi singkat program}
+kamus
+    {deklarasi konstanta, tipe bentukan, variabel, dan forward subprogram}
+algoritma
+    {kumpulan instruksi}
+endprogram
+```
+
+- **Nama Program:** satu token tanpa spasi (garis bawah `_` diperbolehkan, misal `Cetak_Barisan`).
+- **Komentar:**
+  - Kurung kurawal `{ ... }` (standar utama Tel-U, termasuk `{I.S. ... F.S. ...}` pada prosedur).
+  - Blok `/* ... */` dan satu baris `// ...` (didukung untuk kenyamanan pengguna Go).
+- **Padanan Go:**
+```go
+package main
+
+import "fmt"
+
+func main() {
+    // deklarasi variabel & instruksi
+}
+```
+
+---
+
+## 3. Tipe Data, Deklarasi, Konstanta & Tipe Bentukan
+
+### 3.1 Tipe Dasar
+| Notasi Tel-U | Padanan Go | Catatan |
+|---|---|---|
+| `integer` | `int` | Bilangan bulat |
+| `real` | `float64` | Bilangan riil / desimal |
+| `char` | `rune` | Karakter tunggal dengan kutip tunggal `'a'` (beberapa slide juga memakai `byte`) |
+| `string` | `string` | Teks dengan kutip ganda `"halo"`, panjang via `len(s)` |
+| `boolean` | `bool` | Literal `true`, `false` |
+
+### 3.2 Deklarasi Variabel (di dalam `kamus`)
+```pseudo
+suhu : real
+a1, a2, a3 : char
+a : integer; b : real
+```
+Padanan Go: `var suhu float64`, `var a1, a2, a3 rune`.
+
+### 3.3 Konstanta
+```pseudo
+constant PI : real = 3.14
+constant NMAX : integer = 2021
+```
+*(Alias di slide/ujian: `const nMax : integer = 37`)*
+Padanan Go: `const PI float64 = 3.14`, `const NMAX int = 2021`.
+
+### 3.4 Tipe Bentukan (`type`)
+1. **Type Alias:**
+   ```pseudo
+   type bilangan : integer
+   ```
+   Padanan Go: `type bilangan int`
+
+2. **Struct / Record:**
+   ```pseudo
+   type lulusan <
+       nama, nim : string
+       semester : integer
+       eprt, ipk : real
+   >
+   ```
+   *(Varian satu baris: `type student < name, sid : string ; gpa : real >`)*
+   Akses field menggunakan titik: `mhs.nama`, `t[i].ipk`.
+   Padanan Go:
+   ```go
+   type lulusan struct {
+       nama, nim string
+       semester  int
+       eprt, ipk float64
+   }
+   ```
+
+3. **Array (1-based & 0-based):**
+   ```pseudo
+   arr : array [1..10] of integer
+   type tabInt : array [0..NMAX-1] of integer
+   type tabLulus : array [0..NMAX-1] of lulusan
+   ```
+   Padanan Go:
+   - `var arr [10]int` *(catatan: indeks Go selalu 0-based)*
+   - `type tabInt [NMAX]int`
+   - `type tabLulus [NMAX]lulusan`
+
+---
+
+## 4. Operator & Prioritas
+
+### 4.1 Penugasan (Assignment)
+| Notasi Tel-U | Padanan Go | Catatan |
+|---|---|---|
+| `<-` (atau `←`) | `=` | Standar baku (wajib di `strict` mode) |
+
+### 4.2 Aritmetika & Bitwise
+| Notasi Tel-U | Padanan Go | Catatan |
+|---|---|---|
+| `+`, `-`, `*` | `+`, `-`, `*` | Aritmetika dasar & unary `+/-` |
+| `/` | `/` | Pembagian riil; di Go operand `int` perlu cast `float64(...)` |
+| `div` | `/` | Pembagian bulat pada `int` (`71 div 21` = `3`) |
+| `mod` | `%` | Sisa bagi (`71 mod 21` = `8`) |
+| `^` | `math.Pow` / `^` | Pangkat di tabel prioritas Alpro 1; XOR di bitwise |
+| `<<`, `>>`, `&`, `\|` | `<<`, `>>`, `&`, `\|` | Operator bitwise |
+
+### 4.3 Relasional & Logika
+| Notasi Tel-U | Padanan Go | Catatan |
+|---|---|---|
+| `==` (atau `=` di kondisi) | `==` | Persamaan nilai |
+| `!=` (alias `<>`) | `!=` | Pertidaksamaan |
+| `<`, `<=`, `>`, `>=` | `<`, `<=`, `>`, `>=` | Perbandingan |
+| `and` | `&&` | Logika DAN |
+| `or` | `\|\|` | Logika ATAU |
+| `not` | `!` | Negasi logika |
+
+### 4.4 Urutan Prioritas Operator (Tertinggi ke Terendah)
+1. `()`
+2. `^`
+3. Unary `+`, `-`
+4. `*`, `/`, `mod`, `div`
+5. Binary `+`, `-`
+6. `<`, `<=`, `>`, `>=`, `==`, `!=`
+7. `not`
+8. `and`
+9. `or`
+
+---
+
+## 5. Input / Output & Fungsi Bawaan
+
+| Notasi Tel-U | Alias | Padanan Go |
+|---|---|---|
+| `input(x, y)` | `read`, `scan` | `fmt.Scan(&x, &y)` |
+| `output(x, y)` | `write`, `print` | `fmt.Println(x, y)` |
+| `len(s)` | — | `len(s)` |
+
+---
+
+## 6. Struktur Kontrol (Percabangan & Perulangan)
+
+### 6.1 Percabangan (`if ... then ... else if ... else ... endif`)
+```pseudo
+if kondisi1 then
+    aksi1
+else if kondisi2 then
+    aksi2
+else
+    aksi3
+endif
+```
+*(Catatan: Alpro 1 & 2 menggunakan dua kata `else if`, bukan `elseif`.)*
+
+Padanan Go:
+```go
+if kondisi1 {
+    aksi1
+} else if kondisi2 {
+    aksi2
+} else {
+    aksi3
+}
+```
+
+### 6.2 Perulangan `for` (Inklusif)
+```pseudo
+for i <- init to end do
+    aksi
+endfor
+```
+Padanan Go:
+```go
+for i = init; i <= end; i++ {
+    aksi
+}
+```
+
+### 6.3 Perulangan `while` (Pre-test)
+```pseudo
+while kondisi do
+    aksi
+endwhile
+```
+Padanan Go:
+```go
+for kondisi {
+    aksi
+}
+```
+
+### 6.4 Perulangan `repeat ... until` (Post-test)
+```pseudo
+repeat
+    aksi
+until kondisi_berhenti
+```
+Padanan Go:
+```go
+for {
+    aksi
+    if kondisi_berhenti {
+        break
+    }
+}
+```
+
+---
+
+## 7. Subprogram (`procedure` & `function`)
+
+### 7.1 Procedure
+```pseudo
+procedure cekSama(in/out hasil : boolean, in a, b : string)
+{I.S. terdefinisi dua string a dan b
+ F.S. hasil bernilai true jika a sama dengan b, false jika tidak}
+algoritma
+    hasil <- a == b
+endprocedure
+```
+- Mode parameter:
+  - `in`: *pass by value* → `param T`
+  - `out` / `in/out`: *pass by reference* → `param *T` (di dalam body `*param`, saat pemanggilan `&arg`)
+- Padanan Go:
+```go
+func cekSama(hasil *bool, a, b string) {
+    /* I.S. ... F.S. ... */
+    *hasil = a == b
+}
+```
+
+### 7.2 Function
+```pseudo
+function hitung(x, y : integer) -> integer
+{mengembalikan nilai 2x + y - 5}
+kamus
+    hasil : integer
+algoritma
+    hasil <- 2*x + y - 5
+    return hasil
+endfunction
+```
+- Panah tipe kembali: `->` (ASCII) atau `→` (Unicode).
+- Parameter fungsi bersifat `in` (*pass by value*), blok `kamus` lokal bersifat opsional jika tidak ada variabel lokal (misal fungsi rekursif).
+- Padanan Go:
+```go
+func hitung(x, y int) int {
+    var hasil int
+    hasil = 2*x + y - 5
+    return hasil
+}
+```
+
+### 7.3 Deklarasi Forward Subprogram di `kamus`
+Di soal ujian Alpro 2, subprogram pembantu sering dideklarasikan di dalam blok `kamus` pemanggilnya:
+```pseudo
+kamus
+    procedure tukar(in/out a, b : integer)
+    function maksimum(T : tabInt, N : integer) -> integer
+```
+
+---
+
+## 8. Pasangan Blok Baku (Acuan Linter & Folding)
+
+| Pembuka | Penutup | Keterangan |
+|---|---|---|
+| `program` | `endprogram` | Wajib di `strict` mode |
+| `procedure` | `endprocedure` | Wajib ditutup |
+| `function` | `endfunction` | Wajib ditutup |
+| `if` | `endif` | Wajib ditutup |
+| `while` | `endwhile` | Wajib ditutup |
+| `for` | `endfor` | Wajib ditutup |
+| `repeat` | `until` | Diikuti `<kondisi>` |

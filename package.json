@@ -1,0 +1,64 @@
+{
+  "name": "telu-pseudocode-go",
+  "displayName": "Tel-U Pseudocode (Go Edition)",
+  "description": "Ekstensi VS Code untuk Notasi Algoritmik gaya Telkom University dengan dukungan Go (Golang).",
+  "version": "0.1.0",
+  "publisher": "telu-pseudocode",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:telu-pseudo"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "telu-pseudo",
+        "aliases": [
+          "Tel-U Pseudocode",
+          "telu-pseudo"
+        ],
+        "extensions": [
+          ".alg"
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "teluPseudo.convertToGo",
+        "title": "Tel-U Pseudo: Convert to Go"
+      }
+    ],
+    "configuration": {
+      "title": "Tel-U Pseudocode",
+      "properties": {
+        "teluPseudo.mode": {
+          "type": "string",
+          "enum": [
+            "strict",
+            "relaxed"
+          ],
+          "default": "strict",
+          "description": "Mode validasi notasi algoritmik Tel-U: 'strict' mewajibkan endprogram & aturan ketat, 'relaxed' lebih fleksibel."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node out/test/runTests.js"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.7.2"
+  }
+}
