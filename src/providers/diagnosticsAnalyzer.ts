@@ -29,17 +29,30 @@ interface UnclosedComment {
 	readonly kind: '{' | '/*';
 }
 
+interface InvalidCharLiteral {
+	readonly line: number;
+	readonly startCol: number;
+	readonly endCol: number;
+	readonly literal: string;
+}
+
 interface MaskResult {
 	readonly lines: string[];
 	readonly unclosedComments: UnclosedComment[];
+	readonly invalidCharLiterals: InvalidCharLiteral[];
 }
+
+const VALID_CHAR_LITERAL_REGEX =
+	/^'(?:\\(?:[abfnrtv\\']|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{3})|[^'\\])'$/u;
 
 /**
  * Replaces comments (`{...}`, `/*...*\/`, `//...`) and string/char literals with spaces
- * while keeping exact line breaks and column offsets intact, and records unclosed block comments.
+ * while keeping exact line breaks and column offsets intact, and records unclosed block comments
+ * and invalid single-quoted char literals.
  */
 function maskCommentsAndStrings(text: string): MaskResult {
 	const chars = text.split('');
+	const invalidCharLiterals: InvalidCharLiteral[] = [];
 	let i = 0;
 	let line = 0;
 	let col = 0;
@@ -47,6 +60,7 @@ function maskCommentsAndStrings(text: string): MaskResult {
 	let inBlock = false;
 	let inLine = false;
 	let quote: '"' | "'" | null = null;
+	let charStart: { line: number; col: number; idx: number } | null = null;
 	let commentOpen: UnclosedComment | null = null;
 
 	while (i < chars.length) {
@@ -56,6 +70,7 @@ function maskCommentsAndStrings(text: string): MaskResult {
 		if (ch === '\n') {
 			inLine = false;
 			quote = null;
+			charStart = null;
 			line++;
 			col = 0;
 			i++;
@@ -105,7 +120,19 @@ function maskCommentsAndStrings(text: string): MaskResult {
 				continue;
 			}
 			if (ch === quote) {
+				if (quote === "'" && charStart) {
+					const literal = text.slice(charStart.idx, i + 1);
+					if (!VALID_CHAR_LITERAL_REGEX.test(literal)) {
+						invalidCharLiterals.push({
+							line: charStart.line,
+							startCol: charStart.col,
+							endCol: col + 1,
+							literal,
+						});
+					}
+				}
 				quote = null;
+				charStart = null;
 			}
 			i++;
 			col++;
@@ -139,6 +166,9 @@ function maskCommentsAndStrings(text: string): MaskResult {
 		}
 		if (ch === '"' || ch === "'") {
 			quote = ch;
+			if (ch === "'") {
+				charStart = { line, col, idx: i };
+			}
 			chars[i] = ' ';
 			i++;
 			col++;
@@ -152,6 +182,7 @@ function maskCommentsAndStrings(text: string): MaskResult {
 	return {
 		lines: chars.join('').split(/\r?\n/),
 		unclosedComments: commentOpen ? [commentOpen] : [],
+		invalidCharLiterals,
 	};
 }
 
@@ -250,7 +281,7 @@ function hasAlgoritmaAhead(maskedLines: readonly string[], fromLineIdx: number):
  */
 export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict'): LintIssue[] {
 	const issues: LintIssue[] = [];
-	const { lines: maskedLines, unclosedComments } = maskCommentsAndStrings(text);
+	const { lines: maskedLines, unclosedComments, invalidCharLiterals } = maskCommentsAndStrings(text);
 	for (const uc of unclosedComments) {
 		const expected = uc.kind === '{' ? '}' : '*/';
 		issues.push({
@@ -260,6 +291,19 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 			message: `Komentar '${uc.kind}' belum ditutup dengan '${expected}' sehingga sisa berkas terabaikan.`,
 			severity: mode === 'strict' ? 'error' : 'warning',
 			code: 'unclosed-comment',
+		});
+	}
+	for (const ic of invalidCharLiterals) {
+		const isEscapedQuote = ic.literal === "'\\\"'";
+		issues.push({
+			line: ic.line,
+			startCol: ic.startCol,
+			endCol: ic.endCol,
+			message: isEscapedQuote
+				? "Escape '\\\"' tidak valid pada literal char di Go; gunakan '\"' tanpa backslash."
+				: 'Literal char harus berisi tepat satu karakter Unicode (bukan kosong atau gabungan beberapa kode).',
+			severity: 'error',
+			code: 'invalid-char-literal',
 		});
 	}
 	const blockStack: OpenBlock[] = [];
@@ -601,6 +645,17 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 							code: 'missing-condition',
 						});
 					}
+				} else if (
+					!/^for\s+[A-Za-z_]\w*\s*(?:<-|←|=)\s*\S.+\bto\b\s+\S.+\bdo\b/i.test(trimmed)
+				) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: "Format perulangan 'for' harus 'for <var> <- <awal> to <akhir> do'.",
+						severity: 'error',
+						code: 'invalid-for-header',
+					});
 				}
 				if (/\bdo\s+\S/i.test(trimmed)) {
 					issues.push({
@@ -730,7 +785,7 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 			}
 
 			const lhsMatch =
-				/^(?:for\s+)?([A-Za-z_]\w*)(?:\[[^\]]*\])?(?:\.[A-Za-z_]\w*)*\s*(?:<-|←)/.exec(
+				/^(?:for\s+)?([A-Za-z_]\w*)(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*\s*(?:<-|←)/.exec(
 					trimmed
 				);
 			if (lhsMatch) {
