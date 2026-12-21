@@ -555,6 +555,53 @@ runTest('QA round 3: for do, invalid char literals, and 2D array declaration + i
 	verifyGoProgram('2D matrix & char', go, '7 9 Z Z');
 });
 
+runTest('QA round 3b: M[i,j] inside parentheses/calls/conditions & char-literal for loop', () => {
+	const src = [
+		'function dua(v : integer) -> integer',
+		'algoritma',
+		'    return v * 2',
+		'endfunction',
+		'',
+		'program UjiRound3b',
+		'kamus',
+		'    M : array [1..2, 1..2] of integer',
+		'    x : integer',
+		'    c : char',
+		'algoritma',
+		'    M[1,1] <- 3',
+		'    M[2,2] <- 4',
+		'    x <- (M[1,1] + M[2,2]) * 2',
+		'    output(x)',
+		'    x <- dua(M[1,1])',
+		'    output(x)',
+		'    output(dua(M[2,2]))',
+		'    if (M[1,1] > 0) and (M[2,2] > 0) then',
+		'        output("ok")',
+		'    endif',
+		"    for c <- 'a' to 'c' do { loop char }",
+		'        output(c)',
+		'    endfor',
+		'endprogram',
+	].join('\n');
+
+	assert.equal(
+		analyzeTeluDocument(src, 'strict').length,
+		0,
+		'char-literal for loop and parenthesized 2D indexing must pass strict linter with 0 issues'
+	);
+
+	const go = convertPseudocodeToGo(src);
+	assert.ok(go.includes('x = (M[1][1] + M[2][2]) * 2'), `parenthesized M[i,j] must convert, got:\n${go}`);
+	assert.ok(go.includes('x = dua(M[1][1])'), `call arg M[i,j] must convert, got:\n${go}`);
+	assert.ok(go.includes('fmt.Println(dua(M[2][2]))'), `nested call arg M[i,j] must convert, got:\n${go}`);
+	assert.ok(
+		go.includes('if (M[1][1] > 0) && (M[2][2] > 0) {'),
+		`condition parenthesized M[i,j] must convert, got:\n${go}`
+	);
+	assert.ok(go.includes("for c = 'a'; c <= 'c'; c++ {"), `char for loop must convert, got:\n${go}`);
+	verifyGoProgram('QA round 3b', go, '14\n6\n8\nok\na\nb\nc');
+});
+
 runTest('diagnostics QA round 2b: semicolon kamus typo, inline elseif, zero-arg proc call without algoritma', () => {
 	const semiKamus = [
 		'program UjiSemi',

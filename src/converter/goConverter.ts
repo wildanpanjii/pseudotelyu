@@ -197,12 +197,14 @@ function convertArrayDimToGo(dim: string): string {
 
 /**
  * Converts comma-separated multi-dimensional array indexing outside quotes and function calls
- * (e.g. `M[1, 2]` -> `M[1][2]`, `M[f(a, b), j]` -> `M[f(a, b)][j]`).
+ * using a unified delimiter stack so `M[i,j]` inside parentheses is also converted:
+ * - `(M[1,1] + M[2,2]) * 2` -> `(M[1][1] + M[2][2]) * 2`
+ * - `dua(M[1,1])` -> `dua(M[1][1])`
+ * - `M[f(a, b), j]` -> `M[f(a, b)][j]`
  */
 function convertMultiDimIndexing(expr: string): string {
 	let result = '';
-	let parenDepth = 0;
-	let bracketDepth = 0;
+	const stack: ('(' | '[')[] = [];
 	let quote: '"' | "'" | null = null;
 
 	for (let i = 0; i < expr.length; i++) {
@@ -222,19 +224,20 @@ function convertMultiDimIndexing(expr: string): string {
 		if (ch === '"' || ch === "'") {
 			quote = ch;
 			result += ch;
-		} else if (ch === '(') {
-			parenDepth++;
+		} else if (ch === '(' || ch === '[') {
+			stack.push(ch);
 			result += ch;
 		} else if (ch === ')') {
-			parenDepth = Math.max(0, parenDepth - 1);
-			result += ch;
-		} else if (ch === '[') {
-			bracketDepth++;
+			if (stack[stack.length - 1] === '(') {
+				stack.pop();
+			}
 			result += ch;
 		} else if (ch === ']') {
-			bracketDepth = Math.max(0, bracketDepth - 1);
+			if (stack[stack.length - 1] === '[') {
+				stack.pop();
+			}
 			result += ch;
-		} else if (ch === ',' && bracketDepth > 0 && parenDepth === 0) {
+		} else if (ch === ',' && stack[stack.length - 1] === '[') {
 			result = result.trimEnd() + '][';
 			while (i + 1 < expr.length && expr[i + 1] === ' ') {
 				i++;

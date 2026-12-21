@@ -38,6 +38,7 @@ interface InvalidCharLiteral {
 
 interface MaskResult {
 	readonly lines: string[];
+	readonly commentStrippedLines: string[];
 	readonly unclosedComments: UnclosedComment[];
 	readonly invalidCharLiterals: InvalidCharLiteral[];
 }
@@ -47,11 +48,12 @@ const VALID_CHAR_LITERAL_REGEX =
 
 /**
  * Replaces comments (`{...}`, `/*...*\/`, `//...`) and string/char literals with spaces
- * while keeping exact line breaks and column offsets intact, and records unclosed block comments
- * and invalid single-quoted char literals.
+ * while keeping exact line breaks and column offsets intact. Also produces `commentStrippedLines`
+ * (comments masked, string/char literals preserved) for validating headers like `for c <- 'a' to 'c' do`.
  */
 function maskCommentsAndStrings(text: string): MaskResult {
 	const chars = text.split('');
+	const noCommentChars = text.split('');
 	const invalidCharLiterals: InvalidCharLiteral[] = [];
 	let i = 0;
 	let line = 0;
@@ -83,12 +85,14 @@ function maskCommentsAndStrings(text: string): MaskResult {
 
 		if (inLine) {
 			chars[i] = ' ';
+			noCommentChars[i] = ' ';
 			i++;
 			col++;
 			continue;
 		}
 		if (inCurly) {
 			chars[i] = ' ';
+			noCommentChars[i] = ' ';
 			if (ch === '}') {
 				inCurly = false;
 				commentOpen = null;
@@ -99,8 +103,10 @@ function maskCommentsAndStrings(text: string): MaskResult {
 		}
 		if (inBlock) {
 			chars[i] = ' ';
+			noCommentChars[i] = ' ';
 			if (ch === '*' && next === '/') {
 				chars[i + 1] = ' ';
+				noCommentChars[i + 1] = ' ';
 				inBlock = false;
 				commentOpen = null;
 				i += 2;
@@ -143,6 +149,8 @@ function maskCommentsAndStrings(text: string): MaskResult {
 			inLine = true;
 			chars[i] = ' ';
 			chars[i + 1] = ' ';
+			noCommentChars[i] = ' ';
+			noCommentChars[i + 1] = ' ';
 			i += 2;
 			col += 2;
 			continue;
@@ -152,6 +160,8 @@ function maskCommentsAndStrings(text: string): MaskResult {
 			commentOpen = { line, col, kind: '/*' };
 			chars[i] = ' ';
 			chars[i + 1] = ' ';
+			noCommentChars[i] = ' ';
+			noCommentChars[i + 1] = ' ';
 			i += 2;
 			col += 2;
 			continue;
@@ -160,6 +170,7 @@ function maskCommentsAndStrings(text: string): MaskResult {
 			inCurly = true;
 			commentOpen = { line, col, kind: '{' };
 			chars[i] = ' ';
+			noCommentChars[i] = ' ';
 			i++;
 			col++;
 			continue;
@@ -181,6 +192,7 @@ function maskCommentsAndStrings(text: string): MaskResult {
 
 	return {
 		lines: chars.join('').split(/\r?\n/),
+		commentStrippedLines: noCommentChars.join('').split(/\r?\n/),
 		unclosedComments: commentOpen ? [commentOpen] : [],
 		invalidCharLiterals,
 	};
@@ -281,7 +293,12 @@ function hasAlgoritmaAhead(maskedLines: readonly string[], fromLineIdx: number):
  */
 export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict'): LintIssue[] {
 	const issues: LintIssue[] = [];
-	const { lines: maskedLines, unclosedComments, invalidCharLiterals } = maskCommentsAndStrings(text);
+	const {
+		lines: maskedLines,
+		commentStrippedLines,
+		unclosedComments,
+		invalidCharLiterals,
+	} = maskCommentsAndStrings(text);
 	for (const uc of unclosedComments) {
 		const expected = uc.kind === '{' ? '}' : '*/';
 		issues.push({
@@ -633,8 +650,9 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					code: 'missing-do',
 				});
 			} else if (kw === 'while' || kw === 'for') {
+				const headerWithLiterals = commentStrippedLines[lineIdx].trim();
 				if (kw === 'while') {
-					const condMatch = /^while\b(.*?)\bdo\b/i.exec(trimmed);
+					const condMatch = /^while\b(.*?)\bdo\b/i.exec(headerWithLiterals);
 					if (condMatch && !condMatch[1].trim()) {
 						issues.push({
 							line: lineIdx,
@@ -646,7 +664,9 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 						});
 					}
 				} else if (
-					!/^for\s+[A-Za-z_]\w*\s*(?:<-|←|=)\s*\S.+\bto\b\s+\S.+\bdo\b/i.test(trimmed)
+					!/^for\s+[A-Za-z_]\w*\s*(?:<-|←|=)\s*\S.+\bto\b\s+\S.+\bdo\b/i.test(
+						headerWithLiterals
+					)
 				) {
 					issues.push({
 						line: lineIdx,
