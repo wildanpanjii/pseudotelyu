@@ -17,22 +17,37 @@ interface OpenBlock {
 	readonly line: number;
 	readonly col: number;
 	readonly strictOnly: boolean;
+	hasElse?: boolean;
 }
 
 const OPENER_TO_PAIR = new Map(BLOCK_PAIRS.map((p) => [p.open, p]));
 const CLOSER_TO_PAIR = new Map(BLOCK_PAIRS.map((p) => [p.close, p]));
 
+interface UnclosedComment {
+	readonly line: number;
+	readonly col: number;
+	readonly kind: '{' | '/*';
+}
+
+interface MaskResult {
+	readonly lines: string[];
+	readonly unclosedComments: UnclosedComment[];
+}
+
 /**
  * Replaces comments (`{...}`, `/*...*\/`, `//...`) and string/char literals with spaces
- * while keeping exact line breaks and column offsets intact.
+ * while keeping exact line breaks and column offsets intact, and records unclosed block comments.
  */
-function maskCommentsAndStrings(text: string): string[] {
+function maskCommentsAndStrings(text: string): MaskResult {
 	const chars = text.split('');
 	let i = 0;
+	let line = 0;
+	let col = 0;
 	let inCurly = false;
 	let inBlock = false;
 	let inLine = false;
 	let quote: '"' | "'" | null = null;
+	let commentOpen: UnclosedComment | null = null;
 
 	while (i < chars.length) {
 		const ch = chars[i];
@@ -41,6 +56,8 @@ function maskCommentsAndStrings(text: string): string[] {
 		if (ch === '\n') {
 			inLine = false;
 			quote = null;
+			line++;
+			col = 0;
 			i++;
 			continue;
 		}
@@ -52,14 +69,17 @@ function maskCommentsAndStrings(text: string): string[] {
 		if (inLine) {
 			chars[i] = ' ';
 			i++;
+			col++;
 			continue;
 		}
 		if (inCurly) {
 			chars[i] = ' ';
 			if (ch === '}') {
 				inCurly = false;
+				commentOpen = null;
 			}
 			i++;
+			col++;
 			continue;
 		}
 		if (inBlock) {
@@ -67,10 +87,13 @@ function maskCommentsAndStrings(text: string): string[] {
 			if (ch === '*' && next === '/') {
 				chars[i + 1] = ' ';
 				inBlock = false;
+				commentOpen = null;
 				i += 2;
+				col += 2;
 				continue;
 			}
 			i++;
+			col++;
 			continue;
 		}
 		if (quote) {
@@ -78,12 +101,14 @@ function maskCommentsAndStrings(text: string): string[] {
 			if (ch === '\\' && next && next !== '\n') {
 				chars[i + 1] = ' ';
 				i += 2;
+				col += 2;
 				continue;
 			}
 			if (ch === quote) {
 				quote = null;
 			}
 			i++;
+			col++;
 			continue;
 		}
 
@@ -92,32 +117,42 @@ function maskCommentsAndStrings(text: string): string[] {
 			chars[i] = ' ';
 			chars[i + 1] = ' ';
 			i += 2;
+			col += 2;
 			continue;
 		}
 		if (ch === '/' && next === '*') {
 			inBlock = true;
+			commentOpen = { line, col, kind: '/*' };
 			chars[i] = ' ';
 			chars[i + 1] = ' ';
 			i += 2;
+			col += 2;
 			continue;
 		}
 		if (ch === '{') {
 			inCurly = true;
+			commentOpen = { line, col, kind: '{' };
 			chars[i] = ' ';
 			i++;
+			col++;
 			continue;
 		}
 		if (ch === '"' || ch === "'") {
 			quote = ch;
 			chars[i] = ' ';
 			i++;
+			col++;
 			continue;
 		}
 
 		i++;
+		col++;
 	}
 
-	return chars.join('').split(/\r?\n/);
+	return {
+		lines: chars.join('').split(/\r?\n/),
+		unclosedComments: commentOpen ? [commentOpen] : [],
+	};
 }
 
 /** Extracts parameter identifiers from a procedure/function header parameter list */
@@ -141,15 +176,97 @@ function extractParamNames(paramList: string): string[] {
 	return names;
 }
 
+/** Returns true if a trimmed line looks like an algorithmic instruction rather than a kamus declaration */
+function looksLikeInstruction(
+	trimmed: string,
+	declaredProcedures: ReadonlySet<string>
+): boolean {
+	return (
+		/^(if|else|elseif|while|for|repeat|until|return)\b/i.test(trimmed) ||
+		/^[A-Za-z_]\w*\s*\(/.test(trimmed) ||
+		/(?:<-|←|=)/.test(trimmed) ||
+		(/^[A-Za-z_]\w*$/.test(trimmed) && declaredProcedures.has(trimmed))
+	);
+}
+
+/** Pre-scans masked lines for zero-parameter procedure names (callable without `()`) */
+function collectDeclaredProcedureNames(maskedLines: readonly string[]): Set<string> {
+	const names = new Set<string>();
+	for (const line of maskedLines) {
+		const m = /^\s*procedure\s+([A-Za-z_]\w*)(?:\s*\(\s*\))?\s*$/i.exec(line);
+		if (m) {
+			names.add(m[1]);
+		}
+	}
+	return names;
+}
+
+/** Formats an accurate Indonesian error message for a malformed kamus declaration */
+function formatInvalidDeclarationMessage(text: string): string {
+	if (/:=/.test(text)) {
+		return "Format deklarasi di 'kamus' harus 'nama : tipe' (gunakan ':', bukan ':=').";
+	}
+	if (/:\s*$/.test(text)) {
+		return "Tipe data belum dituliskan setelah tanda ':' pada deklarasi di 'kamus'.";
+	}
+	if (/=/.test(text)) {
+		return "Format deklarasi di 'kamus' harus 'nama : tipe' (gunakan ':', bukan '=').";
+	}
+	return "Format deklarasi di 'kamus' harus 'nama : tipe' (kurang tanda ':').";
+}
+
+/** Returns true if a trimmed line looks like a typo'd kamus declaration using `=` or `:=` instead of `:` */
+function looksLikeTypoDeclaration(trimmed: string, knownTypes: ReadonlySet<string>): boolean {
+	const eqMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:?=\s*(.+)$/.exec(trimmed);
+	if (!eqMatch) {
+		return false;
+	}
+	const rhs = eqMatch[2].trim().toLowerCase();
+	if (/^array\b/.test(rhs)) {
+		return true;
+	}
+	return knownTypes.has(rhs);
+}
+
+/** Looks ahead in the current unit to check whether an `algoritma` header appears later */
+function hasAlgoritmaAhead(maskedLines: readonly string[], fromLineIdx: number): boolean {
+	for (let k = fromLineIdx + 1; k < maskedLines.length; k++) {
+		const t = maskedLines[k].trim().toLowerCase();
+		if (!t) {
+			continue;
+		}
+		if (/^algoritma\b/.test(t)) {
+			return true;
+		}
+		if (/^(endprogram|endprocedure|endfunction|program)\b/.test(t)) {
+			return false;
+		}
+	}
+	return false;
+}
+
 /**
  * Pure linter analyzer for Tel-U pseudocode documents (no VS Code host dependency).
  */
 export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict'): LintIssue[] {
 	const issues: LintIssue[] = [];
-	const maskedLines = maskCommentsAndStrings(text);
+	const { lines: maskedLines, unclosedComments } = maskCommentsAndStrings(text);
+	for (const uc of unclosedComments) {
+		const expected = uc.kind === '{' ? '}' : '*/';
+		issues.push({
+			line: uc.line,
+			startCol: uc.col,
+			endCol: uc.col + uc.kind.length,
+			message: `Komentar '${uc.kind}' belum ditutup dengan '${expected}' sehingga sisa berkas terabaikan.`,
+			severity: mode === 'strict' ? 'error' : 'warning',
+			code: 'unclosed-comment',
+		});
+	}
 	const blockStack: OpenBlock[] = [];
 
 	const globalDeclared = new Set<string>();
+	const knownTypes = new Set<string>(['integer', 'real', 'char', 'string', 'boolean']);
+	const declaredProcedures = collectDeclaredProcedureNames(maskedLines);
 	let scopeDeclared = new Set<string>();
 	let currentSection: 'top' | 'kamus' | 'algoritma' = 'top';
 	let currentUnit: 'none' | 'program' | 'procedure' | 'function' = 'none';
@@ -174,7 +291,9 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 			}
 			continue;
 		}
-		if (/^type\s+[A-Za-z_]\w*/i.test(trimmed)) {
+		const typeDeclMatch = /^type\s+([A-Za-z_]\w*)/i.exec(trimmed);
+		if (typeDeclMatch) {
+			knownTypes.add(typeDeclMatch[1].toLowerCase());
 			if (trimmed.includes('<') && !trimmed.includes('>')) {
 				inStructType = true;
 			}
@@ -274,68 +393,153 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 			if (/^(endprogram|endprocedure|endfunction)\b/i.test(trimmed)) {
 				// Fall through to block closer check below
 			} else {
-				const segments = trimmed.split(';');
-				let parsedDeclaration = false;
-				for (const seg of segments) {
-					const segTrimmed = seg.trim();
+				const invalidSegments: { text: string; startCol: number; endCol: number }[] = [];
+				let validCount = 0;
+				let searchOffset = 0;
+
+				for (const rawSeg of rawLine.split(';')) {
+					const segStart = searchOffset;
+					searchOffset += rawSeg.length + 1;
+					const segTrimmed = rawSeg.trim();
 					if (!segTrimmed) {
 						continue;
 					}
-					const varMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:/.exec(segTrimmed);
-					if (!varMatch) {
-						continue;
-					}
-					parsedDeclaration = true;
-					for (const namePart of varMatch[1].split(',')) {
-						const id = namePart.trim();
-						if (id) {
-							scopeDeclared.add(id);
+					const leadWs = rawSeg.search(/\S/);
+					const absStart = segStart + Math.max(0, leadWs);
+					const absEnd = absStart + segTrimmed.length;
+
+					const varMatch =
+						/^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(?!=)([A-Za-z_]\w*(?:\s*\[[^\]]*\]\s*of\s+.+)?)\s*$/i.exec(
+							segTrimmed
+						);
+					if (varMatch) {
+						validCount++;
+						for (const namePart of varMatch[1].split(',')) {
+							const id = namePart.trim();
+							if (id) {
+								scopeDeclared.add(id);
+							}
 						}
+					} else {
+						invalidSegments.push({ text: segTrimmed, startCol: absStart, endCol: absEnd });
 					}
 				}
-				if (parsedDeclaration) {
+
+				if (validCount > 0) {
+					for (const bad of invalidSegments) {
+						issues.push({
+							line: lineIdx,
+							startCol: bad.startCol,
+							endCol: bad.endCol,
+							message: formatInvalidDeclarationMessage(bad.text),
+							severity: mode === 'strict' ? 'error' : 'warning',
+							code: 'invalid-declaration',
+						});
+					}
 					continue;
 				}
-				// Instruction inside `kamus` because `algoritma` header was omitted
-				if (currentUnit !== 'none' && !sawAlgoritmaInUnit && !reportedMissingAlgoritma) {
+
+				const isTypoDecl =
+					looksLikeTypoDeclaration(trimmed, knownTypes) ||
+					hasAlgoritmaAhead(maskedLines, lineIdx);
+				// Only switch out of `kamus` when there is NO `algoritma` ahead and line is a real instruction
+				if (!isTypoDecl && looksLikeInstruction(trimmed, declaredProcedures)) {
+					if (currentUnit !== 'none' && !sawAlgoritmaInUnit && !reportedMissingAlgoritma) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: rawLine.length,
+							message: `Instruksi ditulis tanpa didahului blok 'algoritma' di dalam '${currentUnit}'.`,
+							severity: 'error',
+							code: 'missing-algoritma',
+						});
+						reportedMissingAlgoritma = true;
+						currentSection = 'algoritma';
+					} else {
+						continue;
+					}
+				} else {
 					issues.push({
 						line: lineIdx,
 						startCol: firstCol,
 						endCol: rawLine.length,
-						message: `Instruksi ditulis tanpa didahului blok 'algoritma' di dalam '${currentUnit}'.`,
-						severity: 'error',
-						code: 'missing-algoritma',
+						message: formatInvalidDeclarationMessage(trimmed),
+						severity: mode === 'strict' ? 'error' : 'warning',
+						code: 'invalid-declaration',
 					});
-					reportedMissingAlgoritma = true;
-					currentSection = 'algoritma';
-				} else {
 					continue;
 				}
 			}
 		}
 
-		const isElseIf = /^else\s+if\b/i.test(trimmed);
+		const elseIfMatch = /^(else\s+if|elseif)\b/i.exec(trimmed);
+		const isElseIf = Boolean(elseIfMatch);
 		const isStandaloneElse = !isElseIf && /^else\b/i.test(trimmed);
 		if (isElseIf || isStandaloneElse) {
+			const kwLabel = elseIfMatch ? elseIfMatch[1].toLowerCase() : 'else';
 			const top = blockStack[blockStack.length - 1];
 			if (!top || top.keyword !== 'if') {
 				issues.push({
 					line: lineIdx,
 					startCol: firstCol,
-					endCol: firstCol + (isElseIf ? 'else if'.length : 'else'.length),
-					message: `'${isElseIf ? 'else if' : 'else'}' tidak memiliki blok 'if' yang aktif.`,
+					endCol: firstCol + kwLabel.length,
+					message: `'${kwLabel}' tidak memiliki blok 'if' yang aktif.`,
 					severity: 'error',
 					code: 'unexpected-else',
 				});
+			} else if (top.hasElse) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: firstCol + kwLabel.length,
+					message: `'${kwLabel}' tidak boleh muncul setelah blok 'else'.`,
+					severity: 'error',
+					code: 'unexpected-else',
+				});
+			} else if (isStandaloneElse) {
+				top.hasElse = true;
 			}
+
 			if (isElseIf && !/\bthen\b/i.test(trimmed)) {
 				issues.push({
 					line: lineIdx,
 					startCol: firstCol,
 					endCol: rawLine.length,
-					message: "Percabangan 'else if' harus disertai kata kunci 'then'.",
+					message: `Percabangan '${kwLabel}' harus disertai kata kunci 'then'.`,
 					severity: 'error',
 					code: 'missing-then',
+				});
+			} else if (isElseIf) {
+				const condMatch = /^(?:else\s+if|elseif)\b(.*?)\bthen\b/i.exec(trimmed);
+				if (condMatch && !condMatch[1].trim()) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: `Percabangan '${kwLabel}' harus memiliki kondisi sebelum 'then'.`,
+						severity: 'error',
+						code: 'missing-condition',
+					});
+				}
+				if (/\bthen\s+\S/i.test(trimmed)) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: `Blok '${kwLabel}' tidak boleh ditulis dalam satu baris; pisahkan isi ke baris baru.`,
+						severity: 'error',
+						code: 'inline-block',
+					});
+				}
+			} else if (isStandaloneElse && /^else\s+\S/i.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Blok 'else' tidak boleh ditulis dalam satu baris; pisahkan isi ke baris baru.",
+					severity: 'error',
+					code: 'inline-block',
 				});
 			}
 		}
@@ -352,6 +556,29 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					severity: 'error',
 					code: 'missing-then',
 				});
+			} else if (kw === 'if') {
+				const condMatch = /^if\b(.*?)\bthen\b/i.exec(trimmed);
+				if (condMatch && !condMatch[1].trim()) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: "Percabangan 'if' harus memiliki kondisi sebelum 'then'.",
+						severity: 'error',
+						code: 'missing-condition',
+					});
+				}
+				if (/\bthen\s+\S/i.test(trimmed)) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message:
+							"Blok 'if' tidak boleh ditulis dalam satu baris; pisahkan isi dan 'endif' ke baris baru.",
+						severity: 'error',
+						code: 'inline-block',
+					});
+				}
 			} else if ((kw === 'while' || kw === 'for') && !/\bdo\b/i.test(trimmed)) {
 				issues.push({
 					line: lineIdx,
@@ -360,6 +587,40 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					message: `Perulangan '${kw}' harus disertai kata kunci 'do'.`,
 					severity: 'error',
 					code: 'missing-do',
+				});
+			} else if (kw === 'while' || kw === 'for') {
+				if (kw === 'while') {
+					const condMatch = /^while\b(.*?)\bdo\b/i.exec(trimmed);
+					if (condMatch && !condMatch[1].trim()) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: rawLine.length,
+							message: "Perulangan 'while' harus memiliki kondisi sebelum 'do'.",
+							severity: 'error',
+							code: 'missing-condition',
+						});
+					}
+				}
+				if (/\bdo\s+\S/i.test(trimmed)) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: `Perulangan '${kw}' tidak boleh ditulis dalam satu baris; pisahkan isi dan 'end${kw}' ke baris baru.`,
+						severity: 'error',
+						code: 'inline-block',
+					});
+				}
+			} else if (kw === 'repeat' && /^repeat\s+\S/i.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Perulangan 'repeat' tidak boleh ditulis dalam satu baris; pisahkan isi dan 'until' ke baris baru.",
+					severity: 'error',
+					code: 'inline-block',
 				});
 			}
 
@@ -377,7 +638,8 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 
 		const closeMatch =
 			/^(endprogram|endprocedure|endfunction|endif|endwhile|endfor|until)\b/i.exec(trimmed) ??
-			/\b(endif|endwhile|endfor)\s*$/i.exec(trimmed);
+			/\b(endif|endwhile|endfor)\s*$/i.exec(trimmed) ??
+			(/^repeat\b/i.test(trimmed) ? /\b(until)\b/i.exec(trimmed) : null);
 
 		if (closeMatch) {
 			const closeKw = closeMatch[1].toLowerCase();
@@ -449,7 +711,7 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 		}
 
 		if (currentSection === 'algoritma') {
-			const isConditionHeader = /^(?:if|else\s+if|while|until)\b/i.test(trimmed);
+			const isConditionHeader = /^(?:if|else\s+if|elseif|while|until)\b/i.test(trimmed);
 			const isForHeader = /^for\b/i.test(trimmed);
 
 			if (!isConditionHeader && !(isForHeader && mode === 'relaxed')) {
