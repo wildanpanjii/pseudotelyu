@@ -154,6 +154,8 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 	let currentSection: 'top' | 'kamus' | 'algoritma' = 'top';
 	let currentUnit: 'none' | 'program' | 'procedure' | 'function' = 'none';
 	let sawKamusInProgram = false;
+	let sawAlgoritmaInUnit = false;
+	let reportedMissingAlgoritma = false;
 	let inStructType = false;
 
 	for (let lineIdx = 0; lineIdx < maskedLines.length; lineIdx++) {
@@ -210,6 +212,8 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 			currentUnit = kw as 'program' | 'procedure' | 'function';
 			currentSection = 'top';
 			scopeDeclared = new Set<string>(globalDeclared);
+			sawAlgoritmaInUnit = false;
+			reportedMissingAlgoritma = false;
 			if (kw === 'program') {
 				sawKamusInProgram = false;
 			}
@@ -260,31 +264,105 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					code: 'missing-kamus',
 				});
 			}
+			sawAlgoritmaInUnit = true;
 			currentSection = 'algoritma';
 			continue;
 		}
 
 		if (currentSection === 'kamus') {
-			const segments = trimmed.split(';');
-			for (const seg of segments) {
-				const varMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:/.exec(seg.trim());
-				if (!varMatch) {
-					continue;
-				}
-				for (const namePart of varMatch[1].split(',')) {
-					const id = namePart.trim();
-					if (id) {
-						scopeDeclared.add(id);
+			// Unit closer encountered before `algoritma` -> report missing `algoritma` and let closer run
+			if (/^(endprogram|endprocedure|endfunction)\b/i.test(trimmed)) {
+				// Fall through to block closer check below
+			} else {
+				const segments = trimmed.split(';');
+				let parsedDeclaration = false;
+				for (const seg of segments) {
+					const segTrimmed = seg.trim();
+					if (!segTrimmed) {
+						continue;
+					}
+					const varMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:/.exec(segTrimmed);
+					if (!varMatch) {
+						continue;
+					}
+					parsedDeclaration = true;
+					for (const namePart of varMatch[1].split(',')) {
+						const id = namePart.trim();
+						if (id) {
+							scopeDeclared.add(id);
+						}
 					}
 				}
+				if (parsedDeclaration) {
+					continue;
+				}
+				// Instruction inside `kamus` because `algoritma` header was omitted
+				if (currentUnit !== 'none' && !sawAlgoritmaInUnit && !reportedMissingAlgoritma) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: `Instruksi ditulis tanpa didahului blok 'algoritma' di dalam '${currentUnit}'.`,
+						severity: 'error',
+						code: 'missing-algoritma',
+					});
+					reportedMissingAlgoritma = true;
+					currentSection = 'algoritma';
+				} else {
+					continue;
+				}
 			}
-			continue;
 		}
 
 		const isElseIf = /^else\s+if\b/i.test(trimmed);
+		const isStandaloneElse = !isElseIf && /^else\b/i.test(trimmed);
+		if (isElseIf || isStandaloneElse) {
+			const top = blockStack[blockStack.length - 1];
+			if (!top || top.keyword !== 'if') {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: firstCol + (isElseIf ? 'else if'.length : 'else'.length),
+					message: `'${isElseIf ? 'else if' : 'else'}' tidak memiliki blok 'if' yang aktif.`,
+					severity: 'error',
+					code: 'unexpected-else',
+				});
+			}
+			if (isElseIf && !/\bthen\b/i.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message: "Percabangan 'else if' harus disertai kata kunci 'then'.",
+					severity: 'error',
+					code: 'missing-then',
+				});
+			}
+		}
+
 		const controlOpenMatch = !isElseIf ? /^(if|while|for|repeat)\b/i.exec(trimmed) : null;
 		if (controlOpenMatch) {
 			const kw = controlOpenMatch[1].toLowerCase();
+			if (kw === 'if' && !/\bthen\b/i.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message: "Percabangan 'if' harus disertai kata kunci 'then'.",
+					severity: 'error',
+					code: 'missing-then',
+				});
+			} else if ((kw === 'while' || kw === 'for') && !/\bdo\b/i.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message: `Perulangan '${kw}' harus disertai kata kunci 'do'.`,
+					severity: 'error',
+					code: 'missing-do',
+				});
+			}
+
 			const pair = OPENER_TO_PAIR.get(kw);
 			if (pair) {
 				blockStack.push({
@@ -353,8 +431,20 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 			}
 
 			if (['endprogram', 'endprocedure', 'endfunction'].includes(closeKw)) {
+				if (currentUnit !== 'none' && !sawAlgoritmaInUnit && !reportedMissingAlgoritma) {
+					issues.push({
+						line: lineIdx,
+						startCol: Math.max(0, closeCol),
+						endCol: Math.max(0, closeCol) + closeKw.length,
+						message: `Blok '${currentUnit}' tidak memiliki bagian 'algoritma' sebelum '${closeKw}'.`,
+						severity: 'error',
+						code: 'missing-algoritma',
+					});
+				}
 				currentSection = 'top';
 				currentUnit = 'none';
+				sawAlgoritmaInUnit = false;
+				reportedMissingAlgoritma = false;
 			}
 		}
 

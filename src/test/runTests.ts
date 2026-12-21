@@ -76,8 +76,89 @@ runTest('diagnostics: relaxed mode allows missing endprogram', () => {
 
 runTest('converter: array & basic types', () => {
 	assert.equal(convertTeluTypeToGo('array [0..NMAX-1] of integer'), '[NMAX]int');
-	assert.equal(convertTeluTypeToGo('array [1..10] of real'), '[10]float64');
+	assert.equal(convertTeluTypeToGo('array [1..10] of real'), '[11]float64');
+	assert.equal(convertTeluTypeToGo('array [1..N] of integer'), '[N + 1]int');
 	assert.equal(convertTeluTypeToGo('array [0..6] of string'), '[7]string');
+});
+
+runTest('converter QA fixes: string literals, 1-based array, trailing comments, procedure without ()', () => {
+	const src = [
+		'procedure Cetak',
+		'algoritma',
+		'    output("Budi and Ani = teman, 7 mod 2")',
+		'endprocedure',
+		'',
+		'program UjiQA',
+		'kamus',
+		'    T : array [1..10] of integer',
+		'    x : integer {nilai awal}',
+		'algoritma',
+		'    x <- 1 {nilai awal}',
+		'    T[10] <- 1',
+		'    if x > 0 then // cek',
+		'        Cetak',
+		'    endif',
+		'endprogram',
+	].join('\n');
+
+	const go = convertPseudocodeToGo(src);
+	assert.ok(go.includes('func Cetak() {'), 'procedure without () should become func Cetak() {');
+	assert.ok(
+		go.includes('fmt.Println("Budi and Ani = teman, 7 mod 2")'),
+		'string literal contents must remain untouched'
+	);
+	assert.ok(go.includes('var T [11]int'), '1-based array [1..10] should allocate 11 slots');
+	assert.ok(go.includes('var x int // nilai awal'), 'trailing comment in kamus should convert');
+	assert.ok(go.includes('x = 1 // nilai awal'), 'trailing {comment} on assignment should convert');
+	assert.ok(go.includes('if x > 0 { // cek'), 'trailing // comment on if should convert');
+	assert.ok(go.includes('\t\tCetak()'), 'call to zero-arg procedure without () should become Cetak()');
+});
+
+runTest('diagnostics QA fixes: missing then, do, unexpected else, and missing algoritma', () => {
+	const missingKeywords = [
+		'program Uji',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    if x > 0',
+		'        x <- 1',
+		'    endif',
+		'    while x > 0',
+		'        x <- x - 1',
+		'    endwhile',
+		'    else',
+		'endprogram',
+	].join('\n');
+
+	const kwIssues = analyzeTeluDocument(missingKeywords, 'strict');
+	const kwCodes = kwIssues.map((i) => i.code);
+	assert.ok(kwCodes.includes('missing-then'), 'should flag if without then');
+	assert.ok(kwCodes.includes('missing-do'), 'should flag while without do');
+	assert.ok(kwCodes.includes('unexpected-else'), 'should flag else without active if');
+
+	const missingAlgoWithInstr = [
+		'program TanpaAlgo',
+		'kamus',
+		'    x : integer',
+		'    x <- 1',
+		'endprogram',
+	].join('\n');
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		const issues = analyzeTeluDocument(missingAlgoWithInstr, mode);
+		const codes = issues.map((i) => i.code);
+		assert.ok(codes.includes('missing-algoritma'), `${mode}: should flag missing algoritma`);
+		assert.ok(
+			!codes.includes('unclosed-block'),
+			`${mode}: should NOT falsely flag unclosed program when endprogram exists`
+		);
+	}
+
+	const missingAlgoEmpty = ['program Kosong', 'kamus', '    x : integer', 'endprogram'].join('\n');
+	assert.ok(
+		analyzeTeluDocument(missingAlgoEmpty, 'strict').some((i) => i.code === 'missing-algoritma'),
+		'should flag missing algoritma even before empty endprogram'
+	);
 });
 
 runTest('converter: converts 01_konversi_suhu.alg cleanly', () => {

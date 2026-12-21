@@ -11,11 +11,157 @@ interface ProcedureMeta {
 }
 
 /**
+ * Applies `transform` only to code spans outside `"..."` and `'...'` literals,
+ * preserving string and char literal contents verbatim.
+ */
+function transformOutsideLiterals(text: string, transform: (codeSpan: string) => string): string {
+	let result = '';
+	let codeStart = 0;
+	let i = 0;
+	let quote: '"' | "'" | null = null;
+
+	while (i < text.length) {
+		const ch = text[i];
+		if (quote) {
+			if (ch === '\\' && i + 1 < text.length) {
+				i += 2;
+				continue;
+			}
+			if (ch === quote) {
+				result += text.slice(codeStart, i + 1);
+				codeStart = i + 1;
+				quote = null;
+			}
+			i++;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			if (i > codeStart) {
+				result += transform(text.slice(codeStart, i));
+			}
+			codeStart = i;
+			quote = ch;
+		}
+		i++;
+	}
+
+	if (codeStart < text.length) {
+		const tail = text.slice(codeStart);
+		result += quote ? tail : transform(tail);
+	}
+	return result;
+}
+
+interface SplitCommentResult {
+	readonly code: string;
+	readonly trailingComment: string;
+	readonly opensBlockComment: boolean;
+}
+
+/**
+ * Separates Tel-U `{ ... }`, `/* ... *\/`, and `// ...` comments from the code portion
+ * of a line while ignoring comment markers inside `"..."` and `'...'` literals.
+ */
+function splitCodeAndComment(line: string): SplitCommentResult {
+	let code = '';
+	const comments: string[] = [];
+	let i = 0;
+	let quote: '"' | "'" | null = null;
+
+	while (i < line.length) {
+		const ch = line[i];
+		const next = line[i + 1];
+
+		if (quote) {
+			code += ch;
+			if (ch === '\\' && next) {
+				code += next;
+				i += 2;
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+			}
+			i++;
+			continue;
+		}
+
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			code += ch;
+			i++;
+			continue;
+		}
+
+		if (ch === '/' && next === '/') {
+			const rest = line.slice(i + 2).trim();
+			comments.push(rest ? `// ${rest}` : '//');
+			return {
+				code: code.trim(),
+				trailingComment: comments.join(' '),
+				opensBlockComment: false,
+			};
+		}
+
+		if (ch === '{') {
+			const closeIdx = line.indexOf('}', i + 1);
+			if (closeIdx === -1) {
+				const inner = line.slice(i + 1).trim();
+				if (inner) {
+					comments.push(`// ${inner}`);
+				}
+				return {
+					code: code.trim(),
+					trailingComment: comments.join(' '),
+					opensBlockComment: true,
+				};
+			}
+			const inner = line.slice(i + 1, closeIdx).trim();
+			if (inner) {
+				comments.push(`// ${inner}`);
+			}
+			i = closeIdx + 1;
+			continue;
+		}
+
+		if (ch === '/' && next === '*') {
+			const closeIdx = line.indexOf('*/', i + 2);
+			if (closeIdx === -1) {
+				const inner = line.slice(i + 2).trim();
+				if (inner) {
+					comments.push(`// ${inner}`);
+				}
+				return {
+					code: code.trim(),
+					trailingComment: comments.join(' '),
+					opensBlockComment: true,
+				};
+			}
+			const inner = line.slice(i + 2, closeIdx).trim();
+			if (inner) {
+				comments.push(`// ${inner}`);
+			}
+			i = closeIdx + 2;
+			continue;
+		}
+
+		code += ch;
+		i++;
+	}
+
+	return {
+		code: code.trim(),
+		trailingComment: comments.join(' '),
+		opensBlockComment: false,
+	};
+}
+
+/**
  * Converts a Tel-U type expression (basic type, array, or custom type) to Go syntax.
  * Examples:
  * - `integer` -> `int`
  * - `array [0..NMAX-1] of integer` -> `[NMAX]int`
- * - `array [1..10] of real` -> `[10]float64`
+ * - `array [1..10] of integer` -> `[11]int` (preserves 1-based indexing safely in Go)
  */
 export function convertTeluTypeToGo(rawType: string): string {
 	const trimmed = rawType.trim();
@@ -28,7 +174,8 @@ export function convertTeluTypeToGo(rawType: string): string {
 		const startNum = Number(startExpr);
 		const endNum = Number(endExpr);
 		if (Number.isInteger(startNum) && Number.isInteger(endNum)) {
-			const size = endNum - startNum + 1;
+			// Allocate endNum + 1 slots for >=1-based arrays so 1..endNum indexing stays in bounds
+			const size = startNum >= 1 ? endNum + 1 : endNum - startNum + 1;
 			return `[${size}]${elemType}`;
 		}
 
@@ -38,9 +185,9 @@ export function convertTeluTypeToGo(rawType: string): string {
 			return `[${zeroBasedMinusOne[1]}]${elemType}`;
 		}
 
-		// Common 1-based pattern: `1..N` -> `[N]`
+		// Common 1-based symbolic pattern: `1..N` -> `[N + 1]`
 		if (startExpr === '1') {
-			return `[${endExpr}]${elemType}`;
+			return `[${endExpr} + 1]${elemType}`;
 		}
 
 		return `[${endExpr}]${elemType}`;
@@ -49,12 +196,13 @@ export function convertTeluTypeToGo(rawType: string): string {
 	return mapBasicTypeToGo(trimmed);
 }
 
-/** Converts a Tel-U expression (conditions, arithmetic, boolean ops) to Go */
+/** Converts a Tel-U expression (conditions, arithmetic, boolean ops) to Go without touching literals */
 export function convertExpressionToGo(expr: string): string {
-	let out = mapExpressionOperatorsToGo(expr.trim());
-	// Convert standalone `=` inside condition expressions to `==` (preserve `==`, `!=`, `<=`, `>=`)
-	out = out.replace(/(?<![=!<>])=(?!=)/g, '==');
-	return out;
+	return transformOutsideLiterals(expr.trim(), (span) => {
+		const opsMapped = mapExpressionOperatorsToGo(span);
+		// Convert standalone `=` inside condition expressions to `==` (preserve `==`, `!=`, `<=`, `>=`)
+		return opsMapped.replace(/(?<![=!<>])=(?!=)/g, '==');
+	});
 }
 
 /** Parses procedure/function parameter list into typed Go parameter groups */
@@ -147,24 +295,26 @@ function applyPointerDereference(expr: string, pointerParams: ReadonlySet<string
 	if (pointerParams.size === 0) {
 		return expr;
 	}
-	let result = expr;
-	for (const param of pointerParams) {
-		const re = new RegExp(`(?<!\\.|\\*|&)\\b${param}\\b(?!\\s*[\\[.])`, 'g');
-		result = result.replace(re, `*${param}`);
-	}
-	return result;
+	return transformOutsideLiterals(expr, (span) => {
+		let result = span;
+		for (const param of pointerParams) {
+			const re = new RegExp(`(?<!\\.|\\*|&)\\b${param}\\b(?!\\s*[\\[.])`, 'g');
+			result = result.replace(re, `*${param}`);
+		}
+		return result;
+	});
 }
 
 /** First pass: collect procedure pointer parameter positions so call sites get `&arg` */
 function collectProcedureMetadata(lines: string[]): Map<string, ProcedureMeta> {
 	const map = new Map<string, ProcedureMeta>();
 	for (const line of lines) {
-		const match = /^\s*procedure\s+([A-Za-z_]\w*)\s*\(([^)]*)\)/i.exec(line);
+		const match = /^\s*procedure\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?/i.exec(line);
 		if (!match) {
 			continue;
 		}
 		const procName = match[1];
-		const params = parseSubprogramParams(match[2], true);
+		const params = parseSubprogramParams(match[2] ?? '', true);
 		const pointerIndices = new Set<number>();
 		let idx = 0;
 		for (const group of params) {
@@ -214,48 +364,54 @@ export function convertPseudocodeToGo(source: string): string {
 
 	for (let i = 0; i < rawLines.length; i++) {
 		const original = rawLines[i];
-		const trimmed = original.trim();
+		const rawTrimmed = original.trim();
 
-		if (!trimmed) {
+		if (!rawTrimmed) {
 			if (inAlgoritma) {
 				emitLine('');
 			}
 			continue;
 		}
 
-		// Multi-line `{ ... }` or `/* ... */` comment handling
+		// Multi-line `{ ... }` or `/* ... */` comment continuation
 		if (inBlockComment) {
-			if (trimmed.includes('}') || trimmed.includes('*/')) {
+			if (rawTrimmed.includes('}') || rawTrimmed.includes('*/')) {
 				inBlockComment = false;
-				const cleaned = trimmed.replace(/[}]|\*\//g, '').trim();
+				const cleaned = rawTrimmed.replace(/[}]|\*\//g, '').trim();
 				if (cleaned) {
 					emitLine(`${indent()}// ${cleaned}`);
 				}
 			} else {
-				emitLine(`${indent()}// ${trimmed}`);
+				emitLine(`${indent()}// ${rawTrimmed}`);
 			}
 			continue;
 		}
 
-		// Single-line or start of `{ ... }` comment
-		if (trimmed.startsWith('{')) {
-			if (trimmed.endsWith('}')) {
-				const inner = trimmed.slice(1, -1).trim();
-				emitLine(`${indent()}// ${inner}`);
-			} else {
-				inBlockComment = true;
-				const inner = trimmed.slice(1).trim();
-				if (inner) {
-					emitLine(`${indent()}// ${inner}`);
-				}
+		const { code: trimmed, trailingComment, opensBlockComment } = splitCodeAndComment(original);
+		if (opensBlockComment) {
+			inBlockComment = true;
+		}
+
+		// Pure comment line (no code before comment)
+		if (!trimmed) {
+			if (trailingComment) {
+				emitLine(`${indent()}${trailingComment}`);
 			}
 			continue;
 		}
 
-		if (trimmed.startsWith('//')) {
-			emitLine(`${indent()}${trimmed}`);
-			continue;
-		}
+		const bodyStartIdx = bodyLines.length;
+		const pkgStartIdx = packageDecls.length;
+		const attachTrailingComment = (): void => {
+			if (!trailingComment) {
+				return;
+			}
+			if (bodyLines.length > bodyStartIdx) {
+				bodyLines[bodyStartIdx] = `${bodyLines[bodyStartIdx]} ${trailingComment}`;
+			} else if (packageDecls.length > pkgStartIdx) {
+				packageDecls[pkgStartIdx] = `${packageDecls[pkgStartIdx]} ${trailingComment}`;
+			}
+		};
 
 		// Multi-line struct body: `type Nama < ... >`
 		if (inStruct) {
@@ -328,6 +484,7 @@ export function convertPseudocodeToGo(source: string): string {
 		if (typeAliasMatch) {
 			const goType = convertTeluTypeToGo(typeAliasMatch[2]);
 			emitLine(`type ${typeAliasMatch[1]} ${goType}`, 'package');
+			attachTrailingComment();
 			continue;
 		}
 
@@ -340,6 +497,7 @@ export function convertPseudocodeToGo(source: string): string {
 			const target = !inSubprogram ? 'package' : 'body';
 			const prefix = target === 'body' ? indent() : '';
 			emitLine(`${prefix}const ${constMatch[1]} ${goType} = ${constMatch[3].trim()}`, target);
+			attachTrailingComment();
 			continue;
 		}
 
@@ -357,19 +515,19 @@ export function convertPseudocodeToGo(source: string): string {
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
 			emitLine(`// Program ${progMatch[1]}`);
-			emitLine('func main() {');
+			emitLine(trailingComment ? `func main() { ${trailingComment}` : 'func main() {');
 			indentLevel = 1;
 			continue;
 		}
 
-		// `procedure <Nama>(params)`
-		const procMatch = /^procedure\s+([A-Za-z_]\w*)\s*\(([^)]*)\)/i.exec(trimmed);
+		// `procedure <Nama>` or `procedure <Nama>(params)`
+		const procMatch = /^procedure\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?\s*$/i.exec(trimmed);
 		if (procMatch) {
 			inSubprogram = true;
 			inProgram = false;
 			inKamus = false;
 			inAlgoritma = false;
-			const params = parseSubprogramParams(procMatch[2], true);
+			const params = parseSubprogramParams(procMatch[2] ?? '', true);
 			activePointerParams = new Set<string>();
 			for (const p of params) {
 				if (p.isPointer) {
@@ -379,13 +537,14 @@ export function convertPseudocodeToGo(source: string): string {
 				}
 			}
 			emitLine('');
-			emitLine(`func ${procMatch[1]}(${formatGoParams(params)}) {`);
+			const declLine = `func ${procMatch[1]}(${formatGoParams(params)}) {`;
+			emitLine(trailingComment ? `${declLine} ${trailingComment}` : declLine);
 			indentLevel = 1;
 			continue;
 		}
 
-		// `function <Nama>(params) -> ReturnType`
-		const funcMatch = /^function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->|→)\s*(.+)$/i.exec(
+		// `function <Nama>(params) -> ReturnType` (parentheses optional)
+		const funcMatch = /^function\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?\s*(?:->|→)\s*(.+)$/i.exec(
 			trimmed
 		);
 		if (funcMatch) {
@@ -394,10 +553,11 @@ export function convertPseudocodeToGo(source: string): string {
 			inKamus = false;
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
-			const params = parseSubprogramParams(funcMatch[2], false);
+			const params = parseSubprogramParams(funcMatch[2] ?? '', false);
 			const retType = convertTeluTypeToGo(funcMatch[3]);
 			emitLine('');
-			emitLine(`func ${funcMatch[1]}(${formatGoParams(params)}) ${retType} {`);
+			const declLine = `func ${funcMatch[1]}(${formatGoParams(params)}) ${retType} {`;
+			emitLine(trailingComment ? `${declLine} ${trailingComment}` : declLine);
 			indentLevel = 1;
 			continue;
 		}
@@ -406,11 +566,17 @@ export function convertPseudocodeToGo(source: string): string {
 		if (/^kamus\b/i.test(trimmed)) {
 			inKamus = true;
 			inAlgoritma = false;
+			if (trailingComment) {
+				emitLine(`${indent()}${trailingComment}`);
+			}
 			continue;
 		}
 		if (/^algoritma\b/i.test(trimmed)) {
 			inKamus = false;
 			inAlgoritma = true;
+			if (trailingComment) {
+				emitLine(`${indent()}${trailingComment}`);
+			}
 			continue;
 		}
 
@@ -418,6 +584,7 @@ export function convertPseudocodeToGo(source: string): string {
 		if (/^(endprogram|endprocedure|endfunction)\b/i.test(trimmed)) {
 			indentLevel = 0;
 			emitLine('}');
+			attachTrailingComment();
 			inProgram = false;
 			inSubprogram = false;
 			inKamus = false;
@@ -445,6 +612,7 @@ export function convertPseudocodeToGo(source: string): string {
 			if (!matchedAny) {
 				emitLine(`${indent()}// TODO: ${trimmed}`);
 			}
+			attachTrailingComment();
 			continue;
 		}
 
@@ -459,6 +627,7 @@ export function convertPseudocodeToGo(source: string): string {
 					activePointerParams
 				);
 				emitLine(`${indent()}} else if ${cond} {`);
+				attachTrailingComment();
 				indentLevel++;
 				continue;
 			}
@@ -467,6 +636,7 @@ export function convertPseudocodeToGo(source: string): string {
 			if (/^else$/i.test(trimmed)) {
 				indentLevel = Math.max(1, indentLevel - 1);
 				emitLine(`${indent()}} else {`);
+				attachTrailingComment();
 				indentLevel++;
 				continue;
 			}
@@ -479,6 +649,7 @@ export function convertPseudocodeToGo(source: string): string {
 					activePointerParams
 				);
 				emitLine(`${indent()}if ${cond} {`);
+				attachTrailingComment();
 				indentLevel++;
 				continue;
 			}
@@ -491,6 +662,7 @@ export function convertPseudocodeToGo(source: string): string {
 					activePointerParams
 				);
 				emitLine(`${indent()}for ${cond} {`);
+				attachTrailingComment();
 				indentLevel++;
 				continue;
 			}
@@ -504,6 +676,7 @@ export function convertPseudocodeToGo(source: string): string {
 				const startExpr = convertExpressionToGo(forMatch[2]);
 				const endExpr = convertExpressionToGo(forMatch[3]);
 				emitLine(`${indent()}for ${loopVar} = ${startExpr}; ${loopVar} <= ${endExpr}; ${loopVar}++ {`);
+				attachTrailingComment();
 				indentLevel++;
 				continue;
 			}
@@ -511,6 +684,7 @@ export function convertPseudocodeToGo(source: string): string {
 			// `repeat`
 			if (/^repeat$/i.test(trimmed)) {
 				emitLine(`${indent()}for {`);
+				attachTrailingComment();
 				indentLevel++;
 				continue;
 			}
@@ -523,6 +697,7 @@ export function convertPseudocodeToGo(source: string): string {
 					activePointerParams
 				);
 				emitLine(`${indent()}if ${cond} {`);
+				attachTrailingComment();
 				emitLine(`${indent(indentLevel + 1)}break`);
 				emitLine(`${indent()}}`);
 				indentLevel = Math.max(1, indentLevel - 1);
@@ -534,6 +709,7 @@ export function convertPseudocodeToGo(source: string): string {
 			if (/^(endif|endwhile|endfor)$/i.test(trimmed)) {
 				indentLevel = Math.max(1, indentLevel - 1);
 				emitLine(`${indent()}}`);
+				attachTrailingComment();
 				continue;
 			}
 
@@ -545,6 +721,7 @@ export function convertPseudocodeToGo(source: string): string {
 					activePointerParams.has(arg) ? arg : `&${arg}`
 				);
 				emitLine(`${indent()}fmt.Scan(${args.join(', ')})`);
+				attachTrailingComment();
 				continue;
 			}
 
@@ -556,6 +733,7 @@ export function convertPseudocodeToGo(source: string): string {
 					applyPointerDereference(convertExpressionToGo(arg), activePointerParams)
 				);
 				emitLine(`${indent()}fmt.Println(${args.join(', ')})`);
+				attachTrailingComment();
 				continue;
 			}
 
@@ -571,6 +749,7 @@ export function convertPseudocodeToGo(source: string): string {
 				} else {
 					emitLine(`${indent()}return`);
 				}
+				attachTrailingComment();
 				continue;
 			}
 
@@ -586,10 +765,11 @@ export function convertPseudocodeToGo(source: string): string {
 					activePointerParams
 				);
 				emitLine(`${indent()}${lhs} = ${rhs}`);
+				attachTrailingComment();
 				continue;
 			}
 
-			// Procedure / function call statement: `namaProc(arg1, arg2)`
+			// Procedure / function call statement: `namaProc(arg1, arg2)` or `namaProc()`
 			const callMatch = /^([A-Za-z_]\w*)\s*\((.*)\)$/.exec(trimmed);
 			if (callMatch) {
 				const callee = callMatch[1];
@@ -601,16 +781,26 @@ export function convertPseudocodeToGo(source: string): string {
 					return applyPointerDereference(convertExpressionToGo(arg), activePointerParams);
 				});
 				emitLine(`${indent()}${callee}(${args.join(', ')})`);
+				attachTrailingComment();
+				continue;
+			}
+
+			// Standalone procedure call without parentheses if declared in file
+			if (procMetaMap.has(trimmed)) {
+				emitLine(`${indent()}${trimmed}()`);
+				attachTrailingComment();
 				continue;
 			}
 
 			// Fallback: unrecognized semi-natural text -> `// TODO: ...`
 			emitLine(`${indent()}// TODO: ${trimmed}`);
+			attachTrailingComment();
 			continue;
 		}
 
 		// Any unrecognized top-level line
 		emitLine(`// TODO: ${trimmed}`);
+		attachTrailingComment();
 	}
 
 	// Close main/subprogram cleanly if user omitted `endprogram` (Relaxed Mode)
