@@ -34,5 +34,14 @@
     "increaseIndentPattern": "^\\s*(?:(?:kamus|algoritma|else|repeat)\\b|(?:if|else\\s+if|elseif)\\b.*\\bthen\\b|(?:while|for)\\b.*\\bdo\\b|type\\s+[A-Za-z_]\\w*\\s*<)\\s*(?:\\{.*\\}|//.*)?$",
     "decreaseIndentPattern": "^\\s*(?:(?:algoritma|else|endif|endwhile|endfor|endprocedure|endfunction|endprogram)\\b|(?:else\\s+if|elseif|until)\\b.*|>)(?:\\s*(?:\\{.*\\}|//.*))?$"
   },
+  "onEnterRules": [
+    {
+      "beforeText": "^\\s*\\{[^}]*$",
+      "action": {
+        "indent": "none",
+        "appendText": " "
+      }
+    }
+  ],
   "wordPattern": "(-?\\d*\\.\\d\\w*)|([^\\`\\~\\!\\@\\#\\%\\^\\&\\*\\(\\)\\-\\=\\+\\[\\{\\]\\}\\\\\\|\\;\\:\\'\\\"\\,\\.\\<\\>\\/\\?\\s]+)"
 }
