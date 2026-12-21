@@ -1,0 +1,38 @@
+{
+  "comments": {
+    "lineComment": "//",
+    "blockComment": ["{", "}"]
+  },
+  "brackets": [
+    ["{", "}"],
+    ["[", "]"],
+    ["(", ")"]
+  ],
+  "autoClosingPairs": [
+    { "open": "{", "close": "}" },
+    { "open": "[", "close": "]" },
+    { "open": "(", "close": ")" },
+    { "open": "\"", "close": "\"", "notIn": ["string", "comment"] },
+    { "open": "'", "close": "'", "notIn": ["string", "comment"] },
+    { "open": "/*", "close": " */", "notIn": ["string", "comment"] }
+  ],
+  "surroundingPairs": [
+    ["{", "}"],
+    ["[", "]"],
+    ["(", ")"],
+    ["<", ">"],
+    ["\"", "\""],
+    ["'", "'"]
+  ],
+  "folding": {
+    "markers": {
+      "start": "^(?:(?:program|procedure|function)\\b|\\s*(?:if|while|for|repeat)\\b|\\s*type\\s+[A-Za-z_]\\w*\\s*<\\s*$|\\s*//\\s*#?region\\b)",
+      "end": "^\\s*(?:endprogram|endprocedure|endfunction|endif|endwhile|endfor|until\\b|>\\s*$|//\\s*#?endregion\\b)"
+    }
+  },
+  "indentationRules": {
+    "increaseIndentPattern": "^\\s*(?:(?:kamus|algoritma|else|repeat)\\b|(?:if|else\\s+if|elseif)\\b.*\\bthen\\b|(?:while|for)\\b.*\\bdo\\b|type\\s+[A-Za-z_]\\w*\\s*<)\\s*(?:\\{.*\\}|//.*)?$",
+    "decreaseIndentPattern": "^\\s*(?:(?:algoritma|else|endif|endwhile|endfor|endprocedure|endfunction|endprogram)\\b|(?:else\\s+if|elseif|until)\\b.*|>)(?:\\s*(?:\\{.*\\}|//.*))?$"
+  },
+  "wordPattern": "(-?\\d*\\.\\d\\w*)|([^\\`\\~\\!\\@\\#\\%\\^\\&\\*\\(\\)\\-\\=\\+\\[\\{\\]\\}\\\\\\|\\;\\:\\'\\\"\\,\\.\\<\\>\\/\\?\\s]+)"
+}
