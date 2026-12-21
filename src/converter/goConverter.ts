@@ -58,10 +58,12 @@ function transformOutsideLiterals(text: string, transform: (codeSpan: string) =>
 	return result;
 }
 
+type BlockCommentKind = '{' | '/*';
+
 interface SplitCommentResult {
 	readonly code: string;
 	readonly trailingComment: string;
-	readonly opensBlockComment: boolean;
+	readonly opensBlockComment: BlockCommentKind | null;
 }
 
 /**
@@ -105,7 +107,7 @@ function splitCodeAndComment(line: string): SplitCommentResult {
 			return {
 				code: code.trim(),
 				trailingComment: comments.join(' '),
-				opensBlockComment: false,
+				opensBlockComment: null,
 			};
 		}
 
@@ -119,7 +121,7 @@ function splitCodeAndComment(line: string): SplitCommentResult {
 				return {
 					code: code.trim(),
 					trailingComment: comments.join(' '),
-					opensBlockComment: true,
+					opensBlockComment: '{',
 				};
 			}
 			const inner = line.slice(i + 1, closeIdx).trim();
@@ -140,7 +142,7 @@ function splitCodeAndComment(line: string): SplitCommentResult {
 				return {
 					code: code.trim(),
 					trailingComment: comments.join(' '),
-					opensBlockComment: true,
+					opensBlockComment: '/*',
 				};
 			}
 			const inner = line.slice(i + 2, closeIdx).trim();
@@ -158,7 +160,7 @@ function splitCodeAndComment(line: string): SplitCommentResult {
 	return {
 		code: code.trim(),
 		trailingComment: comments.join(' '),
-		opensBlockComment: false,
+		opensBlockComment: null,
 	};
 }
 
@@ -312,12 +314,32 @@ function applyPointerDereference(expr: string, pointerParams: ReadonlySet<string
 	});
 }
 
-/** First pass: collect procedure pointer parameter positions and function return types */
+/** First pass: collect procedure pointer parameter positions and function return types (ignoring multiline comments) */
 function collectSubprogramMetadata(lines: string[]): SubprogramMetadata {
 	const procMetaMap = new Map<string, ProcedureMeta>();
 	const funcReturnTypes = new Map<string, string>();
+	let inBlockComment: BlockCommentKind | null = null;
+
 	for (const line of lines) {
-		const code = splitCodeAndComment(line).code;
+		let activeText = line;
+		if (inBlockComment) {
+			const closeToken = inBlockComment === '{' ? '}' : '*/';
+			const closeIdx = activeText.indexOf(closeToken);
+			if (closeIdx === -1) {
+				continue;
+			}
+			inBlockComment = null;
+			activeText = activeText.slice(closeIdx + closeToken.length);
+		}
+
+		const { code, opensBlockComment } = splitCodeAndComment(activeText);
+		if (opensBlockComment) {
+			inBlockComment = opensBlockComment;
+		}
+		if (!code) {
+			continue;
+		}
+
 		const procMatch = /^procedure\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?/i.exec(code);
 		if (procMatch) {
 			const procName = procMatch[1];
@@ -343,16 +365,30 @@ function collectSubprogramMetadata(lines: string[]): SubprogramMetadata {
 	return { procMetaMap, funcReturnTypes };
 }
 
-/** Strips a pair of outer matching parentheses, e.g. `(T[1])` -> `T[1]` */
+/** Strips outer matching parentheses while ignoring parentheses inside string/char literals */
 function stripOuterParens(expr: string): string {
 	let s = expr.trim();
 	while (s.startsWith('(') && s.endsWith(')')) {
 		let depth = 0;
 		let matchesOuter = true;
+		let quote: '"' | "'" | null = null;
 		for (let i = 0; i < s.length; i++) {
-			if (s[i] === '(') {
+			const ch = s[i];
+			if (quote) {
+				if (ch === '\\' && i + 1 < s.length) {
+					i++;
+					continue;
+				}
+				if (ch === quote) {
+					quote = null;
+				}
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				quote = ch;
+			} else if (ch === '(') {
 				depth++;
-			} else if (s[i] === ')') {
+			} else if (ch === ')') {
 				depth--;
 				if (depth === 0 && i < s.length - 1) {
 					matchesOuter = false;
@@ -360,7 +396,7 @@ function stripOuterParens(expr: string): string {
 				}
 			}
 		}
-		if (!matchesOuter) {
+		if (!matchesOuter || depth !== 0) {
 			break;
 		}
 		s = s.slice(1, -1).trim();
@@ -368,20 +404,74 @@ function stripOuterParens(expr: string): string {
 	return s;
 }
 
-/** Finds the index of the matching opening bracket `[` for a closing `]` at the end of `expr` */
-function findMatchingBracketStart(expr: string): number {
+/**
+ * Returns the callee identifier ONLY if the entire expression is a single function call
+ * `name(args)` whose opening `(` matches the final `)` (ignoring quotes).
+ * Rejects compound expressions like `f() == f()`.
+ */
+function extractSingleCallName(expr: string): string | undefined {
+	const headerMatch = /^([A-Za-z_]\w*)\s*\(/.exec(expr);
+	if (!headerMatch || !expr.endsWith(')')) {
+		return undefined;
+	}
+	const openIdx = headerMatch[0].length - 1;
 	let depth = 0;
-	for (let i = expr.length - 1; i >= 0; i--) {
-		if (expr[i] === ']') {
+	let quote: '"' | "'" | null = null;
+	for (let i = openIdx; i < expr.length; i++) {
+		const ch = expr[i];
+		if (quote) {
+			if (ch === '\\' && i + 1 < expr.length) {
+				i++;
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === '(') {
 			depth++;
-		} else if (expr[i] === '[') {
+		} else if (ch === ')') {
 			depth--;
 			if (depth === 0) {
-				return i;
+				return i === expr.length - 1 ? headerMatch[1] : undefined;
 			}
 		}
 	}
-	return -1;
+	return undefined;
+}
+
+/** Finds the index of the opening `[` matching the final `]` of `expr` (quote-aware) */
+function findMatchingBracketStart(expr: string): number {
+	const stack: number[] = [];
+	let quote: '"' | "'" | null = null;
+	let matchForLast = -1;
+	for (let i = 0; i < expr.length; i++) {
+		const ch = expr[i];
+		if (quote) {
+			if (ch === '\\' && i + 1 < expr.length) {
+				i++;
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === '[') {
+			stack.push(i);
+		} else if (ch === ']') {
+			const openIdx = stack.pop();
+			if (openIdx !== undefined && i === expr.length - 1) {
+				matchForLast = openIdx;
+			}
+		}
+	}
+	return matchForLast;
 }
 
 /** Finds the last top-level `.` outside `(...)`, `[...]`, and quotes */
@@ -436,7 +526,7 @@ export function convertPseudocodeToGo(source: string): string {
 	let inKamus = false;
 	let inAlgoritma = false;
 	let inStruct = false;
-	let inBlockComment = false;
+	let inBlockComment: BlockCommentKind | null = null;
 	let indentLevel = 0;
 	let activePointerParams = new Set<string>();
 	const globalVarTypes = new Map<string, string>();
@@ -518,10 +608,10 @@ export function convertPseudocodeToGo(source: string): string {
 			}
 		}
 
-		// Function call: `f()`, `ambilHuruf(x)`
-		const fnCallMatch = /^([A-Za-z_]\w*)\s*\((.*)\)$/.exec(expr);
-		if (fnCallMatch) {
-			const retType = funcReturnTypes.get(fnCallMatch[1]);
+		// Function call: `f()`, `ambilHuruf(x)` (must span the whole expression, not `f() == f()`)
+		const calleeName = extractSingleCallName(expr);
+		if (calleeName) {
+			const retType = funcReturnTypes.get(calleeName);
 			return retType ? resolveTypeAlias(retType) : undefined;
 		}
 
@@ -635,22 +725,28 @@ export function convertPseudocodeToGo(source: string): string {
 		}
 
 		// Multi-line `{ ... }` or `/* ... */` comment continuation
+		let lineForCode = original;
 		if (inBlockComment) {
-			if (rawTrimmed.includes('}') || rawTrimmed.includes('*/')) {
-				inBlockComment = false;
-				const cleaned = rawTrimmed.replace(/[}]|\*\//g, '').trim();
-				if (cleaned) {
-					emitLine(`${indent()}// ${cleaned}`);
-				}
-			} else {
+			const closeToken = inBlockComment === '{' ? '}' : '*/';
+			const closeIdx = original.indexOf(closeToken);
+			if (closeIdx === -1) {
 				emitLine(`${indent()}// ${rawTrimmed}`);
+				continue;
 			}
-			continue;
+			const beforeClose = original.slice(0, closeIdx).trim();
+			if (beforeClose) {
+				emitLine(`${indent()}// ${beforeClose}`);
+			}
+			inBlockComment = null;
+			lineForCode = original.slice(closeIdx + closeToken.length);
+			if (!lineForCode.trim()) {
+				continue;
+			}
 		}
 
-		const { code: trimmed, trailingComment, opensBlockComment } = splitCodeAndComment(original);
+		const { code: trimmed, trailingComment, opensBlockComment } = splitCodeAndComment(lineForCode);
 		if (opensBlockComment) {
-			inBlockComment = true;
+			inBlockComment = opensBlockComment;
 		}
 
 		// Pure comment line (no code before comment)

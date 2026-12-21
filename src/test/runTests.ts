@@ -258,6 +258,123 @@ runTest('converter QA round 2: char output wraps var, array elem, struct field, 
 	);
 });
 
+runTest('converter QA round 2b: f()==f() bool not wrapped, multiline comment ignored, parens in char literals', () => {
+	const eqAndParens = [
+		'function f() -> char',
+		'algoritma',
+		"    return 'A'",
+		'endfunction',
+		'',
+		'program UjiRegresi',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    x <- 1',
+		'    output(f() == f())',
+		"    output(')', (')'), ('A'))",
+		'endprogram',
+	].join('\n');
+
+	const go1 = convertPseudocodeToGo(eqAndParens);
+	assert.ok(
+		go1.includes('fmt.Println(f() == f())'),
+		`f() == f() must NOT be wrapped with string(), got:\n${go1}`
+	);
+	assert.ok(
+		go1.includes("fmt.Println(string(')'), string((')')), string(('A')))"),
+		`char literals inside parens must all wrap with string(), got:\n${go1}`
+	);
+
+	const commentedFuncCurly = [
+		'function f() -> integer',
+		'algoritma',
+		'    return 65',
+		'endfunction',
+		'{ contoh dokumentasi:',
+		'function f() -> char',
+		'}',
+		'program UjiKomentar',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    x <- 0',
+		'    output(f())',
+		'endprogram',
+	].join('\n');
+
+	const commentedFuncSlash = commentedFuncCurly
+		.replace('{ contoh dokumentasi:', '/* contoh dokumentasi:')
+		.replace('}', '*/');
+
+	for (const src of [commentedFuncCurly, commentedFuncSlash]) {
+		const go = convertPseudocodeToGo(src);
+		assert.ok(
+			go.includes('fmt.Println(f())') && !go.includes('string(f())'),
+			`multiline comment must NOT override function return type, got:\n${go}`
+		);
+	}
+});
+
+runTest('diagnostics QA round 2b: semicolon kamus typo, inline elseif, zero-arg proc call without algoritma', () => {
+	const semiKamus = [
+		'program UjiSemi',
+		'kamus',
+		'    x = integer; y : integer',
+		'algoritma',
+		'    y <- 1',
+		'endprogram',
+	].join('\n');
+
+	const semiIssues = analyzeTeluDocument(semiKamus, 'strict');
+	assert.ok(
+		semiIssues.some((i) => i.code === 'invalid-declaration'),
+		'should flag x = integer in semicolon-separated kamus line'
+	);
+	assert.ok(
+		!semiIssues.some((i) => i.code === 'undeclared-variable'),
+		'valid y : integer on same line must still register y'
+	);
+
+	const inlineElseIf = [
+		'program UjiElseIf',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    x <- -1',
+		'    if x > 0 then',
+		'        output("positif")',
+		'    elseif x < 0 then output("negatif")',
+		'    endif',
+		'endprogram',
+	].join('\n');
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		const issues = analyzeTeluDocument(inlineElseIf, mode);
+		assert.ok(
+			issues.some((i) => i.code === 'inline-block'),
+			`${mode}: inline elseif must be flagged as inline-block`
+		);
+	}
+
+	const relaxedProcNoAlgo = [
+		'procedure Cetak',
+		'algoritma',
+		'    output("hi")',
+		'endprocedure',
+		'',
+		'program UjiRelaxed',
+		'kamus',
+		'    x : integer',
+		'    Cetak',
+	].join('\n');
+
+	const relaxedIssues = analyzeTeluDocument(relaxedProcNoAlgo, 'relaxed');
+	assert.ok(
+		relaxedIssues.some((i) => i.code === 'missing-algoritma'),
+		'relaxed mode without endprogram must flag zero-arg procedure call Cetak as missing-algoritma'
+	);
+});
+
 runTest('converter: converts 01_konversi_suhu.alg cleanly', () => {
 	const src = fs.readFileSync(path.join(examplesDir, '01_konversi_suhu.alg'), 'utf8');
 	const go = convertPseudocodeToGo(src);

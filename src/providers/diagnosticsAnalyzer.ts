@@ -176,12 +176,28 @@ function extractParamNames(paramList: string): string[] {
 }
 
 /** Returns true if a trimmed line looks like an algorithmic instruction rather than a kamus declaration */
-function looksLikeInstruction(trimmed: string): boolean {
+function looksLikeInstruction(
+	trimmed: string,
+	declaredProcedures: ReadonlySet<string>
+): boolean {
 	return (
-		/^(if|else|while|for|repeat|until|return)\b/i.test(trimmed) ||
+		/^(if|else|elseif|while|for|repeat|until|return)\b/i.test(trimmed) ||
 		/^[A-Za-z_]\w*\s*\(/.test(trimmed) ||
-		/(?:<-|←|=)/.test(trimmed)
+		/(?:<-|←|=)/.test(trimmed) ||
+		(/^[A-Za-z_]\w*$/.test(trimmed) && declaredProcedures.has(trimmed))
 	);
+}
+
+/** Pre-scans masked lines for zero-parameter procedure names (callable without `()`) */
+function collectDeclaredProcedureNames(maskedLines: readonly string[]): Set<string> {
+	const names = new Set<string>();
+	for (const line of maskedLines) {
+		const m = /^\s*procedure\s+([A-Za-z_]\w*)(?:\s*\(\s*\))?\s*$/i.exec(line);
+		if (m) {
+			names.add(m[1]);
+		}
+	}
+	return names;
 }
 
 /** Returns true if a trimmed line looks like a typo'd kamus declaration using `=` instead of `:` */
@@ -235,6 +251,7 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 
 	const globalDeclared = new Set<string>();
 	const knownTypes = new Set<string>(['integer', 'real', 'char', 'string', 'boolean']);
+	const declaredProcedures = collectDeclaredProcedureNames(maskedLines);
 	let scopeDeclared = new Set<string>();
 	let currentSection: 'top' | 'kamus' | 'algoritma' = 'top';
 	let currentUnit: 'none' | 'program' | 'procedure' | 'function' = 'none';
@@ -361,33 +378,58 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 			if (/^(endprogram|endprocedure|endfunction)\b/i.test(trimmed)) {
 				// Fall through to block closer check below
 			} else {
-				const segments = trimmed.split(';');
-				let parsedDeclaration = false;
-				for (const seg of segments) {
-					const segTrimmed = seg.trim();
+				const invalidSegments: { text: string; startCol: number; endCol: number }[] = [];
+				let validCount = 0;
+				let searchOffset = 0;
+
+				for (const rawSeg of rawLine.split(';')) {
+					const segStart = searchOffset;
+					searchOffset += rawSeg.length + 1;
+					const segTrimmed = rawSeg.trim();
 					if (!segTrimmed) {
 						continue;
 					}
-					const varMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:/.exec(segTrimmed);
-					if (!varMatch) {
-						continue;
-					}
-					parsedDeclaration = true;
-					for (const namePart of varMatch[1].split(',')) {
-						const id = namePart.trim();
-						if (id) {
-							scopeDeclared.add(id);
+					const leadWs = rawSeg.search(/\S/);
+					const absStart = segStart + Math.max(0, leadWs);
+					const absEnd = absStart + segTrimmed.length;
+
+					const varMatch =
+						/^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*\S/.exec(segTrimmed);
+					if (varMatch) {
+						validCount++;
+						for (const namePart of varMatch[1].split(',')) {
+							const id = namePart.trim();
+							if (id) {
+								scopeDeclared.add(id);
+							}
 						}
+					} else {
+						invalidSegments.push({ text: segTrimmed, startCol: absStart, endCol: absEnd });
 					}
 				}
-				if (parsedDeclaration) {
+
+				if (validCount > 0) {
+					for (const bad of invalidSegments) {
+						const usesEquals = /=/.test(bad.text);
+						issues.push({
+							line: lineIdx,
+							startCol: bad.startCol,
+							endCol: bad.endCol,
+							message: usesEquals
+								? "Format deklarasi di 'kamus' harus 'nama : tipe' (gunakan ':', bukan '=')."
+								: "Format deklarasi di 'kamus' harus 'nama : tipe' (kurang tanda ':').",
+							severity: mode === 'strict' ? 'error' : 'warning',
+							code: 'invalid-declaration',
+						});
+					}
 					continue;
 				}
+
 				const isTypoDecl =
 					looksLikeTypoDeclaration(trimmed, knownTypes) ||
 					hasAlgoritmaAhead(maskedLines, lineIdx);
 				// Only switch out of `kamus` when there is NO `algoritma` ahead and line is a real instruction
-				if (!isTypoDecl && looksLikeInstruction(trimmed)) {
+				if (!isTypoDecl && looksLikeInstruction(trimmed, declaredProcedures)) {
 					if (currentUnit !== 'none' && !sawAlgoritmaInUnit && !reportedMissingAlgoritma) {
 						issues.push({
 							line: lineIdx,
@@ -419,16 +461,18 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 			}
 		}
 
-		const isElseIf = /^else\s+if\b/i.test(trimmed);
+		const elseIfMatch = /^(else\s+if|elseif)\b/i.exec(trimmed);
+		const isElseIf = Boolean(elseIfMatch);
 		const isStandaloneElse = !isElseIf && /^else\b/i.test(trimmed);
 		if (isElseIf || isStandaloneElse) {
+			const kwLabel = elseIfMatch ? elseIfMatch[1].toLowerCase() : 'else';
 			const top = blockStack[blockStack.length - 1];
 			if (!top || top.keyword !== 'if') {
 				issues.push({
 					line: lineIdx,
 					startCol: firstCol,
-					endCol: firstCol + (isElseIf ? 'else if'.length : 'else'.length),
-					message: `'${isElseIf ? 'else if' : 'else'}' tidak memiliki blok 'if' yang aktif.`,
+					endCol: firstCol + kwLabel.length,
+					message: `'${kwLabel}' tidak memiliki blok 'if' yang aktif.`,
 					severity: 'error',
 					code: 'unexpected-else',
 				});
@@ -438,7 +482,7 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					line: lineIdx,
 					startCol: firstCol,
 					endCol: rawLine.length,
-					message: "Percabangan 'else if' harus disertai kata kunci 'then'.",
+					message: `Percabangan '${kwLabel}' harus disertai kata kunci 'then'.`,
 					severity: 'error',
 					code: 'missing-then',
 				});
@@ -447,8 +491,7 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					line: lineIdx,
 					startCol: firstCol,
 					endCol: rawLine.length,
-					message:
-						"Blok 'else if' tidak boleh ditulis dalam satu baris; pisahkan isi ke baris baru.",
+					message: `Blok '${kwLabel}' tidak boleh ditulis dalam satu baris; pisahkan isi ke baris baru.`,
 					severity: 'error',
 					code: 'inline-block',
 				});
@@ -604,7 +647,7 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 		}
 
 		if (currentSection === 'algoritma') {
-			const isConditionHeader = /^(?:if|else\s+if|while|until)\b/i.test(trimmed);
+			const isConditionHeader = /^(?:if|else\s+if|elseif|while|until)\b/i.test(trimmed);
 			const isForHeader = /^for\b/i.test(trimmed);
 
 			if (!isConditionHeader && !(isForHeader && mode === 'relaxed')) {
