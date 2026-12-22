@@ -839,7 +839,7 @@ export function convertPseudocodeToGo(source: string): string {
 		}
 
 		const assignMatch =
-			/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*(?:\[[^\]]*\])*)*)\s*(?:<-|←|(?<![=!<>])=(?!=))\s*(.+)$/.exec(
+			/^([A-Za-z_]\w*(?:\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\])*(?:\.[A-Za-z_]\w*(?:\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\])*)*)\s*(?:<-|←|(?<![=!<>])=(?!=))\s*(.+)$/.exec(
 				stmt
 			);
 		if (assignMatch) {

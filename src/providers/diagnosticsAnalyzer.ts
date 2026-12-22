@@ -401,6 +401,9 @@ function checkExpressionIdentifiers(
 	while ((m = identRe.exec(maskedExpr)) !== null) {
 		const id = m[0];
 		const idx = m.index;
+		if (/^[eE]\d*$/.test(id) && /\d\.?$/.test(maskedExpr.slice(0, idx))) {
+			continue; // scientific notation exponent like `1e5` or `1.5e-3`
+		}
 		if (idx > 0 && maskedExpr[idx - 1] === '.') {
 			continue; // struct field access like `.nim`
 		}
@@ -1116,7 +1119,7 @@ export function analyzeTeluDocument(
 					: rhsMasked.trim();
 
 				const validLhsMatch =
-					/^([A-Za-z_]\w*)(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*(?:\[[^\]]*\])*)*$/.exec(
+					/^([A-Za-z_]\w*)(?:\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\])*(?:\.[A-Za-z_]\w*(?:\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\])*)*$/.exec(
 						lhsMasked
 					);
 				if (!validLhsMatch) {

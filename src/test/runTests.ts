@@ -826,6 +826,32 @@ runTest('QA round 4: Go reserved words (range, func, fmt) auto-renamed and compi
 	verifyGoProgram('Go reserved idents', go, 'range func fmt 11 20 30');
 });
 
+runTest('QA round 4b: nested/spaced array LHS (T[T[1]], T [1]) & scientific notation (1e5)', () => {
+	const src = [
+		'program UjiNestedDanSci',
+		'kamus',
+		'    T : array [1..5] of integer',
+		'    r : real',
+		'algoritma',
+		'    T [1] <- 2',
+		'    T[T[1]] <- 9',
+		'    r <- 1e5 + 1.5e-1',
+		'    output(T[1], T[2], r)',
+		'endprogram',
+	].join('\n');
+
+	assert.equal(
+		analyzeTeluDocument(src, 'strict').length,
+		0,
+		`expected 0 issues for T[T[1]], T [1], and 1e5, got: ${JSON.stringify(analyzeTeluDocument(src, 'strict'))}`
+	);
+	const go = convertPseudocodeToGo(src);
+	assert.ok(go.includes('T [1] = 2') || go.includes('T[1] = 2'), `expected T [1] assignment, got:\n${go}`);
+	assert.ok(go.includes('T[T[1]] = 9'), `expected T[T[1]] = 9, got:\n${go}`);
+	assert.ok(go.includes('r = 1e5 + 1.5e-1'), `expected scientific notation, got:\n${go}`);
+	verifyGoProgram('nested LHS & sci notation', go, '2 9 100000.15');
+});
+
 runTest('diagnostics QA round 2b: semicolon kamus typo, inline elseif, zero-arg proc call without algoritma', () => {
 	const semiKamus = [
 		'program UjiSemi',
