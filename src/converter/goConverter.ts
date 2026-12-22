@@ -472,6 +472,126 @@ function applyPointerDereference(expr: string, pointerParams: ReadonlySet<string
 	});
 }
 
+/**
+ * Splits a valid Tel-U assignment statement (`lhs <- rhs`, `lhs ← rhs`, or relaxed `lhs = rhs`)
+ * supporting arbitrary balanced bracket nesting on LHS (e.g. `T[T[T[1]]] <- 9`, `T [1] <- 5`).
+ */
+function splitValidAssignment(stmt: string): { lhs: string; rhs: string } | undefined {
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	let quote: '"' | "'" | null = null;
+	let opIdx = -1;
+	let opLen = 0;
+
+	for (let i = 0; i < stmt.length; i++) {
+		const ch = stmt[i];
+		const next = stmt[i + 1];
+		if (quote) {
+			if (ch === '\\' && next) {
+				i++;
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === '(') {
+			parenDepth++;
+		} else if (ch === ')') {
+			parenDepth = Math.max(0, parenDepth - 1);
+		} else if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+		} else if (parenDepth === 0 && bracketDepth === 0) {
+			if (ch === '<' && next === '-') {
+				opIdx = i;
+				opLen = 2;
+				break;
+			}
+			if (ch === '←') {
+				opIdx = i;
+				opLen = 1;
+				break;
+			}
+			if (ch === '=' && next !== '=' && (i === 0 || !/[=!<>]/.test(stmt[i - 1]))) {
+				opIdx = i;
+				opLen = 1;
+				break;
+			}
+		}
+	}
+
+	if (opIdx <= 0) {
+		return undefined;
+	}
+	const lhs = stmt.slice(0, opIdx).trim();
+	const rhs = stmt.slice(opIdx + opLen).trim();
+	if (!lhs || !rhs) {
+		return undefined;
+	}
+
+	// Validate LHS is `ident` followed by any balanced `[...]` (optional space before `[`) or `.field`
+	const headMatch = /^([A-Za-z_]\w*)/.exec(lhs);
+	if (!headMatch) {
+		return undefined;
+	}
+	let idx = headMatch[1].length;
+	while (idx < lhs.length) {
+		let j = idx;
+		while (j < lhs.length && /\s/.test(lhs[j])) {
+			j++;
+		}
+		if (j < lhs.length && lhs[j] === '[') {
+			let depth = 0;
+			let k = j;
+			let q: '"' | "'" | null = null;
+			for (; k < lhs.length; k++) {
+				const ch = lhs[k];
+				if (q) {
+					if (ch === '\\' && k + 1 < lhs.length) {
+						k++;
+						continue;
+					}
+					if (ch === q) {
+						q = null;
+					}
+					continue;
+				}
+				if (ch === '"' || ch === "'") {
+					q = ch;
+				} else if (ch === '[') {
+					depth++;
+				} else if (ch === ']') {
+					depth--;
+					if (depth === 0) {
+						break;
+					}
+				}
+			}
+			if (depth !== 0) {
+				return undefined;
+			}
+			idx = k + 1;
+			continue;
+		}
+		if (lhs[idx] === '.') {
+			const fm = /^\.([A-Za-z_]\w*)/.exec(lhs.slice(idx));
+			if (!fm) {
+				return undefined;
+			}
+			idx += fm[0].length;
+			continue;
+		}
+		return undefined;
+	}
+
+	return { lhs, rhs };
+}
+
 /** First pass: collect procedure pointer parameter positions and function return types (ignoring multiline comments) */
 function collectSubprogramMetadata(lines: string[]): SubprogramMetadata {
 	const procMetaMap = new Map<string, ProcedureMeta>();
@@ -838,17 +958,14 @@ export function convertPseudocodeToGo(source: string): string {
 			return;
 		}
 
-		const assignMatch =
-			/^([A-Za-z_]\w*(?:\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\])*(?:\.[A-Za-z_]\w*(?:\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\])*)*)\s*(?:<-|←|(?<![=!<>])=(?!=))\s*(.+)$/.exec(
-				stmt
-			);
-		if (assignMatch) {
+		const assignParts = splitValidAssignment(stmt);
+		if (assignParts) {
 			const lhs = applyPointerDereference(
-				sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(assignMatch[1].trim())),
+				sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(assignParts.lhs)),
 				activePointerParams
 			);
 			const rhs = applyPointerDereference(
-				convertExpressionToGo(assignMatch[2]),
+				convertExpressionToGo(assignParts.rhs),
 				activePointerParams
 			);
 			emitLine(`${indent()}${lhs} = ${rhs}`);

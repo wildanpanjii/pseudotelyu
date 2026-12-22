@@ -826,7 +826,7 @@ runTest('QA round 4: Go reserved words (range, func, fmt) auto-renamed and compi
 	verifyGoProgram('Go reserved idents', go, 'range func fmt 11 20 30');
 });
 
-runTest('QA round 4b: nested/spaced array LHS (T[T[1]], T [1]) & scientific notation (1e5)', () => {
+runTest('QA round 4b: nested/spaced array LHS (T[T[T[1]]], T [1]) & scientific notation (1e5)', () => {
 	const src = [
 		'program UjiNestedDanSci',
 		'kamus',
@@ -834,22 +834,82 @@ runTest('QA round 4b: nested/spaced array LHS (T[T[1]], T [1]) & scientific nota
 		'    r : real',
 		'algoritma',
 		'    T [1] <- 2',
-		'    T[T[1]] <- 9',
+		'    T[T[1]] <- 3',
+		'    T[T[T[1]]] <- 9',
 		'    r <- 1e5 + 1.5e-1',
-		'    output(T[1], T[2], r)',
+		'    output(T[1], T[2], T[3], r)',
 		'endprogram',
 	].join('\n');
 
 	assert.equal(
 		analyzeTeluDocument(src, 'strict').length,
 		0,
-		`expected 0 issues for T[T[1]], T [1], and 1e5, got: ${JSON.stringify(analyzeTeluDocument(src, 'strict'))}`
+		`expected 0 issues for T[T[T[1]]], T [1], and 1e5, got: ${JSON.stringify(analyzeTeluDocument(src, 'strict'))}`
 	);
 	const go = convertPseudocodeToGo(src);
 	assert.ok(go.includes('T [1] = 2') || go.includes('T[1] = 2'), `expected T [1] assignment, got:\n${go}`);
-	assert.ok(go.includes('T[T[1]] = 9'), `expected T[T[1]] = 9, got:\n${go}`);
+	assert.ok(go.includes('T[T[1]] = 3'), `expected T[T[1]] = 3, got:\n${go}`);
+	assert.ok(go.includes('T[T[T[1]]] = 9'), `expected T[T[T[1]]] = 9, got:\n${go}`);
 	assert.ok(go.includes('r = 1e5 + 1.5e-1'), `expected scientific notation, got:\n${go}`);
-	verifyGoProgram('nested LHS & sci notation', go, '2 9 100000.15');
+	verifyGoProgram('nested LHS & sci notation', go, '2 3 9 100000.15');
+});
+
+runTest('QA round 4c: incomplete/malformed scientific notation exponents rejected by linter', () => {
+	const invalidExponents = [
+		'1e',
+		'1E',
+		'1.5e',
+		'1.e',
+		'1e+',
+		'1e-',
+		'1e + 2',
+		'1e- 2',
+		'1e+ 2',
+		'1e -2',
+		'1e+a',
+		'1e-x',
+		'1e5e2',
+		'1e+2e3',
+		'1e-2.5',
+		'1e5.2',
+		'1e5a',
+	];
+
+	for (const lit of invalidExponents) {
+		const doc = [
+			'program UjiExp',
+			'kamus',
+			'    r : real',
+			'algoritma',
+			`    r <- ${lit}`,
+			'    output(r)',
+			'endprogram',
+		].join('\n');
+		const issues = analyzeTeluDocument(doc, 'strict');
+		assert.ok(
+			issues.some((i) => i.code === 'invalid-number-literal'),
+			`expected invalid-number-literal for '${lit}', got: ${JSON.stringify(issues)}`
+		);
+	}
+
+	const validExponents = ['1e5', '1E5', '1.5e-3', '1.5E+4', '1.e2', '0e0', '.5e2'];
+	for (const lit of validExponents) {
+		const doc = [
+			'program UjiExpValid',
+			'kamus',
+			'    r : real',
+			'algoritma',
+			`    r <- ${lit}`,
+			'    output(r)',
+			'endprogram',
+		].join('\n');
+		const issues = analyzeTeluDocument(doc, 'strict');
+		assert.equal(
+			issues.length,
+			0,
+			`expected 0 issues for valid '${lit}', got: ${JSON.stringify(issues)}`
+		);
+	}
 });
 
 runTest('diagnostics QA round 2b: semicolon kamus typo, inline elseif, zero-arg proc call without algoritma', () => {

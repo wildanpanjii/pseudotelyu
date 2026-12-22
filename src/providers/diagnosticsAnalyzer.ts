@@ -401,8 +401,29 @@ function checkExpressionIdentifiers(
 	while ((m = identRe.exec(maskedExpr)) !== null) {
 		const id = m[0];
 		const idx = m.index;
-		if (/^[eE]\d*$/.test(id) && /\d\.?$/.test(maskedExpr.slice(0, idx))) {
-			continue; // scientific notation exponent like `1e5` or `1.5e-3`
+		const before = maskedExpr.slice(0, idx);
+		if (idx > 0 && /\d\.?$/.test(before)) {
+			const after = maskedExpr.slice(idx + id.length);
+			// Reject second exponent (e.g. `1e+2e3`)
+			const alreadyHasExp = /(?:^|[^\w.])\d+(?:\.\d*)?[eE][+-]?\d+$/.test(before);
+			if (!alreadyHasExp && /^[eE]\d+$/.test(id) && !after.startsWith('.')) {
+				continue; // valid unsigned exponent like `1e5`, `1.5E10`
+			}
+			if (!alreadyHasExp && /^[eE]$/.test(id) && /^[+-]\d+(?![.\w])/.test(after)) {
+				continue; // valid signed exponent like `1e-3`, `1.5E+4`
+			}
+			if (/^[eE]/i.test(id)) {
+				issues.push({
+					line: lineIdx,
+					startCol: exprStartCol + idx,
+					endCol: exprStartCol + idx + id.length,
+					message:
+						"Eksponen angka tidak valid atau tidak lengkap (harus diikuti digit, misal '1e5' atau '1e-2' tanpa spasi).",
+					severity: 'error',
+					code: 'invalid-number-literal',
+				});
+				continue;
+			}
 		}
 		if (idx > 0 && maskedExpr[idx - 1] === '.') {
 			continue; // struct field access like `.nim`
@@ -426,6 +447,55 @@ function checkExpressionIdentifiers(
 			code: 'undeclared-variable',
 		});
 	}
+}
+
+/**
+ * Validates an assignment LHS (`x`, `T [1]`, `T[T[T[1]]]`, `M[1, 2]`, `T[i].nim`) with arbitrary
+ * balanced bracket depth and returns the root identifier name, or `undefined` if invalid.
+ */
+function extractValidLhsBase(lhs: string): string | undefined {
+	const s = lhs.trim();
+	const headMatch = /^([A-Za-z_]\w*)/.exec(s);
+	if (!headMatch) {
+		return undefined;
+	}
+	const baseName = headMatch[1];
+	let i = baseName.length;
+	while (i < s.length) {
+		let j = i;
+		while (j < s.length && /\s/.test(s[j])) {
+			j++;
+		}
+		if (j < s.length && s[j] === '[') {
+			let depth = 0;
+			let k = j;
+			for (; k < s.length; k++) {
+				if (s[k] === '[') {
+					depth++;
+				} else if (s[k] === ']') {
+					depth--;
+					if (depth === 0) {
+						break;
+					}
+				}
+			}
+			if (depth !== 0) {
+				return undefined;
+			}
+			i = k + 1;
+			continue;
+		}
+		if (s[i] === '.') {
+			const fieldMatch = /^\.([A-Za-z_]\w*)/.exec(s.slice(i));
+			if (!fieldMatch) {
+				return undefined;
+			}
+			i += fieldMatch[0].length;
+			continue;
+		}
+		return undefined;
+	}
+	return baseName;
 }
 
 /**
@@ -587,6 +657,18 @@ export function analyzeTeluDocument(
 				globalDeclared.add(constMatch[1]);
 			} else {
 				scopeDeclared.add(constMatch[1]);
+			}
+			const eqIdx = rawLine.indexOf('=');
+			if (eqIdx !== -1) {
+				checkExpressionIdentifiers(
+					rawLine.slice(eqIdx + 1),
+					eqIdx + 1,
+					lineIdx,
+					new Set<string>([...globalDeclared, ...scopeDeclared]),
+					allSubprograms,
+					issues,
+					new Set<string>()
+				);
 			}
 			continue;
 		}
@@ -1118,11 +1200,8 @@ export function analyzeTeluDocument(
 					? lineWithLiterals.slice(litArrowMatch.index + litArrowMatch[0].length).trim()
 					: rhsMasked.trim();
 
-				const validLhsMatch =
-					/^([A-Za-z_]\w*)(?:\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\])*(?:\.[A-Za-z_]\w*(?:\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\])*)*$/.exec(
-						lhsMasked
-					);
-				if (!validLhsMatch) {
+				const validLhsBase = extractValidLhsBase(lhsMasked);
+				if (!validLhsBase) {
 					issues.push({
 						line: lineIdx,
 						startCol: firstCol,
@@ -1133,7 +1212,7 @@ export function analyzeTeluDocument(
 						code: 'invalid-assignment-lhs',
 					});
 				} else {
-					const varName = validLhsMatch[1];
+					const varName = validLhsBase;
 					if (!scopeDeclared.has(varName)) {
 						reportedUndeclared.add(varName);
 						const varCol = rawLine.indexOf(varName);
