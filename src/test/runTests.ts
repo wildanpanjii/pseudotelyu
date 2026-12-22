@@ -1012,4 +1012,102 @@ runTest('converter: converts 03_subprogram_struct_array.alg with pointers & TODO
 	verifyGoProgram('03_subprogram_struct_array.alg', go);
 });
 
+runTest('ALPRO 1&2 real-world fixes: struct trailing commas, real/int promotion, multiline headers, pointer for-bounds', () => {
+	const src = [
+		'constant NMAX : integer = 10',
+		'type Produk <',
+		'    nama : string,',
+		'    harga : integer,',
+		'>',
+		'type tabInt : array [0..NMAX-1] of integer',
+		'',
+		'procedure pisahArray(in A : tabInt, in nA : integer,',
+		'                     out P : tabInt, out nP : integer,',
+		'                     out Q : tabInt, out nQ : integer)',
+		'kamus',
+		'    i : integer',
+		'algoritma',
+		'    nP <- 0',
+		'    nQ <- 0',
+		'    for i <- 0 to nA - 1 do',
+		'        if A[i] > 0 then',
+		'            P[nP] <- A[i]',
+		'            nP <- nP + 1',
+		'        else',
+		'            Q[nQ] <- A[i]',
+		'            nQ <- nQ + 1',
+		'        endif',
+		'    endfor',
+		'endprocedure',
+		'',
+		'procedure hapusElemen(in/out T : tabInt, in/out N : integer, in idx : integer)',
+		'kamus',
+		'    i : integer',
+		'algoritma',
+		'    for i <- idx to N - 2 do',
+		'        T[i] <- T[i + 1]',
+		'    endfor',
+		'    N <- N - 1',
+		'endprocedure',
+		'',
+		'function rataRata(total : real,',
+		'                  N : integer) -> real',
+		'kamus',
+		'algoritma',
+		'    return total / N',
+		'endfunction',
+		'',
+		'program UjiAlpro25',
+		'kamus',
+		'    A, P, Q : tabInt',
+		'    nA, nP, nQ : integer',
+		'    total, avg : real',
+		'    item : Produk',
+		'algoritma',
+		'    item.nama <- "Buku"',
+		'    item.harga <- 10',
+		'    A[0] <- 5',
+		'    A[1] <- -2',
+		'    A[2] <- 8',
+		'    nA <- 3',
+		'    pisahArray(A, nA, P, nP, Q, nQ)',
+		'    hapusElemen(A, nA, 1)',
+		'    total <- 15.0',
+		'    avg <- total / nA',
+		'    output(item.nama, nP, nQ, nA, A[1], avg, rataRata(total, nP))',
+		'endprogram',
+	].join('\n');
+
+	const strictIssues = analyzeTeluDocument(src, 'strict');
+	assert.deepEqual(
+		strictIssues,
+		[],
+		`Valid ALPRO 1&2 code with multiline headers & struct commas must have 0 issues, got: ${JSON.stringify(strictIssues)}`
+	);
+
+	const go = convertPseudocodeToGo(src);
+	assert.ok(!/,\s*\n/.test(go.slice(go.indexOf('type Produk'), go.indexOf('}') + 1)), `Struct must not keep trailing commas:\n${go}`);
+	assert.ok(go.includes('func pisahArray(A tabInt, nA int, P *tabInt, nP *int, Q *tabInt, nQ *int) {'), `Multiline proc header must convert cleanly:\n${go}`);
+	assert.ok(go.includes('pisahArray(A, nA, &P, &nP, &Q, &nQ)'), `Multiline proc call must pass & for out params:\n${go}`);
+	assert.ok(go.includes('for i = idx; i <= *N - 2; i++ {'), `Pointer param N in for bound must deref:\n${go}`);
+	assert.ok(go.includes('return total / float64(N)'), `real / int in return must cast int to float64:\n${go}`);
+	assert.ok(go.includes('avg = total / float64(nA)'), `real / int in assignment must cast int to float64:\n${go}`);
+	verifyGoProgram('ALPRO 1&2 real-world fixes', go, 'Buku 2 1 2 8 7.5 7.5');
+
+	// Genuinely unclosed multi-line procedure header must still report unbalanced-delimiter
+	const unclosedProc = [
+		'procedure rusak(in a : integer,',
+		'                in b : integer',
+		'kamus',
+		'algoritma',
+		'    output(a)',
+		'endprocedure',
+	].join('\n');
+	const unclosedIssues = analyzeTeluDocument(unclosedProc, 'strict');
+	assert.ok(
+		unclosedIssues.some((i) => i.code === 'unbalanced-delimiter'),
+		`Unclosed multiline procedure header must still flag unbalanced-delimiter, got: ${JSON.stringify(unclosedIssues)}`
+	);
+});
+
 console.log('\nAll Tel-U Pseudocode tests passed!');

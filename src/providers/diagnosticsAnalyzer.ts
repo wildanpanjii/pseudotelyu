@@ -562,6 +562,58 @@ function hasAlgoritmaAhead(maskedLines: readonly string[], fromLineIdx: number):
 }
 
 /**
+ * Joins a multi-line `procedure`/`function` header whose `(...)` parameter list spans multiple lines.
+ * Returns undefined if single-line or if `)` is never closed before the next section/unit boundary.
+ */
+function collectMultilineSubprogramHeader(
+	maskedLines: readonly string[],
+	startLineIdx: number
+): { joined: string; endLineIdx: number } | undefined {
+	const firstTrimmed = maskedLines[startLineIdx].trim();
+	if (!/^(?:procedure|function)\s+[A-Za-z_]\w*\s*\(/i.test(firstTrimmed)) {
+		return undefined;
+	}
+
+	const countParens = (s: string): number => {
+		let bal = 0;
+		for (let i = 0; i < s.length; i++) {
+			if (s[i] === '(') {
+				bal++;
+			} else if (s[i] === ')') {
+				bal--;
+			}
+		}
+		return bal;
+	};
+
+	let balance = countParens(firstTrimmed);
+	if (balance <= 0) {
+		return undefined;
+	}
+
+	const parts: string[] = [firstTrimmed];
+	for (let j = startLineIdx + 1; j < maskedLines.length; j++) {
+		const nextTrimmed = maskedLines[j].trim();
+		if (!nextTrimmed) {
+			continue;
+		}
+		if (
+			/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction)\b/i.test(
+				nextTrimmed
+			)
+		) {
+			return undefined;
+		}
+		parts.push(nextTrimmed);
+		balance += countParens(nextTrimmed);
+		if (balance <= 0) {
+			return { joined: parts.join(' '), endLineIdx: j };
+		}
+	}
+	return undefined;
+}
+
+/**
  * Pure linter analyzer for Tel-U pseudocode documents (no VS Code host dependency).
  */
 export function analyzeTeluDocument(
@@ -641,7 +693,16 @@ export function analyzeTeluDocument(
 			}
 			continue;
 		}
-		checkLineDelimiters(rawLine, lineIdx, issues);
+
+		// Handle multi-line `procedure`/`function` headers before single-line delimiter validation
+		const multilineHeader = collectMultilineSubprogramHeader(maskedLines, lineIdx);
+		const effectiveTrimmed = multilineHeader ? multilineHeader.joined : trimmed;
+		if (multilineHeader) {
+			checkLineDelimiters(multilineHeader.joined, lineIdx, issues);
+		} else {
+			checkLineDelimiters(rawLine, lineIdx, issues);
+		}
+
 		const typeDeclMatch = /^type\s+([A-Za-z_]\w*)/i.exec(trimmed);
 		if (typeDeclMatch) {
 			knownTypes.add(typeDeclMatch[1].toLowerCase());
@@ -673,11 +734,14 @@ export function analyzeTeluDocument(
 			continue;
 		}
 
-		if (currentSection === 'kamus' && /^(procedure|function)\s+[A-Za-z_]\w*/i.test(trimmed)) {
+		if (currentSection === 'kamus' && /^(procedure|function)\s+[A-Za-z_]\w*/i.test(effectiveTrimmed)) {
+			if (multilineHeader) {
+				lineIdx = multilineHeader.endLineIdx;
+			}
 			continue;
 		}
 
-		const unitMatch = /^(program|procedure|function)\b/i.exec(trimmed);
+		const unitMatch = /^(program|procedure|function)\b/i.exec(effectiveTrimmed);
 		if (unitMatch) {
 			const kw = unitMatch[1].toLowerCase();
 			const pair = OPENER_TO_PAIR.get(kw);
@@ -701,7 +765,7 @@ export function analyzeTeluDocument(
 			}
 
 			if (kw === 'procedure' || kw === 'function') {
-				const parenMatch = /\(([^)]*)\)/.exec(trimmed);
+				const parenMatch = /\(([^)]*)\)/.exec(effectiveTrimmed);
 				if (parenMatch) {
 					const paramContent = parenMatch[1].trim();
 					for (const name of extractParamNames(paramContent)) {
@@ -724,6 +788,9 @@ export function analyzeTeluDocument(
 						});
 					}
 				}
+			}
+			if (multilineHeader) {
+				lineIdx = multilineHeader.endLineIdx;
 			}
 			continue;
 		}

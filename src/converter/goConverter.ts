@@ -592,14 +592,164 @@ function splitValidAssignment(stmt: string): { lhs: string; rhs: string } | unde
 	return { lhs, rhs };
 }
 
+/** Counts net `(` minus `)` outside string/char literals */
+function countParenBalance(code: string): number {
+	let balance = 0;
+	let quote: '"' | "'" | null = null;
+	for (let i = 0; i < code.length; i++) {
+		const ch = code[i];
+		if (quote) {
+			if (ch === '\\' && i + 1 < code.length) {
+				i++;
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === '(') {
+			balance++;
+		} else if (ch === ')') {
+			balance--;
+		}
+	}
+	return balance;
+}
+
+interface JoinedHeaderResult {
+	readonly header: string;
+	readonly endIdx: number;
+	readonly trailingComment: string;
+	readonly inBlockComment: BlockCommentKind | null;
+}
+
+/**
+ * Joins a multi-line `procedure` or `function` header whose parameter `(...)` spans multiple lines.
+ * Returns undefined if the header is already single-line or never closes before the next section/unit.
+ */
+function joinMultilineSubprogramHeader(
+	lines: readonly string[],
+	startIdx: number,
+	firstCode: string,
+	firstTrailingComment: string,
+	initialBlockComment: BlockCommentKind | null
+): JoinedHeaderResult | undefined {
+	if (!/^(?:procedure|function)\s+[A-Za-z_]\w*\s*\(/i.test(firstCode)) {
+		return undefined;
+	}
+	let balance = countParenBalance(firstCode);
+	if (balance <= 0) {
+		return undefined;
+	}
+
+	const parts: string[] = [firstCode];
+	let comment = firstTrailingComment;
+	let blockComment = initialBlockComment;
+
+	for (let j = startIdx + 1; j < lines.length; j++) {
+		let activeText = lines[j];
+		if (blockComment) {
+			const closeToken = blockComment === '{' ? '}' : '*/';
+			const closeIdx = activeText.indexOf(closeToken);
+			if (closeIdx === -1) {
+				continue;
+			}
+			blockComment = null;
+			activeText = activeText.slice(closeIdx + closeToken.length);
+		}
+
+		const { code, trailingComment, opensBlockComment } = splitCodeAndComment(activeText);
+		if (opensBlockComment) {
+			blockComment = opensBlockComment;
+		}
+		if (!code) {
+			continue;
+		}
+		if (/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction)\b/i.test(code)) {
+			return undefined;
+		}
+
+		parts.push(code);
+		if (trailingComment && !comment) {
+			comment = trailingComment;
+		}
+		balance += countParenBalance(code);
+		if (balance <= 0) {
+			const header = parts.join(' ');
+			return { header, endIdx: j, trailingComment: comment, inBlockComment: blockComment };
+		}
+	}
+	return undefined;
+}
+
+/** Parses one or more Tel-U struct field declarations (handling trailing `,` / `;` and inline groups) */
+function parseStructFields(rawText: string): { names: string; rawType: string }[] | undefined {
+	const cleaned = rawText.trim().replace(/[,;]\s*$/, '').trim();
+	if (!cleaned) {
+		return [];
+	}
+
+	// Split by `;` outside `[...]`
+	const semiSegments: string[] = [];
+	let cur = '';
+	let bracketDepth = 0;
+	for (let i = 0; i < cleaned.length; i++) {
+		const ch = cleaned[i];
+		if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+		} else if (ch === ';' && bracketDepth === 0) {
+			if (cur.trim()) {
+				semiSegments.push(cur.trim());
+			}
+			cur = '';
+			continue;
+		}
+		cur += ch;
+	}
+	if (cur.trim()) {
+		semiSegments.push(cur.trim());
+	}
+
+	const fields: { names: string; rawType: string }[] = [];
+	// Within each `;` segment, also split comma-separated field groups like `x : real, y : real`
+	const groupRegex =
+		/([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*([^;]+?)(?=(?:\s*,\s*[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*\s*:)|$)/g;
+
+	for (const seg of semiSegments) {
+		const segClean = seg.replace(/[,;]\s*$/, '').trim();
+		if (!segClean) {
+			continue;
+		}
+		let matched = false;
+		let m: RegExpExecArray | null;
+		groupRegex.lastIndex = 0;
+		while ((m = groupRegex.exec(segClean)) !== null) {
+			matched = true;
+			fields.push({
+				names: m[1].trim(),
+				rawType: m[2].replace(/[,;]\s*$/, '').trim(),
+			});
+		}
+		if (!matched) {
+			return undefined;
+		}
+	}
+	return fields;
+}
+
 /** First pass: collect procedure pointer parameter positions and function return types (ignoring multiline comments) */
 function collectSubprogramMetadata(lines: string[]): SubprogramMetadata {
 	const procMetaMap = new Map<string, ProcedureMeta>();
 	const funcReturnTypes = new Map<string, string>();
 	let inBlockComment: BlockCommentKind | null = null;
 
-	for (const line of lines) {
-		let activeText = line;
+	for (let i = 0; i < lines.length; i++) {
+		let activeText = lines[i];
 		if (inBlockComment) {
 			const closeToken = inBlockComment === '{' ? '}' : '*/';
 			const closeIdx = activeText.indexOf(closeToken);
@@ -610,12 +760,20 @@ function collectSubprogramMetadata(lines: string[]): SubprogramMetadata {
 			activeText = activeText.slice(closeIdx + closeToken.length);
 		}
 
-		const { code, opensBlockComment } = splitCodeAndComment(activeText);
+		const { code: rawCode, trailingComment, opensBlockComment } = splitCodeAndComment(activeText);
 		if (opensBlockComment) {
 			inBlockComment = opensBlockComment;
 		}
-		if (!code) {
+		if (!rawCode) {
 			continue;
+		}
+
+		let code = rawCode;
+		const joined = joinMultilineSubprogramHeader(lines, i, rawCode, trailingComment, inBlockComment);
+		if (joined) {
+			code = joined.header;
+			i = joined.endIdx;
+			inBlockComment = joined.inBlockComment;
 		}
 
 		const procMatch = /^procedure\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?/i.exec(code);
@@ -807,6 +965,7 @@ export function convertPseudocodeToGo(source: string): string {
 	let inBlockComment: BlockCommentKind | null = null;
 	let indentLevel = 0;
 	let activePointerParams = new Set<string>();
+	let currentFunctionReturnType: string | undefined;
 	const globalVarTypes = new Map<string, string>();
 	let scopeVarTypes = new Map<string, string>();
 	const typeAliasRawMap = new Map<string, string>();
@@ -914,8 +1073,371 @@ export function convertPseudocodeToGo(source: string): string {
 		return undefined;
 	};
 
+	const wrapFloat64 = (expr: string): string => {
+		const trimmedExpr = expr.trim();
+		if (trimmedExpr.startsWith('(') && stripOuterParens(trimmedExpr) !== trimmedExpr) {
+			return `float64${trimmedExpr}`;
+		}
+		return `float64(${trimmedExpr})`;
+	};
+
+	const isIdentCh = (ch: string | undefined): boolean =>
+		Boolean(ch && /[A-Za-z0-9_]/.test(ch));
+
+	const NUMERIC_KEYWORDS_BEFORE_UNARY = new Set([
+		'and',
+		'or',
+		'not',
+		'div',
+		'mod',
+		'return',
+		'then',
+		'do',
+		'to',
+	]);
+
+	/** Finds the last top-level binary operator matching the requested precedence tier */
+	const findLastTopLevelBinaryOp = (
+		expr: string,
+		tier: 'or' | 'and' | 'rel' | 'add' | 'mul'
+	): { index: number; len: number; op: string } | undefined => {
+		let parenDepth = 0;
+		let bracketDepth = 0;
+		let quote: '"' | "'" | null = null;
+		let found: { index: number; len: number; op: string } | undefined;
+
+		for (let i = 0; i < expr.length; i++) {
+			const ch = expr[i];
+			if (quote) {
+				if (ch === '\\' && i + 1 < expr.length) {
+					i++;
+					continue;
+				}
+				if (ch === quote) {
+					quote = null;
+				}
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				quote = ch;
+				continue;
+			}
+			if (ch === '(') {
+				parenDepth++;
+				continue;
+			}
+			if (ch === ')') {
+				parenDepth = Math.max(0, parenDepth - 1);
+				continue;
+			}
+			if (ch === '[') {
+				bracketDepth++;
+				continue;
+			}
+			if (ch === ']') {
+				bracketDepth = Math.max(0, bracketDepth - 1);
+				continue;
+			}
+			if (parenDepth !== 0 || bracketDepth !== 0) {
+				continue;
+			}
+
+			if (tier === 'or') {
+				if (
+					!isIdentCh(expr[i - 1]) &&
+					expr.slice(i, i + 2).toLowerCase() === 'or' &&
+					!isIdentCh(expr[i + 2])
+				) {
+					found = { index: i, len: 2, op: 'or' };
+					i += 1;
+				} else if (expr.slice(i, i + 2) === '||') {
+					found = { index: i, len: 2, op: '||' };
+					i += 1;
+				}
+				continue;
+			}
+
+			if (tier === 'and') {
+				if (
+					!isIdentCh(expr[i - 1]) &&
+					expr.slice(i, i + 3).toLowerCase() === 'and' &&
+					!isIdentCh(expr[i + 3])
+				) {
+					found = { index: i, len: 3, op: 'and' };
+					i += 2;
+				} else if (expr.slice(i, i + 2) === '&&') {
+					found = { index: i, len: 2, op: '&&' };
+					i += 1;
+				}
+				continue;
+			}
+
+			if (tier === 'rel') {
+				const two = expr.slice(i, i + 2);
+				if (two === '==' || two === '!=' || two === '<>' || two === '<=' || two === '>=') {
+					found = { index: i, len: 2, op: two };
+					i += 1;
+				} else if (ch === '<' || ch === '>' || ch === '=') {
+					found = { index: i, len: 1, op: ch };
+				}
+				continue;
+			}
+
+			if (tier === 'add') {
+				if (ch === '+' || ch === '-') {
+					const rawBefore = expr.slice(0, i);
+					if (/(?:^|[^\w.])\d+(?:\.\d+)?[eE]$/.test(rawBefore)) {
+						continue; // scientific notation exponent sign (e.g. `1e-5`)
+					}
+					const before = rawBefore.trimEnd();
+					if (!before) {
+						continue; // leading unary sign
+					}
+					const lastCh = before[before.length - 1];
+					if (lastCh === ')' || lastCh === ']' || lastCh === '"' || lastCh === "'") {
+						found = { index: i, len: 1, op: ch };
+					} else if (/[A-Za-z0-9_]/.test(lastCh)) {
+						const wordMatch = /([A-Za-z_]\w*)$/.exec(before);
+						if (!wordMatch || !NUMERIC_KEYWORDS_BEFORE_UNARY.has(wordMatch[1].toLowerCase())) {
+							found = { index: i, len: 1, op: ch };
+						}
+					}
+				}
+				continue;
+			}
+
+			if (tier === 'mul') {
+				if (ch === '*' || ch === '/' || ch === '%') {
+					found = { index: i, len: 1, op: ch };
+				} else if (
+					!isIdentCh(expr[i - 1]) &&
+					(expr.slice(i, i + 3).toLowerCase() === 'div' ||
+						expr.slice(i, i + 3).toLowerCase() === 'mod') &&
+					!isIdentCh(expr[i + 3])
+				) {
+					found = { index: i, len: 3, op: expr.slice(i, i + 3).toLowerCase() };
+					i += 2;
+				}
+			}
+		}
+
+		return found;
+	};
+
+	const FLOAT_LITERAL_REGEX = /^(?:\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)$/;
+
+	/**
+	 * Promotes mixed `real` (`float64`) and `integer` (`int`) subexpressions in Tel-U syntax
+	 * by wrapping `integer` operands with `float64(...)` so the converted Go code compiles cleanly.
+	 * Preserves exact original spacing whenever no promotion is needed.
+	 */
+	const promoteNumericExpr = (
+		rawExpr: string,
+		expectedType?: string
+	): { expr: string; type: 'real' | 'integer' | 'boolean' | undefined; changed: boolean } => {
+		const trimmed = rawExpr.trim();
+		if (!trimmed) {
+			return { expr: rawExpr, type: undefined, changed: false };
+		}
+
+		const wantReal = expectedType?.toLowerCase() === 'real';
+
+		// Precedence order: or -> and -> rel -> add -> mul
+		for (const tier of ['or', 'and', 'rel', 'add', 'mul'] as const) {
+			const split = findLastTopLevelBinaryOp(trimmed, tier);
+			if (!split) {
+				continue;
+			}
+
+			const leftRaw = trimmed.slice(0, split.index);
+			const rightRaw = trimmed.slice(split.index + split.len);
+			const leftTrimmed = leftRaw.trim();
+			const rightTrimmed = rightRaw.trim();
+			const leadSpaceLeft = leftRaw.slice(0, leftRaw.length - leftRaw.trimStart().length);
+			const trailSpaceLeft = leftRaw.slice(leftRaw.trimEnd().length);
+			const leadSpaceRight = rightRaw.slice(0, rightRaw.length - rightRaw.trimStart().length);
+			const trailSpaceRight = rightRaw.slice(rightRaw.trimEnd().length);
+			const opText = trimmed.slice(split.index, split.index + split.len);
+
+			if (tier === 'or' || tier === 'and') {
+				const l = promoteNumericExpr(leftTrimmed);
+				const r = promoteNumericExpr(rightTrimmed);
+				const changed = l.changed || r.changed;
+				return {
+					expr: changed
+						? `${leadSpaceLeft}${l.expr}${trailSpaceLeft}${opText}${leadSpaceRight}${r.expr}${trailSpaceRight}`
+						: trimmed,
+					type: 'boolean',
+					changed,
+				};
+			}
+
+			const l = promoteNumericExpr(leftTrimmed);
+			const r = promoteNumericExpr(rightTrimmed);
+
+			if (split.op === 'div' || split.op === 'mod' || split.op === '%') {
+				const changed = l.changed || r.changed;
+				let outExpr = changed
+					? `${leadSpaceLeft}${l.expr}${trailSpaceLeft}${opText}${leadSpaceRight}${r.expr}${trailSpaceRight}`
+					: trimmed;
+				let resType: 'real' | 'integer' = 'integer';
+				if (wantReal) {
+					outExpr = wrapFloat64(outExpr);
+					resType = 'real';
+					return { expr: outExpr, type: resType, changed: true };
+				}
+				return { expr: outExpr, type: resType, changed };
+			}
+
+			let lExpr = l.expr;
+			let rExpr = r.expr;
+			let promoted = l.changed || r.changed;
+
+			if (l.type === 'real' && r.type === 'integer') {
+				rExpr = wrapFloat64(rExpr);
+				promoted = true;
+			} else if (l.type === 'integer' && r.type === 'real') {
+				lExpr = wrapFloat64(lExpr);
+				promoted = true;
+			} else if (
+				tier === 'mul' &&
+				split.op === '/' &&
+				wantReal &&
+				(l.type === 'integer' || r.type === 'integer')
+			) {
+				if (l.type === 'integer') {
+					lExpr = wrapFloat64(lExpr);
+				}
+				if (r.type === 'integer') {
+					rExpr = wrapFloat64(rExpr);
+				}
+				promoted = true;
+			}
+
+			const outExpr = promoted
+				? `${leadSpaceLeft}${lExpr}${trailSpaceLeft}${opText}${leadSpaceRight}${rExpr}${trailSpaceRight}`
+				: trimmed;
+
+			if (tier === 'rel') {
+				return { expr: outExpr, type: 'boolean', changed: promoted };
+			}
+
+			let combinedType: 'real' | 'integer' | undefined;
+			if (
+				l.type === 'real' ||
+				r.type === 'real' ||
+				(tier === 'mul' && split.op === '/' && wantReal && (l.type === 'integer' || r.type === 'integer'))
+			) {
+				combinedType = 'real';
+			} else if (l.type === 'integer' || r.type === 'integer') {
+				combinedType = 'integer';
+			}
+
+			if (wantReal && combinedType === 'integer') {
+				return { expr: wrapFloat64(outExpr), type: 'real', changed: true };
+			}
+			return { expr: outExpr, type: combinedType, changed: promoted };
+		}
+
+		// Unary `not <expr>`
+		const notMatch = /^not\b(\s+)(.+)$/i.exec(trimmed);
+		if (notMatch) {
+			const inner = promoteNumericExpr(notMatch[2]);
+			return {
+				expr: inner.changed ? `${trimmed.slice(0, 3)}${notMatch[1]}${inner.expr}` : trimmed,
+				type: 'boolean',
+				changed: inner.changed,
+			};
+		}
+
+		// Unary `+` / `-`
+		if ((trimmed.startsWith('-') || trimmed.startsWith('+')) && trimmed.length > 1) {
+			const sign = trimmed[0];
+			const restRaw = trimmed.slice(1);
+			const leadSpace = restRaw.slice(0, restRaw.length - restRaw.trimStart().length);
+			const inner = promoteNumericExpr(restRaw.trim());
+			const outExpr = inner.changed ? `${sign}${leadSpace}${inner.expr}` : trimmed;
+			if (wantReal && inner.type === 'integer') {
+				return { expr: wrapFloat64(outExpr), type: 'real', changed: true };
+			}
+			return { expr: outExpr, type: inner.type, changed: inner.changed };
+		}
+
+		// Outer matching parentheses `( ... )`
+		if (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+			const stripped = stripOuterParens(trimmed);
+			if (stripped !== trimmed) {
+				// Peel exactly one pair of outer parens
+				const innerRaw = trimmed.slice(1, -1);
+				const inner = promoteNumericExpr(innerRaw, wantReal ? 'real' : undefined);
+				return {
+					expr: inner.changed ? `(${inner.expr})` : trimmed,
+					type: inner.type,
+					changed: inner.changed,
+				};
+			}
+		}
+
+		// Function call `fn(arg1, arg2)`
+		const calleeName = extractSingleCallName(trimmed);
+		if (calleeName) {
+			const openIdx = trimmed.indexOf('(');
+			const argStr = trimmed.slice(openIdx + 1, -1);
+			const rawArgs = splitTopLevelArgs(argStr);
+			let anyChanged = false;
+			const newArgs = rawArgs.map((a) => {
+				const promotedArg = promoteNumericExpr(a);
+				if (promotedArg.changed) {
+					anyChanged = true;
+				}
+				return promotedArg.expr;
+			});
+			const rebuilt = anyChanged ? `${trimmed.slice(0, openIdx + 1)}${newArgs.join(', ')})` : trimmed;
+			const resolved = resolveExprTeluType(trimmed)?.toLowerCase();
+			const callType: 'real' | 'integer' | 'boolean' | undefined =
+				resolved === 'real'
+					? 'real'
+					: resolved === 'integer'
+						? 'integer'
+						: resolved === 'boolean'
+							? 'boolean'
+							: undefined;
+			if (wantReal && callType === 'integer') {
+				return { expr: wrapFloat64(rebuilt), type: 'real', changed: true };
+			}
+			return { expr: rebuilt, type: callType, changed: anyChanged };
+		}
+
+		// Atomic literal / identifier / field / array element
+		if (FLOAT_LITERAL_REGEX.test(trimmed)) {
+			return { expr: trimmed, type: 'real', changed: false };
+		}
+		if (/^\d+$/.test(trimmed)) {
+			return { expr: trimmed, type: undefined, changed: false };
+		}
+
+		const resolved = resolveExprTeluType(trimmed)?.toLowerCase();
+		const atomType: 'real' | 'integer' | 'boolean' | undefined =
+			resolved === 'real'
+				? 'real'
+				: resolved === 'integer'
+					? 'integer'
+					: resolved === 'boolean'
+						? 'boolean'
+						: undefined;
+		if (wantReal && atomType === 'integer') {
+			return { expr: wrapFloat64(trimmed), type: 'real', changed: true };
+		}
+		return { expr: trimmed, type: atomType, changed: false };
+	};
+
+	const convertTypedExpressionToGo = (rawExpr: string, expectedType?: string): string => {
+		const promoted = promoteNumericExpr(rawExpr, expectedType).expr;
+		return applyPointerDereference(convertExpressionToGo(promoted), activePointerParams);
+	};
+
 	const formatOutputArg = (arg: string): string => {
-		const converted = applyPointerDereference(convertExpressionToGo(arg), activePointerParams);
+		const converted = convertTypedExpressionToGo(arg);
 		const resolvedType = resolveExprTeluType(arg);
 		if (resolvedType && resolvedType.toLowerCase() === 'char') {
 			return `string(${converted})`;
@@ -930,7 +1452,10 @@ export function convertPseudocodeToGo(source: string): string {
 			usesFmt = true;
 			const args = splitTopLevelArgs(inputMatch[1]).map((arg) => {
 				const normalized = sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(arg));
-				return activePointerParams.has(normalized) ? normalized : `&${normalized}`;
+				if (activePointerParams.has(normalized)) {
+					return normalized;
+				}
+				return `&${applyPointerDereference(normalized, activePointerParams)}`;
 			});
 			emitLine(`${indent()}fmt.Scan(${args.join(', ')})`);
 			return;
@@ -947,10 +1472,7 @@ export function convertPseudocodeToGo(source: string): string {
 		const returnMatch = /^return(?:\s+(.*))?$/i.exec(stmt);
 		if (returnMatch) {
 			if (returnMatch[1]) {
-				const val = applyPointerDereference(
-					convertExpressionToGo(returnMatch[1]),
-					activePointerParams
-				);
+				const val = convertTypedExpressionToGo(returnMatch[1], currentFunctionReturnType);
 				emitLine(`${indent()}return ${val}`);
 			} else {
 				emitLine(`${indent()}return`);
@@ -964,10 +1486,8 @@ export function convertPseudocodeToGo(source: string): string {
 				sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(assignParts.lhs)),
 				activePointerParams
 			);
-			const rhs = applyPointerDereference(
-				convertExpressionToGo(assignParts.rhs),
-				activePointerParams
-			);
+			const lhsType = resolveExprTeluType(assignParts.lhs);
+			const rhs = convertTypedExpressionToGo(assignParts.rhs, lhsType);
 			emitLine(`${indent()}${lhs} = ${rhs}`);
 			return;
 		}
@@ -979,9 +1499,12 @@ export function convertPseudocodeToGo(source: string): string {
 			const args = splitTopLevelArgs(callMatch[2]).map((arg, idx) => {
 				if (meta?.pointerParamIndices.has(idx) && !arg.startsWith('&')) {
 					const normalized = sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(arg));
-					return activePointerParams.has(normalized) ? normalized : `&${normalized}`;
+					if (activePointerParams.has(normalized)) {
+						return normalized;
+					}
+					return `&${applyPointerDereference(normalized, activePointerParams)}`;
 				}
-				return applyPointerDereference(convertExpressionToGo(arg), activePointerParams);
+				return convertTypedExpressionToGo(arg);
 			});
 			emitLine(`${indent()}${sanitizeGoIdent(callee)}(${args.join(', ')})`);
 			return;
@@ -1036,9 +1559,11 @@ export function convertPseudocodeToGo(source: string): string {
 			}
 		}
 
-		const { code: trimmed, trailingComment, opensBlockComment } = splitCodeAndComment(lineForCode);
-		if (opensBlockComment) {
-			inBlockComment = opensBlockComment;
+		const splitResult = splitCodeAndComment(lineForCode);
+		let trimmed = splitResult.code;
+		let trailingComment = splitResult.trailingComment;
+		if (splitResult.opensBlockComment) {
+			inBlockComment = splitResult.opensBlockComment;
 		}
 
 		// Pure comment line (no code before comment)
@@ -1047,6 +1572,21 @@ export function convertPseudocodeToGo(source: string): string {
 				emitLine(`${indent()}${trailingComment}`);
 			}
 			continue;
+		}
+
+		// Join multi-line `procedure`/`function` header spanning multiple lines
+		const joinedHeader = joinMultilineSubprogramHeader(
+			rawLines,
+			i,
+			trimmed,
+			trailingComment,
+			inBlockComment
+		);
+		if (joinedHeader) {
+			trimmed = joinedHeader.header;
+			trailingComment = joinedHeader.trailingComment;
+			inBlockComment = joinedHeader.inBlockComment;
+			i = joinedHeader.endIdx;
 		}
 
 		const bodyStartIdx = bodyLines.length;
@@ -1064,22 +1604,26 @@ export function convertPseudocodeToGo(source: string): string {
 
 		// Multi-line struct body: `type Nama < ... >`
 		if (inStruct) {
-			if (trimmed === '>' || trimmed.endsWith('>')) {
-				const beforeClose = trimmed.replace(/>$/, '').trim();
-				if (beforeClose) {
-					const fieldMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(
-						beforeClose
-					);
-					if (fieldMatch) {
-						recordStructFields(currentStructName, fieldMatch[1], fieldMatch[2]);
-						const fieldNames = fieldMatch[1]
+			const appendParsedStructFields = (text: string): void => {
+				const parsed = parseStructFields(text);
+				if (parsed && parsed.length > 0) {
+					for (const field of parsed) {
+						recordStructFields(currentStructName, field.names, field.rawType);
+						const fieldNames = field.names
 							.split(',')
 							.map((n) => sanitizeGoIdent(n.trim()))
 							.join(', ');
-						currentStructLines.push(
-							`\t${fieldNames} ${convertTeluTypeToGo(fieldMatch[2])}`
-						);
+						currentStructLines.push(`\t${fieldNames} ${convertTeluTypeToGo(field.rawType)}`);
 					}
+				} else if (text.trim()) {
+					currentStructLines.push(`\t// TODO: ${text.trim()}`);
+				}
+			};
+
+			if (trimmed === '>' || trimmed.endsWith('>')) {
+				const beforeClose = trimmed.replace(/>$/, '').trim();
+				if (beforeClose) {
+					appendParsedStructFields(beforeClose);
 				}
 				currentStructLines.push('}');
 				emitLine(currentStructLines.join('\n'), 'package');
@@ -1088,19 +1632,7 @@ export function convertPseudocodeToGo(source: string): string {
 				inStruct = false;
 				continue;
 			}
-			const fieldMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(trimmed);
-			if (fieldMatch) {
-				recordStructFields(currentStructName, fieldMatch[1], fieldMatch[2]);
-				const fieldNames = fieldMatch[1]
-					.split(',')
-					.map((n) => sanitizeGoIdent(n.trim()))
-					.join(', ');
-				currentStructLines.push(
-					`\t${fieldNames} ${convertTeluTypeToGo(fieldMatch[2])}`
-				);
-			} else {
-				currentStructLines.push(`\t// TODO: ${trimmed}`);
-			}
+			appendParsedStructFields(trimmed);
 			continue;
 		}
 
@@ -1112,23 +1644,19 @@ export function convertPseudocodeToGo(source: string): string {
 			const rest = structStartMatch[2].trim();
 			if (rest.includes('>')) {
 				const fieldsPart = rest.slice(0, rest.indexOf('>')).trim();
-				const fields = fieldsPart
-					.split(';')
-					.map((f) => f.trim())
-					.filter(Boolean);
 				const linesOut = [`type ${safeTypeName} struct {`];
-				for (const f of fields) {
-					const fm = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(f);
-					if (fm) {
-						recordStructFields(typeName, fm[1], fm[2]);
-						const fieldNames = fm[1]
+				const parsed = parseStructFields(fieldsPart);
+				if (parsed) {
+					for (const field of parsed) {
+						recordStructFields(typeName, field.names, field.rawType);
+						const fieldNames = field.names
 							.split(',')
 							.map((n) => sanitizeGoIdent(n.trim()))
 							.join(', ');
-						linesOut.push(`\t${fieldNames} ${convertTeluTypeToGo(fm[2])}`);
-					} else {
-						linesOut.push(`\t// TODO: ${f}`);
+						linesOut.push(`\t${fieldNames} ${convertTeluTypeToGo(field.rawType)}`);
 					}
+				} else if (fieldsPart) {
+					linesOut.push(`\t// TODO: ${fieldsPart}`);
 				}
 				linesOut.push('}');
 				emitLine(linesOut.join('\n'), 'package');
@@ -1137,14 +1665,16 @@ export function convertPseudocodeToGo(source: string): string {
 				currentStructName = typeName;
 				currentStructLines = [`type ${safeTypeName} struct {`];
 				if (rest) {
-					const fm = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(rest);
-					if (fm) {
-						recordStructFields(typeName, fm[1], fm[2]);
-						const fieldNames = fm[1]
-							.split(',')
-							.map((n) => sanitizeGoIdent(n.trim()))
-							.join(', ');
-						currentStructLines.push(`\t${fieldNames} ${convertTeluTypeToGo(fm[2])}`);
+					const parsed = parseStructFields(rest);
+					if (parsed) {
+						for (const field of parsed) {
+							recordStructFields(typeName, field.names, field.rawType);
+							const fieldNames = field.names
+								.split(',')
+								.map((n) => sanitizeGoIdent(n.trim()))
+								.join(', ');
+							currentStructLines.push(`\t${fieldNames} ${convertTeluTypeToGo(field.rawType)}`);
+						}
 					}
 				}
 			}
@@ -1195,6 +1725,7 @@ export function convertPseudocodeToGo(source: string): string {
 			inKamus = false;
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
+			currentFunctionReturnType = undefined;
 			scopeVarTypes = new Map<string, string>(globalVarTypes);
 			emitLine(`// Program ${progMatch[1]}`);
 			emitLine(trailingComment ? `func main() { ${trailingComment}` : 'func main() {');
@@ -1211,6 +1742,7 @@ export function convertPseudocodeToGo(source: string): string {
 			inAlgoritma = false;
 			const params = parseSubprogramParams(procMatch[2] ?? '', true);
 			activePointerParams = new Set<string>();
+			currentFunctionReturnType = undefined;
 			scopeVarTypes = new Map<string, string>(globalVarTypes);
 			for (const p of params) {
 				for (const name of p.names) {
@@ -1237,6 +1769,7 @@ export function convertPseudocodeToGo(source: string): string {
 			inKamus = false;
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
+			currentFunctionReturnType = resolveTypeAlias(funcMatch[3].trim());
 			const params = parseSubprogramParams(funcMatch[2] ?? '', false);
 			scopeVarTypes = new Map<string, string>(globalVarTypes);
 			for (const p of params) {
@@ -1280,6 +1813,7 @@ export function convertPseudocodeToGo(source: string): string {
 			inKamus = false;
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
+			currentFunctionReturnType = undefined;
 			continue;
 		}
 
@@ -1316,10 +1850,7 @@ export function convertPseudocodeToGo(source: string): string {
 			const elseIfMatch = /^(?:else\s+if|elseif)\s+(.+?)\s+then$/i.exec(trimmed);
 			if (elseIfMatch) {
 				indentLevel = Math.max(1, indentLevel - 1);
-				const cond = applyPointerDereference(
-					convertExpressionToGo(elseIfMatch[1]),
-					activePointerParams
-				);
+				const cond = convertTypedExpressionToGo(elseIfMatch[1]);
 				emitLine(`${indent()}} else if ${cond} {`);
 				attachTrailingComment();
 				indentLevel++;
@@ -1338,10 +1869,7 @@ export function convertPseudocodeToGo(source: string): string {
 			// `if <cond> then`
 			const ifMatch = /^if\s+(.+?)\s+then$/i.exec(trimmed);
 			if (ifMatch) {
-				const cond = applyPointerDereference(
-					convertExpressionToGo(ifMatch[1]),
-					activePointerParams
-				);
+				const cond = convertTypedExpressionToGo(ifMatch[1]);
 				emitLine(`${indent()}if ${cond} {`);
 				attachTrailingComment();
 				indentLevel++;
@@ -1351,10 +1879,7 @@ export function convertPseudocodeToGo(source: string): string {
 			// `while <cond> do`
 			const whileMatch = /^while\s+(.+?)\s+do$/i.exec(trimmed);
 			if (whileMatch) {
-				const cond = applyPointerDereference(
-					convertExpressionToGo(whileMatch[1]),
-					activePointerParams
-				);
+				const cond = convertTypedExpressionToGo(whileMatch[1]);
 				emitLine(`${indent()}for ${cond} {`);
 				attachTrailingComment();
 				indentLevel++;
@@ -1367,9 +1892,15 @@ export function convertPseudocodeToGo(source: string): string {
 			);
 			if (forMatch) {
 				const loopVar = sanitizeGoIdent(forMatch[1]);
-				const startExpr = convertExpressionToGo(forMatch[2]);
-				const endExpr = convertExpressionToGo(forMatch[3]);
-				emitLine(`${indent()}for ${loopVar} = ${startExpr}; ${loopVar} <= ${endExpr}; ${loopVar}++ {`);
+				const startExpr = convertTypedExpressionToGo(forMatch[2]);
+				const endExpr = convertTypedExpressionToGo(forMatch[3]);
+				if (activePointerParams.has(loopVar)) {
+					emitLine(
+						`${indent()}for *${loopVar} = ${startExpr}; *${loopVar} <= ${endExpr}; (*${loopVar})++ {`
+					);
+				} else {
+					emitLine(`${indent()}for ${loopVar} = ${startExpr}; ${loopVar} <= ${endExpr}; ${loopVar}++ {`);
+				}
 				attachTrailingComment();
 				indentLevel++;
 				continue;
@@ -1386,10 +1917,7 @@ export function convertPseudocodeToGo(source: string): string {
 			// `until <cond>`
 			const untilMatch = /^until\s+(.+)$/i.exec(trimmed);
 			if (untilMatch) {
-				const cond = applyPointerDereference(
-					convertExpressionToGo(untilMatch[1]),
-					activePointerParams
-				);
+				const cond = convertTypedExpressionToGo(untilMatch[1]);
 				emitLine(`${indent()}if ${cond} {`);
 				attachTrailingComment();
 				emitLine(`${indent(indentLevel + 1)}break`);
