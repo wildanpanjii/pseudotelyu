@@ -2,193 +2,122 @@
   "Program Utama Tel-U": {
     "prefix": ["prog", "program"],
     "body": [
-      "program ${1:Nama_Program}",
-      "{${2:Deskripsi singkat program}}",
+      "program $1",
       "kamus",
-      "\t${3:x : integer}",
+      "\t$2",
       "algoritma",
-      "\t${0}",
+      "\t$0",
       "endprogram"
     ],
-    "description": "Kerangka lengkap program utama Notasi Algoritmik Tel-U (program - kamus - algoritma - endprogram)."
-  },
-  "Deklarasi Konstanta": {
-    "prefix": ["const", "constant"],
-    "body": [
-      "constant ${1:NMAX} : ${2|integer,real,string,boolean,char|} = ${3:100}"
-    ],
-    "description": "Deklarasi nilai konstanta tetap di dalam blok kamus."
+    "description": "Kerangka dasar kosong program utama (program - kamus - algoritma - endprogram)."
   },
   "Tipe Bentukan Struct / Record": {
-    "prefix": ["struct", "type-struct", "type"],
+    "prefix": ["struct", "type"],
     "body": [
-      "type ${1:NamaTipe} <",
-      "\t${2:field1} : ${3|string,integer,real,boolean,char|}",
-      "\t${4:field2} : ${5|integer,real,string,boolean,char|}",
+      "type $1 <",
+      "\t$0",
       ">"
     ],
-    "description": "Deklarasi tipe bentukan (record/struct) gaya Tel-U dengan kurung sudut < ... >."
+    "description": "Kerangka dasar kosong tipe bentukan (record/struct)."
   },
-  "Tipe Bentukan Array (tab)": {
-    "prefix": ["tab", "type-array"],
-    "body": [
-      "type ${1:tabInt} : array [${2:0}..${3:NMAX-1}] of ${4|integer,real,string,boolean,char|}"
-    ],
-    "description": "Deklarasi tipe array berindeks 0..NMAX-1 (gaya Alpro 2 & Struktur Data)."
-  },
-  "Deklarasi Variabel Array": {
-    "prefix": ["arr", "array"],
-    "body": [
-      "${1:arr} : array [${2:1}..${3:10}] of ${4|integer,real,string,boolean,char|}"
-    ],
-    "description": "Deklarasi variabel bertipe array di dalam blok kamus."
-  },
-  "Tipe Alias": {
-    "prefix": ["type-alias"],
-    "body": [
-      "type ${1:NamaAlias} : ${2|integer,real,string,boolean,char|}"
-    ],
-    "description": "Deklarasi alias tipe data sederhana."
-  },
-  "Subprogram Procedure Lengkap": {
+  "Subprogram Procedure": {
     "prefix": ["proc", "procedure"],
     "body": [
-      "procedure ${1:namaProsedur}(${2|in,in/out,out|} ${3:param} : ${4|integer,real,string,boolean,char|})",
-      "{I.S. ${5:keadaan awal terdefinisi}",
-      " F.S. ${6:keadaan akhir setelah prosedur dijalankan}}",
+      "procedure $1($2)",
       "kamus",
-      "\t${7:temp : integer}",
+      "\t$3",
       "algoritma",
-      "\t${0}",
+      "\t$0",
       "endprocedure"
     ],
-    "description": "Template procedure lengkap dengan mode parameter (in / out / in/out), spesifikasi I.S./F.S., dan kamus lokal."
+    "description": "Kerangka dasar kosong procedure."
   },
-  "Subprogram Procedure Ringkas (Tanpa Kamus)": {
-    "prefix": ["proc-simple", "proc-inout"],
-    "body": [
-      "procedure ${1:namaProsedur}(in/out ${2:hasil} : ${3|integer,real,string,boolean,char|}, in ${4:x} : ${5|integer,real,string,boolean,char|})",
-      "{I.S. ${6:keadaan awal terdefinisi}",
-      " F.S. ${7:keadaan akhir setelah prosedur dijalankan}}",
-      "algoritma",
-      "\t${0}",
-      "endprocedure"
-    ],
-    "description": "Template procedure tanpa kamus lokal dengan parameter in/out dan in."
-  },
-  "Subprogram Function Lengkap": {
+  "Subprogram Function": {
     "prefix": ["func", "function"],
     "body": [
-      "function ${1:namaFungsi}(${2:param} : ${3|integer,real,string,boolean,char|}) -> ${4|integer,real,string,boolean,char|}",
-      "{${5:Mengembalikan nilai hasil perhitungan}}",
+      "function $1($2) -> $3",
       "kamus",
-      "\t${6:hasil} : ${4}",
+      "\t$4",
       "algoritma",
-      "\t${0}",
-      "\treturn ${6:hasil}",
+      "\t$0",
       "endfunction"
     ],
-    "description": "Template function lengkap dengan tipe kembalian (->), kamus lokal, dan return."
-  },
-  "Subprogram Function Ringkas (Rekursif / Ekspresi)": {
-    "prefix": ["func-simple"],
-    "body": [
-      "function ${1:namaFungsi}(${2:x} : ${3|integer,real,string,boolean,char|}) -> ${4|integer,real,string,boolean,char|}",
-      "{${5:Mengembalikan nilai ...}}",
-      "algoritma",
-      "\treturn ${0}",
-      "endfunction"
-    ],
-    "description": "Template function ringkas tanpa kamus lokal."
+    "description": "Kerangka dasar kosong function."
   },
   "Percabangan If": {
     "prefix": ["if"],
     "body": [
-      "if ${1:kondisi} then",
-      "\t${0}",
+      "if $1 then",
+      "\t$0",
       "endif"
     ],
-    "description": "Struktur percabangan satu kondisi (if ... then ... endif)."
+    "description": "Kerangka dasar kosong percabangan if ... then ... endif."
   },
   "Percabangan If - Else": {
     "prefix": ["ifelse"],
     "body": [
-      "if ${1:kondisi} then",
-      "\t${2}",
+      "if $1 then",
+      "\t$2",
       "else",
-      "\t${0}",
+      "\t$0",
       "endif"
     ],
-    "description": "Struktur percabangan dua arah (if ... then ... else ... endif)."
+    "description": "Kerangka dasar kosong percabangan if ... else ... endif."
   },
   "Percabangan If - Else If - Else": {
     "prefix": ["ifelseif"],
     "body": [
-      "if ${1:kondisi1} then",
-      "\t${2}",
-      "else if ${3:kondisi2} then",
-      "\t${4}",
+      "if $1 then",
+      "\t$2",
+      "else if $3 then",
+      "\t$4",
       "else",
-      "\t${0}",
+      "\t$0",
       "endif"
     ],
-    "description": "Struktur percabangan majemuk baku Tel-U memakai dua kata 'else if'."
+    "description": "Kerangka dasar kosong percabangan majemuk if ... else if ... else ... endif."
   },
   "Cabang Else If": {
     "prefix": ["elif", "elseif"],
     "body": [
-      "else if ${1:kondisi} then",
-      "\t${0}"
+      "else if $1 then",
+      "\t$0"
     ],
-    "description": "Menambahkan cabang bersyarat lanjutan (else if ... then)."
+    "description": "Kerangka dasar kosong cabang else if ... then."
   },
   "Perulangan For": {
     "prefix": ["for"],
     "body": [
-      "for ${1:i} <- ${2:1} to ${3:n} do",
-      "\t${0}",
+      "for $1 do",
+      "\t$0",
       "endfor"
     ],
-    "description": "Perulangan pencacah naik inklusif (for i <- awal to akhir do ... endfor)."
+    "description": "Kerangka dasar kosong perulangan for ... do ... endfor."
   },
   "Perulangan While": {
     "prefix": ["while"],
     "body": [
-      "while ${1:kondisi} do",
-      "\t${0}",
+      "while $1 do",
+      "\t$0",
       "endwhile"
     ],
-    "description": "Perulangan pre-test selama kondisi bernilai true (while ... do ... endwhile)."
+    "description": "Kerangka dasar kosong perulangan while ... do ... endwhile."
   },
   "Perulangan Repeat - Until": {
     "prefix": ["repeat"],
     "body": [
       "repeat",
-      "\t${0}",
-      "until ${1:kondisi_berhenti}"
+      "\t$0",
+      "until $1"
     ],
-    "description": "Perulangan post-test hingga kondisi berhenti terpenuhi (repeat ... until)."
-  },
-  "Input Data": {
-    "prefix": ["inp", "input"],
-    "body": [
-      "input(${1:variabel})"
-    ],
-    "description": "Membaca masukan ke satu atau lebih variabel (padanan Go: fmt.Scan)."
-  },
-  "Output Data": {
-    "prefix": ["outp", "output"],
-    "body": [
-      "output(${1:ekspresi})"
-    ],
-    "description": "Menampilkan keluaran ke layar (padanan Go: fmt.Println)."
+    "description": "Kerangka dasar kosong perulangan repeat ... until."
   },
   "Komentar Spesifikasi I.S. / F.S.": {
     "prefix": ["isfs"],
     "body": [
-      "{I.S. ${1:keadaan awal terdefinisi}",
-      " F.S. ${2:keadaan akhir}}"
+      "{I.S. $1",
+      " F.S. $0}"
     ],
-    "description": "Komentar spesifikasi Initial State (I.S.) dan Final State (F.S.) prosedur."
+    "description": "Kerangka kosong komentar spesifikasi Initial State (I.S.) dan Final State (F.S.)."
   }
 }

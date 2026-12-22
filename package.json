@@ -4,6 +4,7 @@
   "description": "Ekstensi VS Code untuk Notasi Algoritmik gaya Telkom University dengan dukungan Go (Golang).",
   "version": "0.1.0",
   "publisher": "telu-pseudocode",
+  "icon": "images/icon.png",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -35,6 +36,16 @@
         "language": "telu-pseudo",
         "scopeName": "source.telu-pseudo",
         "path": "./syntaxes/telu-pseudo.tmLanguage.json"
+      },
+      {
+        "scopeName": "markdown.telu-pseudo.codeblock",
+        "path": "./syntaxes/telu-pseudo-markdown.tmLanguage.json",
+        "injectTo": [
+          "text.html.markdown"
+        ],
+        "embeddedLanguages": {
+          "meta.embedded.block.telu-pseudo": "telu-pseudo"
+        }
       }
     ],
     "snippets": [
