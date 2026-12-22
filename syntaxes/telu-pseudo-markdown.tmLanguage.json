@@ -1,17 +1,20 @@
 {
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
   "scopeName": "markdown.telu-pseudo.codeblock",
-  "injectionSelector": "L:text.html.markdown",
+  "injectionSelector": "L:text.html.markdown -markup.fenced_code.block.markdown -markup.raw.block.markdown",
   "patterns": [
     {
-      "include": "#telu-pseudo-code-block"
+      "include": "#telu-pseudo-code-block-backtick"
+    },
+    {
+      "include": "#telu-pseudo-code-block-tilde"
     }
   ],
   "repository": {
-    "telu-pseudo-code-block": {
-      "begin": "(^|\\G)(\\s*)(`{3,}|~{3,})\\s*(?i:(alg|pseudo|telu-pseudo)((\\s+|:|,|\\{|\\?)[^`]*)?$)",
+    "telu-pseudo-code-block-backtick": {
+      "begin": "(^|\\G)(\\s*)(`{3,})\\s*(?i:(alg|pseudo|telu-pseudo)((\\s+|:|,|\\{|\\?)[^`]*)?$)",
       "name": "markup.fenced_code.block.markdown",
-      "end": "(^|\\G)(\\2|\\s{0,3})(\\3)\\s*$",
+      "end": "(^|\\G)(\\2|\\s{0,3})(\\3`*)\\s*$",
       "beginCaptures": {
         "3": { "name": "punctuation.definition.markdown" },
         "4": { "name": "fenced_code.block.language.markdown" },
@@ -20,16 +23,29 @@
       "endCaptures": {
         "3": { "name": "punctuation.definition.markdown" }
       },
+      "contentName": "meta.embedded.block.telu-pseudo",
       "patterns": [
         {
-          "begin": "(^|\\G)(\\s*)(.*)",
-          "while": "(^|\\G)(?!\\s*([`~]{3,})\\s*$)",
-          "contentName": "meta.embedded.block.telu-pseudo",
-          "patterns": [
-            {
-              "include": "source.telu-pseudo"
-            }
-          ]
+          "include": "source.telu-pseudo"
+        }
+      ]
+    },
+    "telu-pseudo-code-block-tilde": {
+      "begin": "(^|\\G)(\\s*)(~{3,})\\s*(?i:(alg|pseudo|telu-pseudo)((\\s+|:|,|\\{|\\?)[^~]*)?$)",
+      "name": "markup.fenced_code.block.markdown",
+      "end": "(^|\\G)(\\2|\\s{0,3})(\\3~*)\\s*$",
+      "beginCaptures": {
+        "3": { "name": "punctuation.definition.markdown" },
+        "4": { "name": "fenced_code.block.language.markdown" },
+        "5": { "name": "fenced_code.block.language.attributes.markdown" }
+      },
+      "endCaptures": {
+        "3": { "name": "punctuation.definition.markdown" }
+      },
+      "contentName": "meta.embedded.block.telu-pseudo",
+      "patterns": [
+        {
+          "include": "source.telu-pseudo"
         }
       ]
     }
