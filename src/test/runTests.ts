@@ -8,6 +8,7 @@ import { analyzeTeluDocument } from '../providers/diagnosticsAnalyzer';
 import { findSyntaxEntry, mapBasicTypeToGo, mapExpressionOperatorsToGo } from '../rules/teluSyntax';
 
 const HAS_GO = spawnSync('go', ['version'], { encoding: 'utf8' }).status === 0;
+let loggedGoSkip = false;
 
 /**
  * Compiles generated Go source with `go build` (when Go is available on PATH)
@@ -15,6 +16,10 @@ const HAS_GO = spawnSync('go', ['version'], { encoding: 'utf8' }).status === 0;
  */
 function verifyGoProgram(label: string, goCode: string, expectedStdout?: string): void {
 	if (!HAS_GO) {
+		if (!loggedGoSkip) {
+			console.log('SKIP: go tidak ditemukan di PATH — melewati verifikasi go build');
+			loggedGoSkip = true;
+		}
 		return;
 	}
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telu-pseudo-go-'));
@@ -477,6 +482,124 @@ runTest('diagnostics QA round 2c: := typo, empty type msg, empty elseif/if cond,
 		analyzeTeluDocument(afterElse, 'strict').some((i) => i.code === 'unexpected-else'),
 		'elseif after else must be flagged as unexpected-else'
 	);
+});
+
+runTest('QA round 3: for do, invalid char literals, and 2D array declaration + indexing', () => {
+	const badForAndChars = [
+		'program UjiRound3',
+		'kamus',
+		'    c : char',
+		'algoritma',
+		'    for do',
+		'        output(1)',
+		'    endfor',
+		"    c <- '\\\"'",
+		"    c <- '❤️'",
+		'    output(c)',
+		'endprogram',
+	].join('\n');
+
+	const issues = analyzeTeluDocument(badForAndChars, 'strict');
+	assert.ok(
+		issues.some((i) => i.code === 'invalid-for-header'),
+		'for do without header must be flagged as invalid-for-header'
+	);
+	const charIssues = issues.filter((i) => i.code === 'invalid-char-literal');
+	assert.equal(charIssues.length, 2, `expected 2 invalid-char-literal errors, got ${charIssues.length}`);
+
+	// Valid quotes & single-codepoint emoji should pass with 0 issues
+	const validChars = [
+		'program ValidChar',
+		'kamus',
+		'    c : char',
+		'algoritma',
+		"    c <- '\"'",
+		"    c <- '😀'",
+		'    output(c)',
+		'endprogram',
+	].join('\n');
+	assert.equal(analyzeTeluDocument(validChars, 'strict').length, 0);
+
+	// 2D array declarations & comma indexing M[1, 1] + nested call M[idx(1, 2), 1] + 2D char array
+	assert.equal(convertTeluTypeToGo('array [1..3, 1..3] of integer'), '[4][4]int');
+	assert.equal(convertTeluTypeToGo('array [0..2, 0..3] of real'), '[3][4]float64');
+
+	const matrixSrc = [
+		'function idx(a, b : integer) -> integer',
+		'algoritma',
+		'    return a + b',
+		'endfunction',
+		'',
+		'program UjiMatriks2D',
+		'kamus',
+		'    M : array [1..3, 1..3] of integer',
+		'    C : array [1..2, 1..2] of char',
+		'algoritma',
+		'    M[1, 1] <- 7',
+		'    M[idx(1, 2), 1] <- 9',
+		"    C[1, 2] <- 'Z'",
+		'    output(M[1, 1], M[idx(1, 2), 1], C[1, 2], C[1][2])',
+		'endprogram',
+	].join('\n');
+
+	assert.equal(analyzeTeluDocument(matrixSrc, 'strict').length, 0);
+	const go = convertPseudocodeToGo(matrixSrc);
+	assert.ok(go.includes('var M [4][4]int'), `expected [4][4]int, got:\n${go}`);
+	assert.ok(go.includes('var C [3][3]rune'), `expected [3][3]rune, got:\n${go}`);
+	assert.ok(go.includes('M[1][1] = 7'), `expected M[1][1] = 7, got:\n${go}`);
+	assert.ok(go.includes('M[idx(1, 2)][1] = 9'), `expected M[idx(1, 2)][1] = 9, got:\n${go}`);
+	assert.ok(
+		go.includes('fmt.Println(M[1][1], M[idx(1, 2)][1], string(C[1][2]), string(C[1][2]))'),
+		`expected 2D char output wrapped with string(), got:\n${go}`
+	);
+	verifyGoProgram('2D matrix & char', go, '7 9 Z Z');
+});
+
+runTest('QA round 3b: M[i,j] inside parentheses/calls/conditions & char-literal for loop', () => {
+	const src = [
+		'function dua(v : integer) -> integer',
+		'algoritma',
+		'    return v * 2',
+		'endfunction',
+		'',
+		'program UjiRound3b',
+		'kamus',
+		'    M : array [1..2, 1..2] of integer',
+		'    x : integer',
+		'    c : char',
+		'algoritma',
+		'    M[1,1] <- 3',
+		'    M[2,2] <- 4',
+		'    x <- (M[1,1] + M[2,2]) * 2',
+		'    output(x)',
+		'    x <- dua(M[1,1])',
+		'    output(x)',
+		'    output(dua(M[2,2]))',
+		'    if (M[1,1] > 0) and (M[2,2] > 0) then',
+		'        output("ok")',
+		'    endif',
+		"    for c <- 'a' to 'c' do { loop char }",
+		'        output(c)',
+		'    endfor',
+		'endprogram',
+	].join('\n');
+
+	assert.equal(
+		analyzeTeluDocument(src, 'strict').length,
+		0,
+		'char-literal for loop and parenthesized 2D indexing must pass strict linter with 0 issues'
+	);
+
+	const go = convertPseudocodeToGo(src);
+	assert.ok(go.includes('x = (M[1][1] + M[2][2]) * 2'), `parenthesized M[i,j] must convert, got:\n${go}`);
+	assert.ok(go.includes('x = dua(M[1][1])'), `call arg M[i,j] must convert, got:\n${go}`);
+	assert.ok(go.includes('fmt.Println(dua(M[2][2]))'), `nested call arg M[i,j] must convert, got:\n${go}`);
+	assert.ok(
+		go.includes('if (M[1][1] > 0) && (M[2][2] > 0) {'),
+		`condition parenthesized M[i,j] must convert, got:\n${go}`
+	);
+	assert.ok(go.includes("for c = 'a'; c <= 'c'; c++ {"), `char for loop must convert, got:\n${go}`);
+	verifyGoProgram('QA round 3b', go, '14\n6\n8\nok\na\nb\nc');
 });
 
 runTest('diagnostics QA round 2b: semicolon kamus typo, inline elseif, zero-arg proc call without algoritma', () => {

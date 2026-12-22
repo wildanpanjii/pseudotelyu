@@ -164,49 +164,154 @@ function splitCodeAndComment(line: string): SplitCommentResult {
 	};
 }
 
+/** Converts a single array range dimension `start..end` into a Go bracket size `[N]` */
+function convertArrayDimToGo(dim: string): string {
+	const rangeMatch = /^([^.\]]+?)\s*\.\.\s*(.+)$/.exec(dim.trim());
+	if (!rangeMatch) {
+		return `[${dim.trim()}]`;
+	}
+	const startExpr = rangeMatch[1].trim();
+	const endExpr = rangeMatch[2].trim();
+
+	const startNum = Number(startExpr);
+	const endNum = Number(endExpr);
+	if (Number.isInteger(startNum) && Number.isInteger(endNum)) {
+		// Allocate endNum + 1 slots for >=1-based arrays so 1..endNum indexing stays in bounds
+		const size = startNum >= 1 ? endNum + 1 : endNum - startNum + 1;
+		return `[${size}]`;
+	}
+
+	// Common Alpro 2 pattern: `0..NMAX-1` -> `[NMAX]`
+	const zeroBasedMinusOne = /^([A-Za-z_]\w*)\s*-\s*1$/.exec(endExpr);
+	if (startExpr === '0' && zeroBasedMinusOne) {
+		return `[${zeroBasedMinusOne[1]}]`;
+	}
+
+	// Common 1-based symbolic pattern: `1..N` -> `[N + 1]`
+	if (startExpr === '1') {
+		return `[${endExpr} + 1]`;
+	}
+
+	return `[${endExpr}]`;
+}
+
 /**
- * Converts a Tel-U type expression (basic type, array, or custom type) to Go syntax.
+ * Converts comma-separated multi-dimensional array indexing outside quotes and function calls
+ * using a unified delimiter stack so `M[i,j]` inside parentheses is also converted:
+ * - `(M[1,1] + M[2,2]) * 2` -> `(M[1][1] + M[2][2]) * 2`
+ * - `dua(M[1,1])` -> `dua(M[1][1])`
+ * - `M[f(a, b), j]` -> `M[f(a, b)][j]`
+ */
+function convertMultiDimIndexing(expr: string): string {
+	let result = '';
+	const stack: ('(' | '[')[] = [];
+	let quote: '"' | "'" | null = null;
+
+	for (let i = 0; i < expr.length; i++) {
+		const ch = expr[i];
+		if (quote) {
+			result += ch;
+			if (ch === '\\' && i + 1 < expr.length) {
+				result += expr[i + 1];
+				i++;
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			result += ch;
+		} else if (ch === '(' || ch === '[') {
+			stack.push(ch);
+			result += ch;
+		} else if (ch === ')') {
+			if (stack[stack.length - 1] === '(') {
+				stack.pop();
+			}
+			result += ch;
+		} else if (ch === ']') {
+			if (stack[stack.length - 1] === '[') {
+				stack.pop();
+			}
+			result += ch;
+		} else if (ch === ',' && stack[stack.length - 1] === '[') {
+			result = result.trimEnd() + '][';
+			while (i + 1 < expr.length && expr[i + 1] === ' ') {
+				i++;
+			}
+		} else {
+			result += ch;
+		}
+	}
+	return result;
+}
+
+/** Counts top-level commas inside an index list (ignoring commas inside `(...)` and quotes) */
+function countTopLevelCommas(indexContent: string): number {
+	let commas = 0;
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	let quote: '"' | "'" | null = null;
+
+	for (let i = 0; i < indexContent.length; i++) {
+		const ch = indexContent[i];
+		if (quote) {
+			if (ch === '\\' && i + 1 < indexContent.length) {
+				i++;
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === '(') {
+			parenDepth++;
+		} else if (ch === ')') {
+			parenDepth = Math.max(0, parenDepth - 1);
+		} else if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+		} else if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+			commas++;
+		}
+	}
+	return commas;
+}
+
+/**
+ * Converts a Tel-U type expression (basic type, 1D/multi-D array, or custom type) to Go syntax.
  * Examples:
  * - `integer` -> `int`
  * - `array [0..NMAX-1] of integer` -> `[NMAX]int`
  * - `array [1..10] of integer` -> `[11]int` (preserves 1-based indexing safely in Go)
+ * - `array [1..3, 1..3] of integer` -> `[4][4]int`
  */
 export function convertTeluTypeToGo(rawType: string): string {
 	const trimmed = rawType.trim();
-	const arrayMatch = /^array\s*\[\s*([^.\]]+)\s*\.\.\s*([^\]]+)\s*\]\s*of\s+(.+)$/i.exec(trimmed);
+	const arrayMatch = /^array\s*\[\s*([^\]]+)\s*\]\s*of\s+(.+)$/i.exec(trimmed);
 	if (arrayMatch) {
-		const startExpr = arrayMatch[1].trim();
-		const endExpr = arrayMatch[2].trim();
-		const elemType = convertTeluTypeToGo(arrayMatch[3].trim());
-
-		const startNum = Number(startExpr);
-		const endNum = Number(endExpr);
-		if (Number.isInteger(startNum) && Number.isInteger(endNum)) {
-			// Allocate endNum + 1 slots for >=1-based arrays so 1..endNum indexing stays in bounds
-			const size = startNum >= 1 ? endNum + 1 : endNum - startNum + 1;
-			return `[${size}]${elemType}`;
-		}
-
-		// Common Alpro 2 pattern: `0..NMAX-1` -> `[NMAX]`
-		const zeroBasedMinusOne = /^([A-Za-z_]\w*)\s*-\s*1$/.exec(endExpr);
-		if (startExpr === '0' && zeroBasedMinusOne) {
-			return `[${zeroBasedMinusOne[1]}]${elemType}`;
-		}
-
-		// Common 1-based symbolic pattern: `1..N` -> `[N + 1]`
-		if (startExpr === '1') {
-			return `[${endExpr} + 1]${elemType}`;
-		}
-
-		return `[${endExpr}]${elemType}`;
+		const dims = arrayMatch[1]
+			.split(',')
+			.map((d) => convertArrayDimToGo(d))
+			.join('');
+		const elemType = convertTeluTypeToGo(arrayMatch[2].trim());
+		return `${dims}${elemType}`;
 	}
 
 	return mapBasicTypeToGo(trimmed);
 }
 
-/** Converts a Tel-U expression (conditions, arithmetic, boolean ops) to Go without touching literals */
+/** Converts a Tel-U expression (conditions, arithmetic, boolean ops, 2D indexing) to Go without touching literals */
 export function convertExpressionToGo(expr: string): string {
-	return transformOutsideLiterals(expr.trim(), (span) => {
+	const indexed = convertMultiDimIndexing(expr.trim());
+	return transformOutsideLiterals(indexed, (span) => {
 		const opsMapped = mapExpressionOperatorsToGo(span);
 		// Convert standalone `=` inside condition expressions to `==` (preserve `==`, `!=`, `<=`, `>=`)
 		return opsMapped.replace(/(?<![=!<>])=(?!=)/g, '==');
@@ -576,7 +681,7 @@ export function convertPseudocodeToGo(source: string): string {
 	};
 
 	const charLiteralRegex =
-		/^'(?:\\(?:[abfnrtv\\'"]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{3})|[^'\\])'$/u;
+		/^'(?:\\(?:[abfnrtv\\']|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{3})|[^'\\])'$/u;
 
 	const resolveExprTeluType = (rawExpr: string): string | undefined => {
 		const expr = stripOuterParens(rawExpr);
@@ -604,17 +709,26 @@ export function convertPseudocodeToGo(source: string): string {
 			}
 		}
 
-		// Trailing array indexing: `T[1]`, `m.huruf[i]`
+		// Trailing array indexing: `T[1]`, `M[1, 2]`, `M[1][2]`, `m.huruf[i]`
 		if (expr.endsWith(']')) {
 			const openIdx = findMatchingBracketStart(expr);
 			if (openIdx > 0) {
 				const baseExpr = expr.slice(0, openIdx).trim();
+				const indexContent = expr.slice(openIdx + 1, -1);
+				const consumedDims = countTopLevelCommas(indexContent) + 1;
 				const baseType = resolveExprTeluType(baseExpr);
 				if (baseType) {
 					const resolvedBase = resolveTypeAlias(baseType);
-					const arrMatch = /^array\s*\[[^\]]+\]\s*of\s+(.+)$/i.exec(resolvedBase);
+					const arrMatch = /^array\s*\[\s*([^\]]+)\s*\]\s*of\s+(.+)$/i.exec(resolvedBase);
 					if (arrMatch) {
-						return resolveTypeAlias(arrMatch[1].trim());
+						const dims = arrMatch[1]
+							.split(',')
+							.map((d) => d.trim())
+							.filter(Boolean);
+						if (consumedDims >= dims.length) {
+							return resolveTypeAlias(arrMatch[2].trim());
+						}
+						return `array [${dims.slice(consumedDims).join(', ')}] of ${arrMatch[2].trim()}`;
 					}
 				}
 			}
@@ -650,9 +764,10 @@ export function convertPseudocodeToGo(source: string): string {
 		const inputMatch = /^(?:input|read|scan)\s*\((.*)\)$/i.exec(stmt);
 		if (inputMatch) {
 			usesFmt = true;
-			const args = splitTopLevelArgs(inputMatch[1]).map((arg) =>
-				activePointerParams.has(arg) ? arg : `&${arg}`
-			);
+			const args = splitTopLevelArgs(inputMatch[1]).map((arg) => {
+				const normalized = convertMultiDimIndexing(arg);
+				return activePointerParams.has(normalized) ? normalized : `&${normalized}`;
+			});
 			emitLine(`${indent()}fmt.Scan(${args.join(', ')})`);
 			return;
 		}
@@ -684,7 +799,10 @@ export function convertPseudocodeToGo(source: string): string {
 				stmt
 			);
 		if (assignMatch) {
-			const lhs = applyPointerDereference(assignMatch[1].trim(), activePointerParams);
+			const lhs = applyPointerDereference(
+				convertMultiDimIndexing(assignMatch[1].trim()),
+				activePointerParams
+			);
 			const rhs = applyPointerDereference(
 				convertExpressionToGo(assignMatch[2]),
 				activePointerParams
@@ -699,7 +817,8 @@ export function convertPseudocodeToGo(source: string): string {
 			const meta = procMetaMap.get(callee);
 			const args = splitTopLevelArgs(callMatch[2]).map((arg, idx) => {
 				if (meta?.pointerParamIndices.has(idx) && !arg.startsWith('&')) {
-					return activePointerParams.has(arg) ? arg : `&${arg}`;
+					const normalized = convertMultiDimIndexing(arg);
+					return activePointerParams.has(normalized) ? normalized : `&${normalized}`;
 				}
 				return applyPointerDereference(convertExpressionToGo(arg), activePointerParams);
 			});
