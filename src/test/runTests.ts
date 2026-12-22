@@ -5,7 +5,12 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { convertPseudocodeToGo, convertTeluTypeToGo } from '../converter/goConverter';
 import { analyzeTeluDocument } from '../providers/diagnosticsAnalyzer';
-import { findSyntaxEntry, mapBasicTypeToGo, mapExpressionOperatorsToGo } from '../rules/teluSyntax';
+import {
+	ALL_SYNTAX_ENTRIES,
+	findSyntaxEntry,
+	mapBasicTypeToGo,
+	mapExpressionOperatorsToGo,
+} from '../rules/teluSyntax';
 
 const HAS_GO = spawnSync('go', ['version'], { encoding: 'utf8' }).status === 0;
 let loggedGoSkip = false;
@@ -600,6 +605,225 @@ runTest('QA round 3b: M[i,j] inside parentheses/calls/conditions & char-literal 
 	);
 	assert.ok(go.includes("for c = 'a'; c <= 'c'; c++ {"), `char for loop must convert, got:\n${go}`);
 	verifyGoProgram('QA round 3b', go, '14\n6\n8\nok\na\nb\nc');
+});
+
+runTest('UX polish: draft typing avoids instant red on program, detects missing <-, no duplicate snippets', () => {
+	// 1. Draft typing: typing `program` or `program Hitung\nkamus\n  x : integer` should not flag unclosed program while typing
+	const justStarted = 'program';
+	assert.equal(
+		analyzeTeluDocument(justStarted, 'strict', { isTypingDraft: true }).length,
+		0,
+		'typing `program` in draft mode should not immediately flag unclosed-block'
+	);
+	assert.ok(
+		analyzeTeluDocument(justStarted, 'strict', { isTypingDraft: false }).some(
+			(i) => i.code === 'unclosed-block'
+		),
+		'saving or opening incomplete `program` must still flag unclosed-block in strict mode'
+	);
+
+	const draftWithKamus = ['program Hitung', 'kamus', '    x : integer'].join('\n');
+	assert.equal(
+		analyzeTeluDocument(draftWithKamus, 'strict', { isTypingDraft: true }).length,
+		0,
+		'draft with program+kamus before algoritma should stay quiet while typing'
+	);
+
+	// 2. Missing `<-` detection: `y (x==2)` flagged, while procedure calls `y(...)` and `tukar(x, y)` stay valid
+	const missingArrowSrc = [
+		'procedure tukar(in/out a, b : integer)',
+		'kamus',
+		'    t : integer',
+		'algoritma',
+		'    t <- a',
+		'    a <- b',
+		'    b <- t',
+		'endprocedure',
+		'',
+		'program UjiPanah',
+		'kamus',
+		'    x, a, b : integer',
+		'    y : boolean',
+		'algoritma',
+		'    x <- 2',
+		'    y (x==2)',
+		'    z (x==2)',
+		'    y <- (x == 2)',
+		'    tukar(a, b)',
+		'    panggilLuar(x)',
+		'endprogram',
+	].join('\n');
+
+	const arrowIssues = analyzeTeluDocument(missingArrowSrc, 'strict');
+	const missingAssign = arrowIssues.filter((i) => i.code === 'missing-assignment');
+	assert.equal(
+		missingAssign.length,
+		2,
+		`expected 2 missing-assignment errors (y (x==2) and z (x==2)), got: ${JSON.stringify(arrowIssues)}`
+	);
+
+	// Valid procedure call `y(...)` when y is NOT declared as a variable must remain allowed
+	const validProcCall = [
+		'program UjiProc',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    x <- 2',
+		'    y(x)',
+		'endprogram',
+	].join('\n');
+	assert.equal(
+		analyzeTeluDocument(validProcCall, 'strict').length,
+		0,
+		'procedure call y(x) must remain valid when y is not a variable'
+	);
+
+	// 3. No duplicate snippets between snippets/telu-pseudo.json (Orang 1) and src/rules/teluSyntax.ts (Orang 2)
+	const snippetsPath = path.resolve(__dirname, '..', '..', 'snippets', 'telu-pseudo.json');
+	const snippetJson = JSON.parse(fs.readFileSync(snippetsPath, 'utf8')) as Record<
+		string,
+		{ prefix: string | string[] }
+	>;
+	const jsonPrefixes = new Set<string>();
+	for (const def of Object.values(snippetJson)) {
+		const prefixes = Array.isArray(def.prefix) ? def.prefix : [def.prefix];
+		for (const p of prefixes) {
+			jsonPrefixes.add(p.toLowerCase());
+		}
+	}
+	const duplicatedSnippets = ALL_SYNTAX_ENTRIES.filter(
+		(e) => e.snippet && jsonPrefixes.has(e.keyword.toLowerCase())
+	).map((e) => e.keyword);
+	assert.deepEqual(
+		duplicatedSnippets,
+		[],
+		`teluSyntax.ts must not duplicate snippets already defined in snippets/telu-pseudo.json: ${duplicatedSnippets.join(', ')}`
+	);
+});
+
+runTest('QA round 4: malformed lines, undeclared vars in RHS/output/if, delimiters/quotes/T[]/trailing-op/until', () => {
+	const badLines = [
+		'program UjiSalah',
+		'kamus',
+		'    x, b : integer',
+		'algoritma',
+		'    x 5',
+		'    x -> 5',
+		'    x < - 5',
+		'    x <-',
+		'    5 <- x',
+		'    b (x==2)',
+		'    u 5',
+		'endprogram',
+	].join('\n');
+
+	const badIssues = analyzeTeluDocument(badLines, 'strict');
+	const badLinesWithErrors = new Set(badIssues.filter((i) => i.severity === 'error').map((i) => i.line));
+	// Lines 4..10 are all 7 broken statements
+	for (const lineNo of [4, 5, 6, 7, 8, 9, 10]) {
+		assert.ok(
+			badLinesWithErrors.has(lineNo),
+			`expected error on line ${lineNo}, got issues: ${JSON.stringify(badIssues)}`
+		);
+	}
+
+	const undeclaredExprs = [
+		'program UjiUndeclared',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    x <- kanan + 1',
+		'    output(cetakBelumAda)',
+		'    if kondisiBelumAda > 0 then',
+		'        output(x)',
+		'    endif',
+		'endprogram',
+	].join('\n');
+
+	const undIssues = analyzeTeluDocument(undeclaredExprs, 'strict').filter(
+		(i) => i.code === 'undeclared-variable'
+	);
+	const undMsgs = undIssues.map((i) => i.message).join('\n');
+	assert.ok(undMsgs.includes("'kanan'"), `should flag RHS undeclared var 'kanan': ${undMsgs}`);
+	assert.ok(
+		undMsgs.includes("'cetakBelumAda'"),
+		`should flag output() undeclared var 'cetakBelumAda': ${undMsgs}`
+	);
+	assert.ok(
+		undMsgs.includes("'kondisiBelumAda'"),
+		`should flag if condition undeclared var 'kondisiBelumAda': ${undMsgs}`
+	);
+
+	const syntaxDelims = [
+		'program UjiDelim',
+		'kamus',
+		'    T : array [1..5] of integer',
+		'    x : integer',
+		'algoritma',
+		'    x <- 1',
+		'    output("kutip tak tutup)',
+		'    output((x)',
+		'    T[] <- 1',
+		'    x <- 5 +',
+		'    if x > then',
+		'        output(x)',
+		'    endif',
+		'    repeat',
+		'        x <- x + 1',
+		'    until',
+		'endprogram',
+	].join('\n');
+
+	const delimCodes = new Set(analyzeTeluDocument(syntaxDelims, 'strict').map((i) => i.code));
+	assert.ok(delimCodes.has('unclosed-string'), 'should flag unclosed double quote');
+	assert.ok(delimCodes.has('unbalanced-delimiter'), 'should flag unbalanced parenthesis');
+	assert.ok(delimCodes.has('empty-subscript'), 'should flag empty T[] subscript');
+	assert.ok(delimCodes.has('trailing-operator'), 'should flag trailing operator at EOL / condition');
+	assert.ok(delimCodes.has('missing-condition'), 'should flag until without condition');
+
+	// Valid negative comparison inside assignment `ok <- x < -5` must NOT trigger spaced-arrow error
+	const validNegCmp = [
+		'program UjiNeg',
+		'kamus',
+		'    x : integer',
+		'    ok : boolean',
+		'algoritma',
+		'    x <- -10',
+		'    ok <- x < -5',
+		'    output(ok)',
+		'endprogram',
+	].join('\n');
+	assert.equal(analyzeTeluDocument(validNegCmp, 'strict').length, 0);
+});
+
+runTest('QA round 4: Go reserved words (range, func, fmt) auto-renamed and compile cleanly', () => {
+	const reservedSrc = [
+		'procedure tambah(in/out range : integer)',
+		'algoritma',
+		'    range <- range + 1',
+		'endprocedure',
+		'',
+		'program UjiReservedGo',
+		'kamus',
+		'    range, func, fmt : integer',
+		'algoritma',
+		'    range <- 10',
+		'    func <- 20',
+		'    fmt <- range + func',
+		'    tambah(range)',
+		'    output("range func fmt", range, func, fmt)',
+		'endprogram',
+	].join('\n');
+
+	assert.equal(analyzeTeluDocument(reservedSrc, 'strict').length, 0);
+	const go = convertPseudocodeToGo(reservedSrc);
+	assert.ok(go.includes('func tambah(range_ *int) {'), `expected range_ pointer param, got:\n${go}`);
+	assert.ok(go.includes('var range_, func_, fmt_ int'), `expected sanitized vars, got:\n${go}`);
+	assert.ok(
+		go.includes('fmt.Println("range func fmt", range_, func_, fmt_)'),
+		`string literal must stay verbatim while vars rename, got:\n${go}`
+	);
+	verifyGoProgram('Go reserved idents', go, 'range func fmt 11 20 30');
 });
 
 runTest('diagnostics QA round 2b: semicolon kamus typo, inline elseif, zero-arg proc call without algoritma', () => {

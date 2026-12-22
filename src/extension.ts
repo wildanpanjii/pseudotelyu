@@ -1,10 +1,11 @@
 import * as vscode from 'vscode';
 import { convertPseudocodeToGo } from './converter/goConverter';
 import { TeluCompletionProvider } from './providers/completionProvider';
-import { updateDiagnostics } from './providers/diagnosticsProvider';
+import { getStudyMode, updateDiagnostics } from './providers/diagnosticsProvider';
 import { TeluHoverProvider } from './providers/hoverProvider';
 
 export const LANGUAGE_ID = 'telu-pseudo';
+const LINT_DEBOUNCE_MS = 350;
 
 export function activate(context: vscode.ExtensionContext): void {
 	const selector: vscode.DocumentSelector = { language: LANGUAGE_ID };
@@ -22,36 +23,132 @@ export function activate(context: vscode.ExtensionContext): void {
 	);
 
 	const diagnosticCollection = vscode.languages.createDiagnosticCollection(LANGUAGE_ID);
+	const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-	const refreshAllOpenDocuments = (): void => {
-		for (const doc of vscode.workspace.textDocuments) {
-			updateDiagnostics(doc, diagnosticCollection, LANGUAGE_ID);
+	const clearTimer = (uri: vscode.Uri): void => {
+		const key = uri.toString();
+		const existing = debounceTimers.get(key);
+		if (existing) {
+			clearTimeout(existing);
+			debounceTimers.delete(key);
 		}
 	};
 
+	const refreshAllOpenDocuments = (): void => {
+		for (const doc of vscode.workspace.textDocuments) {
+			clearTimer(doc.uri);
+			updateDiagnostics(doc, diagnosticCollection, LANGUAGE_ID, { fromTyping: false });
+		}
+	};
+
+	// Status Bar: Convert to Go button + Practice/Exam mode toggle
+	const convertStatusBar = vscode.window.createStatusBarItem(
+		vscode.StatusBarAlignment.Right,
+		100
+	);
+	convertStatusBar.text = '$(arrow-swap) Convert to Go';
+	convertStatusBar.tooltip = 'Konversi berkas .alg aktif ke kerangka kode Go';
+	convertStatusBar.command = 'teluPseudo.convertToGo';
+
+	const studyModeStatusBar = vscode.window.createStatusBarItem(
+		vscode.StatusBarAlignment.Right,
+		99
+	);
+	studyModeStatusBar.command = 'teluPseudo.toggleStudyMode';
+
+	const updateStatusBars = (editor?: vscode.TextEditor): void => {
+		const active = editor ?? vscode.window.activeTextEditor;
+		const isTeluDoc = active?.document.languageId === LANGUAGE_ID;
+		if (!isTeluDoc) {
+			convertStatusBar.hide();
+			studyModeStatusBar.hide();
+			return;
+		}
+
+		const studyMode = getStudyMode();
+		if (studyMode === 'exam') {
+			studyModeStatusBar.text = '$(shield) Tel-U: Exam';
+			studyModeStatusBar.tooltip =
+				'Exam Mode aktif (linter, hover Go, autocomplete & Convert to Go nonaktif). Klik untuk beralih ke Practice Mode.';
+			convertStatusBar.hide();
+		} else {
+			studyModeStatusBar.text = '$(mortar-board) Tel-U: Practice';
+			studyModeStatusBar.tooltip =
+				'Practice Mode aktif (semua bantuan aktif). Klik untuk beralih ke Exam Mode.';
+			convertStatusBar.show();
+		}
+		studyModeStatusBar.show();
+	};
+
 	refreshAllOpenDocuments();
+	updateStatusBars();
 
 	const onOpen = vscode.workspace.onDidOpenTextDocument((doc) => {
-		updateDiagnostics(doc, diagnosticCollection, LANGUAGE_ID);
+		updateDiagnostics(doc, diagnosticCollection, LANGUAGE_ID, { fromTyping: false });
 	});
 
 	const onChange = vscode.workspace.onDidChangeTextDocument((event) => {
-		updateDiagnostics(event.document, diagnosticCollection, LANGUAGE_ID);
+		const doc = event.document;
+		if (doc.languageId !== LANGUAGE_ID) {
+			return;
+		}
+		clearTimer(doc.uri);
+		const timer = setTimeout(() => {
+			debounceTimers.delete(doc.uri.toString());
+			updateDiagnostics(doc, diagnosticCollection, LANGUAGE_ID, { fromTyping: true });
+		}, LINT_DEBOUNCE_MS);
+		debounceTimers.set(doc.uri.toString(), timer);
+	});
+
+	const onSave = vscode.workspace.onDidSaveTextDocument((doc) => {
+		clearTimer(doc.uri);
+		updateDiagnostics(doc, diagnosticCollection, LANGUAGE_ID, { fromTyping: false });
 	});
 
 	const onClose = vscode.workspace.onDidCloseTextDocument((doc) => {
+		clearTimer(doc.uri);
 		diagnosticCollection.delete(doc.uri);
 	});
 
+	const onActiveEditor = vscode.window.onDidChangeActiveTextEditor((editor) => {
+		updateStatusBars(editor);
+	});
+
 	const onConfigChange = vscode.workspace.onDidChangeConfiguration((event) => {
-		if (event.affectsConfiguration('teluPseudo.mode')) {
+		if (
+			event.affectsConfiguration('teluPseudo.mode') ||
+			event.affectsConfiguration('teluPseudo.studyMode') ||
+			event.affectsConfiguration('teluPseudo.lintOnType')
+		) {
 			refreshAllOpenDocuments();
+			updateStatusBars();
 		}
 	});
+
+	const toggleStudyModeCommand = vscode.commands.registerCommand(
+		'teluPseudo.toggleStudyMode',
+		async () => {
+			const nextMode = getStudyMode() === 'exam' ? 'practice' : 'exam';
+			const config = vscode.workspace.getConfiguration('teluPseudo');
+			await config.update('studyMode', nextMode, vscode.ConfigurationTarget.Global);
+			vscode.window.showInformationMessage(
+				nextMode === 'exam'
+					? 'Tel-U Pseudocode: Exam Mode aktif (bantuan otomatis dinonaktifkan).'
+					: 'Tel-U Pseudocode: Practice Mode aktif (semua bantuan aktif).'
+			);
+		}
+	);
 
 	const convertToGoCommand = vscode.commands.registerCommand(
 		'teluPseudo.convertToGo',
 		async () => {
+			if (getStudyMode() === 'exam') {
+				vscode.window.showWarningMessage(
+					'Convert to Go dinonaktifkan pada Exam Mode. Beralih ke Practice Mode terlebih dahulu.'
+				);
+				return;
+			}
+
 			const editor = vscode.window.activeTextEditor;
 			if (!editor || editor.document.languageId !== LANGUAGE_ID) {
 				vscode.window.showWarningMessage(
@@ -69,18 +166,31 @@ export function activate(context: vscode.ExtensionContext): void {
 		}
 	);
 
+	const timerCleanup = new vscode.Disposable(() => {
+		for (const timer of debounceTimers.values()) {
+			clearTimeout(timer);
+		}
+		debounceTimers.clear();
+	});
+
 	context.subscriptions.push(
 		completionProvider,
 		hoverProvider,
 		diagnosticCollection,
+		convertStatusBar,
+		studyModeStatusBar,
 		onOpen,
 		onChange,
+		onSave,
 		onClose,
+		onActiveEditor,
 		onConfigChange,
-		convertToGoCommand
+		toggleStudyModeCommand,
+		convertToGoCommand,
+		timerCleanup
 	);
 }
 
 export function deactivate(): void {
-	// Cleanup resources if needed
+	// Cleanup handled via context.subscriptions
 }

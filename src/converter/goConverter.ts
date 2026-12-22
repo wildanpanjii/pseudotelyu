@@ -1,5 +1,47 @@
 import { mapBasicTypeToGo, mapExpressionOperatorsToGo } from '../rules/teluSyntax';
 
+/** Go reserved keywords and imported `fmt` package that cannot be used verbatim as user identifiers */
+const GO_RESERVED_IDENTS = new Set<string>([
+	'break',
+	'case',
+	'chan',
+	'const',
+	'continue',
+	'default',
+	'defer',
+	'else',
+	'fallthrough',
+	'for',
+	'func',
+	'go',
+	'goto',
+	'if',
+	'import',
+	'interface',
+	'map',
+	'package',
+	'range',
+	'return',
+	'select',
+	'struct',
+	'switch',
+	'type',
+	'var',
+	'fmt',
+]);
+
+/** Renames Go reserved keywords / `fmt` (e.g. `range` -> `range_`) so exported Go compiles cleanly */
+export function sanitizeGoIdent(name: string): string {
+	return GO_RESERVED_IDENTS.has(name) ? `${name}_` : name;
+}
+
+/** Sanitizes Go reserved identifiers across a code expression without touching string/char literals */
+function sanitizeGoIdentifiersInExpr(expr: string): string {
+	return transformOutsideLiterals(expr, (span) =>
+		span.replace(/\b([A-Za-z_]\w*)\b/g, (id) => sanitizeGoIdent(id))
+	);
+}
+
 interface ParsedParam {
 	readonly names: string[];
 	readonly rawType: string;
@@ -184,15 +226,15 @@ function convertArrayDimToGo(dim: string): string {
 	// Common Alpro 2 pattern: `0..NMAX-1` -> `[NMAX]`
 	const zeroBasedMinusOne = /^([A-Za-z_]\w*)\s*-\s*1$/.exec(endExpr);
 	if (startExpr === '0' && zeroBasedMinusOne) {
-		return `[${zeroBasedMinusOne[1]}]`;
+		return `[${sanitizeGoIdent(zeroBasedMinusOne[1])}]`;
 	}
 
 	// Common 1-based symbolic pattern: `1..N` -> `[N + 1]`
 	if (startExpr === '1') {
-		return `[${endExpr} + 1]`;
+		return `[${sanitizeGoIdentifiersInExpr(endExpr)} + 1]`;
 	}
 
-	return `[${endExpr}]`;
+	return `[${sanitizeGoIdentifiersInExpr(endExpr)}]`;
 }
 
 /**
@@ -305,7 +347,8 @@ export function convertTeluTypeToGo(rawType: string): string {
 		return `${dims}${elemType}`;
 	}
 
-	return mapBasicTypeToGo(trimmed);
+	const mapped = mapBasicTypeToGo(trimmed);
+	return mapped === trimmed ? sanitizeGoIdent(mapped) : mapped;
 }
 
 /** Converts a Tel-U expression (conditions, arithmetic, boolean ops, 2D indexing) to Go without touching literals */
@@ -314,7 +357,8 @@ export function convertExpressionToGo(expr: string): string {
 	return transformOutsideLiterals(indexed, (span) => {
 		const opsMapped = mapExpressionOperatorsToGo(span);
 		// Convert standalone `=` inside condition expressions to `==` (preserve `==`, `!=`, `<=`, `>=`)
-		return opsMapped.replace(/(?<![=!<>])=(?!=)/g, '==');
+		const eqMapped = opsMapped.replace(/(?<![=!<>])=(?!=)/g, '==');
+		return eqMapped.replace(/\b([A-Za-z_]\w*)\b/g, (id) => sanitizeGoIdent(id));
 	});
 }
 
@@ -352,7 +396,7 @@ function parseSubprogramParams(paramText: string, isProcedure: boolean): ParsedP
 
 function formatGoParams(params: ParsedParam[]): string {
 	return params
-		.map((p) => `${p.names.join(', ')} ${p.isPointer ? '*' : ''}${p.goType}`)
+		.map((p) => `${p.names.map(sanitizeGoIdent).join(', ')} ${p.isPointer ? '*' : ''}${p.goType}`)
 		.join(', ');
 }
 
@@ -765,7 +809,7 @@ export function convertPseudocodeToGo(source: string): string {
 		if (inputMatch) {
 			usesFmt = true;
 			const args = splitTopLevelArgs(inputMatch[1]).map((arg) => {
-				const normalized = convertMultiDimIndexing(arg);
+				const normalized = sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(arg));
 				return activePointerParams.has(normalized) ? normalized : `&${normalized}`;
 			});
 			emitLine(`${indent()}fmt.Scan(${args.join(', ')})`);
@@ -800,7 +844,7 @@ export function convertPseudocodeToGo(source: string): string {
 			);
 		if (assignMatch) {
 			const lhs = applyPointerDereference(
-				convertMultiDimIndexing(assignMatch[1].trim()),
+				sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(assignMatch[1].trim())),
 				activePointerParams
 			);
 			const rhs = applyPointerDereference(
@@ -817,17 +861,17 @@ export function convertPseudocodeToGo(source: string): string {
 			const meta = procMetaMap.get(callee);
 			const args = splitTopLevelArgs(callMatch[2]).map((arg, idx) => {
 				if (meta?.pointerParamIndices.has(idx) && !arg.startsWith('&')) {
-					const normalized = convertMultiDimIndexing(arg);
+					const normalized = sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(arg));
 					return activePointerParams.has(normalized) ? normalized : `&${normalized}`;
 				}
 				return applyPointerDereference(convertExpressionToGo(arg), activePointerParams);
 			});
-			emitLine(`${indent()}${callee}(${args.join(', ')})`);
+			emitLine(`${indent()}${sanitizeGoIdent(callee)}(${args.join(', ')})`);
 			return;
 		}
 
 		if (procMetaMap.has(stmt)) {
-			emitLine(`${indent()}${stmt}()`);
+			emitLine(`${indent()}${sanitizeGoIdent(stmt)}()`);
 			return;
 		}
 
@@ -911,8 +955,12 @@ export function convertPseudocodeToGo(source: string): string {
 					);
 					if (fieldMatch) {
 						recordStructFields(currentStructName, fieldMatch[1], fieldMatch[2]);
+						const fieldNames = fieldMatch[1]
+							.split(',')
+							.map((n) => sanitizeGoIdent(n.trim()))
+							.join(', ');
 						currentStructLines.push(
-							`\t${fieldMatch[1].trim()} ${convertTeluTypeToGo(fieldMatch[2])}`
+							`\t${fieldNames} ${convertTeluTypeToGo(fieldMatch[2])}`
 						);
 					}
 				}
@@ -926,8 +974,12 @@ export function convertPseudocodeToGo(source: string): string {
 			const fieldMatch = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(trimmed);
 			if (fieldMatch) {
 				recordStructFields(currentStructName, fieldMatch[1], fieldMatch[2]);
+				const fieldNames = fieldMatch[1]
+					.split(',')
+					.map((n) => sanitizeGoIdent(n.trim()))
+					.join(', ');
 				currentStructLines.push(
-					`\t${fieldMatch[1].trim()} ${convertTeluTypeToGo(fieldMatch[2])}`
+					`\t${fieldNames} ${convertTeluTypeToGo(fieldMatch[2])}`
 				);
 			} else {
 				currentStructLines.push(`\t// TODO: ${trimmed}`);
@@ -939,6 +991,7 @@ export function convertPseudocodeToGo(source: string): string {
 		const structStartMatch = /^type\s+([A-Za-z_]\w*)\s*:?\s*<\s*(.*)$/i.exec(trimmed);
 		if (structStartMatch) {
 			const typeName = structStartMatch[1];
+			const safeTypeName = sanitizeGoIdent(typeName);
 			const rest = structStartMatch[2].trim();
 			if (rest.includes('>')) {
 				const fieldsPart = rest.slice(0, rest.indexOf('>')).trim();
@@ -946,12 +999,16 @@ export function convertPseudocodeToGo(source: string): string {
 					.split(';')
 					.map((f) => f.trim())
 					.filter(Boolean);
-				const linesOut = [`type ${typeName} struct {`];
+				const linesOut = [`type ${safeTypeName} struct {`];
 				for (const f of fields) {
 					const fm = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(f);
 					if (fm) {
 						recordStructFields(typeName, fm[1], fm[2]);
-						linesOut.push(`\t${fm[1].trim()} ${convertTeluTypeToGo(fm[2])}`);
+						const fieldNames = fm[1]
+							.split(',')
+							.map((n) => sanitizeGoIdent(n.trim()))
+							.join(', ');
+						linesOut.push(`\t${fieldNames} ${convertTeluTypeToGo(fm[2])}`);
 					} else {
 						linesOut.push(`\t// TODO: ${f}`);
 					}
@@ -961,12 +1018,16 @@ export function convertPseudocodeToGo(source: string): string {
 			} else {
 				inStruct = true;
 				currentStructName = typeName;
-				currentStructLines = [`type ${typeName} struct {`];
+				currentStructLines = [`type ${safeTypeName} struct {`];
 				if (rest) {
 					const fm = /^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:\s*(.+)$/.exec(rest);
 					if (fm) {
 						recordStructFields(typeName, fm[1], fm[2]);
-						currentStructLines.push(`\t${fm[1].trim()} ${convertTeluTypeToGo(fm[2])}`);
+						const fieldNames = fm[1]
+							.split(',')
+							.map((n) => sanitizeGoIdent(n.trim()))
+							.join(', ');
+						currentStructLines.push(`\t${fieldNames} ${convertTeluTypeToGo(fm[2])}`);
 					}
 				}
 			}
@@ -978,7 +1039,7 @@ export function convertPseudocodeToGo(source: string): string {
 		if (typeAliasMatch) {
 			typeAliasRawMap.set(typeAliasMatch[1].toLowerCase(), typeAliasMatch[2].trim());
 			const goType = convertTeluTypeToGo(typeAliasMatch[2]);
-			emitLine(`type ${typeAliasMatch[1]} ${goType}`, 'package');
+			emitLine(`type ${sanitizeGoIdent(typeAliasMatch[1])} ${goType}`, 'package');
 			attachTrailingComment();
 			continue;
 		}
@@ -996,7 +1057,10 @@ export function convertPseudocodeToGo(source: string): string {
 			const goType = convertTeluTypeToGo(constMatch[2]);
 			const target = !inSubprogram ? 'package' : 'body';
 			const prefix = target === 'body' ? indent() : '';
-			emitLine(`${prefix}const ${constMatch[1]} ${goType} = ${constMatch[3].trim()}`, target);
+			emitLine(
+				`${prefix}const ${sanitizeGoIdent(constMatch[1])} ${goType} = ${convertExpressionToGo(constMatch[3])}`,
+				target
+			);
 			attachTrailingComment();
 			continue;
 		}
@@ -1034,13 +1098,13 @@ export function convertPseudocodeToGo(source: string): string {
 			for (const p of params) {
 				for (const name of p.names) {
 					if (p.isPointer) {
-						activePointerParams.add(name);
+						activePointerParams.add(sanitizeGoIdent(name));
 					}
 					scopeVarTypes.set(name, p.rawType);
 				}
 			}
 			emitLine('');
-			const declLine = `func ${procMatch[1]}(${formatGoParams(params)}) {`;
+			const declLine = `func ${sanitizeGoIdent(procMatch[1])}(${formatGoParams(params)}) {`;
 			emitLine(trailingComment ? `${declLine} ${trailingComment}` : declLine);
 			indentLevel = 1;
 			continue;
@@ -1065,7 +1129,7 @@ export function convertPseudocodeToGo(source: string): string {
 			}
 			const retType = convertTeluTypeToGo(funcMatch[3]);
 			emitLine('');
-			const declLine = `func ${funcMatch[1]}(${formatGoParams(params)}) ${retType} {`;
+			const declLine = `func ${sanitizeGoIdent(funcMatch[1])}(${formatGoParams(params)}) ${retType} {`;
 			emitLine(trailingComment ? `${declLine} ${trailingComment}` : declLine);
 			indentLevel = 1;
 			continue;
@@ -1116,7 +1180,7 @@ export function convertPseudocodeToGo(source: string): string {
 					for (const name of nameList) {
 						scopeVarTypes.set(name, varMatch[2].trim());
 					}
-					const names = nameList.join(', ');
+					const names = nameList.map(sanitizeGoIdent).join(', ');
 					const goType = convertTeluTypeToGo(varMatch[2]);
 					emitLine(`${indent()}var ${names} ${goType}`);
 					matchedAny = true;
@@ -1185,7 +1249,7 @@ export function convertPseudocodeToGo(source: string): string {
 				trimmed
 			);
 			if (forMatch) {
-				const loopVar = forMatch[1];
+				const loopVar = sanitizeGoIdent(forMatch[1]);
 				const startExpr = convertExpressionToGo(forMatch[2]);
 				const endExpr = convertExpressionToGo(forMatch[3]);
 				emitLine(`${indent()}for ${loopVar} = ${startExpr}; ${loopVar} <= ${endExpr}; ${loopVar}++ {`);

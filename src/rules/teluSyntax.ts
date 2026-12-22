@@ -93,7 +93,6 @@ export const STRUCTURE_KEYWORDS: readonly SyntaxEntry[] = [
 		description: 'Header program utama notasi algoritmik Tel-U. Nama program berupa satu token tanpa spasi.',
 		examplePseudo: 'program HitungLuas\nkamus\n    r : integer\nalgoritma\n    input(r)\nendprogram',
 		exampleGo: 'package main\n\nimport "fmt"\n\nfunc main() {\n    var r int\n    fmt.Scan(&r)\n}',
-		snippet: 'program ${1:NamaProgram}\n{${2:deskripsi program}}\nkamus\n\t${3:x : integer}\nalgoritma\n\t${0}\nendprogram',
 	},
 	{
 		keyword: 'kamus',
@@ -137,7 +136,6 @@ export const STRUCTURE_KEYWORDS: readonly SyntaxEntry[] = [
 		description: 'Deklarasi tipe bentukan (struct/record), type alias, atau tipe array.',
 		examplePseudo: 'type Mhs <\n    nama : string\n    nim : integer\n>',
 		exampleGo: 'type Mhs struct {\n    nama string\n    nim  int\n}',
-		snippet: 'type ${1:NamaTipe} <\n\t${2:field} : ${3|integer,real,string,boolean,char|}\n>',
 	},
 	{
 		keyword: 'array',
@@ -167,7 +165,6 @@ export const CONTROL_FLOW_KEYWORDS: readonly SyntaxEntry[] = [
 		description: 'Struktur percabangan bersyarat. Wajib ditutup dengan `endif`.',
 		examplePseudo: 'if x > 0 then\n    output("positif")\nendif',
 		exampleGo: 'if x > 0 {\n    fmt.Println("positif")\n}',
-		snippet: 'if ${1:kondisi} then\n\t${0}\nendif',
 	},
 	{
 		keyword: 'then',
@@ -190,7 +187,6 @@ export const CONTROL_FLOW_KEYWORDS: readonly SyntaxEntry[] = [
 		teluSyntax: 'else if <kondisi> then',
 		goEquivalent: '} else if <kondisi> {',
 		description: 'Cabang percabangan bersyarat lanjutan (standar Alpro 1 & 2 menggunakan dua kata `else if`).',
-		snippet: 'else if ${1:kondisi} then\n\t${0}',
 	},
 	{
 		keyword: 'endif',
@@ -207,7 +203,6 @@ export const CONTROL_FLOW_KEYWORDS: readonly SyntaxEntry[] = [
 		description: 'Perulangan berbasis pencacah inklusif (`awal` sampai `akhir`, naik 1 tiap iterasi). Wajib ditutup dengan `endfor`.',
 		examplePseudo: 'for i <- 1 to n do\n    output(i)\nendfor',
 		exampleGo: 'for i = 1; i <= n; i++ {\n    fmt.Println(i)\n}',
-		snippet: 'for ${1:i} <- ${2:1} to ${3:n} do\n\t${0}\nendfor',
 	},
 	{
 		keyword: 'to',
@@ -238,7 +233,6 @@ export const CONTROL_FLOW_KEYWORDS: readonly SyntaxEntry[] = [
 		description: 'Perulangan pre-test: selama `<kondisi>` bernilai `true`, tubuh loop dijalankan. Wajib ditutup dengan `endwhile`.',
 		examplePseudo: 'while i < n do\n    i <- i + 1\nendwhile',
 		exampleGo: 'for i < n {\n    i = i + 1\n}',
-		snippet: 'while ${1:kondisi} do\n\t${0}\nendwhile',
 	},
 	{
 		keyword: 'endwhile',
@@ -255,7 +249,6 @@ export const CONTROL_FLOW_KEYWORDS: readonly SyntaxEntry[] = [
 		description: 'Perulangan post-test: tubuh dijalankan minimal 1 kali dan berhenti ketika `<kondisi>` pada `until` bernilai `true`.',
 		examplePseudo: 'repeat\n    input(x)\nuntil x > 0',
 		exampleGo: 'for {\n    fmt.Scan(&x)\n    if x > 0 {\n        break\n    }\n}',
-		snippet: 'repeat\n\t${0}\nuntil ${1:kondisi}',
 	},
 	{
 		keyword: 'until',
@@ -275,7 +268,6 @@ export const SUBPROGRAM_KEYWORDS: readonly SyntaxEntry[] = [
 		description: 'Subprogram tanpa nilai balik. Parameter wajib mencantumkan arah aliran data (`in`, `out`, atau `in/out`).',
 		examplePseudo: 'procedure tukar(in/out a, b : integer)\n{I.S. a, b terdefinisi\n F.S. nilai a dan b tertukar}\nkamus\n    temp : integer\nalgoritma\n    temp <- a\n    a <- b\n    b <- temp\nendprocedure',
 		exampleGo: 'func tukar(a, b *int) {\n    var temp int\n    temp = *a\n    *a = *b\n    *b = temp\n}',
-		snippet: 'procedure ${1:NamaProsedur}(${2:in x : integer})\n{I.S. ${3:...}\n F.S. ${4:...}}\nkamus\n\t${5}\nalgoritma\n\t${0}\nendprocedure',
 	},
 	{
 		keyword: 'endprocedure',
@@ -293,7 +285,6 @@ export const SUBPROGRAM_KEYWORDS: readonly SyntaxEntry[] = [
 		description: 'Subprogram yang mengembalikan nilai melalui `return`. Parameter bersifat `in` (*pass by value*).',
 		examplePseudo: 'function tambah(a, b : integer) -> integer\nalgoritma\n    return a + b\nendfunction',
 		exampleGo: 'func tambah(a, b int) int {\n    return a + b\n}',
-		snippet: 'function ${1:NamaFungsi}(${2:x : integer}) -> ${3|integer,real,string,boolean,char|}\n{${4:spesifikasi fungsi}}\nkamus\n\t${5}\nalgoritma\n\treturn ${0}\nendfunction',
 	},
 	{
 		keyword: 'endfunction',

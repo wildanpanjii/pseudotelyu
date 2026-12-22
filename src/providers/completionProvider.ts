@@ -11,6 +11,20 @@ import {
 	SyntaxCategory,
 	SyntaxEntry,
 } from '../rules/teluSyntax';
+import { getStudyMode } from './diagnosticsProvider';
+
+/** Keywords whose snippet templates are already provided by `snippets/telu-pseudo.json` (avoid duplicate autocomplete entries) */
+export const SNIPPET_MANAGED_KEYWORDS = new Set<string>([
+	'program',
+	'type',
+	'procedure',
+	'function',
+	'if',
+	'else if',
+	'for',
+	'while',
+	'repeat',
+]);
 
 type SectionContext = 'top' | 'kamus' | 'algoritma' | 'param';
 
@@ -173,9 +187,18 @@ export class TeluCompletionProvider implements vscode.CompletionItemProvider {
 		document: vscode.TextDocument,
 		position: vscode.Position
 	): vscode.CompletionItem[] {
+		if (getStudyMode() === 'exam') {
+			return [];
+		}
+
 		const { section, afterColon } = detectSectionContext(document, position);
 		const { variables, customTypes } = extractDocumentSymbols(document);
 		const items: vscode.CompletionItem[] = [];
+		const pushIfNotSnippetManaged = (entry: SyntaxEntry, sortPrefix: string): void => {
+			if (!SNIPPET_MANAGED_KEYWORDS.has(entry.keyword)) {
+				items.push(createCompletionItem(entry, sortPrefix));
+			}
+		};
 
 		// Right after `:` in kamus or parameter list -> prioritize types & array
 		if (afterColon && (section === 'kamus' || section === 'param')) {
@@ -214,9 +237,8 @@ export class TeluCompletionProvider implements vscode.CompletionItemProvider {
 		if (section === 'top') {
 			const topEntries = [
 				...STRUCTURE_KEYWORDS.filter((e) =>
-					['program', 'kamus', 'algoritma', 'type', 'constant'].includes(e.keyword)
+					['kamus', 'algoritma', 'constant'].includes(e.keyword)
 				),
-				...SUBPROGRAM_KEYWORDS.filter((e) => ['procedure', 'function'].includes(e.keyword)),
 			];
 			return topEntries.map((entry) => createCompletionItem(entry, '0'));
 		}
@@ -226,13 +248,8 @@ export class TeluCompletionProvider implements vscode.CompletionItemProvider {
 				items.push(createCompletionItem(entry, '1'));
 			}
 			for (const entry of STRUCTURE_KEYWORDS) {
-				if (['constant', 'type', 'array', 'of', 'algoritma'].includes(entry.keyword)) {
-					items.push(createCompletionItem(entry, '0'));
-				}
-			}
-			for (const entry of SUBPROGRAM_KEYWORDS) {
-				if (['procedure', 'function'].includes(entry.keyword)) {
-					items.push(createCompletionItem(entry, '2'));
+				if (['constant', 'array', 'of', 'algoritma'].includes(entry.keyword)) {
+					pushIfNotSnippetManaged(entry, '0');
 				}
 			}
 			for (const typeName of customTypes) {
@@ -249,7 +266,7 @@ export class TeluCompletionProvider implements vscode.CompletionItemProvider {
 
 		// section === 'algoritma'
 		for (const entry of CONTROL_FLOW_KEYWORDS) {
-			items.push(createCompletionItem(entry, '1'));
+			pushIfNotSnippetManaged(entry, '1');
 		}
 		for (const entry of IO_KEYWORDS) {
 			items.push(createCompletionItem(entry, '1'));

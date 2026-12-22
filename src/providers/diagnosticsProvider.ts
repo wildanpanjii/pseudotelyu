@@ -1,7 +1,10 @@
 import * as vscode from 'vscode';
 import { analyzeTeluDocument, ValidationMode } from './diagnosticsAnalyzer';
 
-export { analyzeTeluDocument, LintIssue, ValidationMode } from './diagnosticsAnalyzer';
+export { AnalyzeOptions, analyzeTeluDocument, LintIssue, ValidationMode } from './diagnosticsAnalyzer';
+
+export type StudyMode = 'practice' | 'exam';
+export type LintOnTypeMode = 'smart' | 'onSave' | 'always';
 
 export function getValidationMode(): ValidationMode {
 	const config = vscode.workspace.getConfiguration('teluPseudo');
@@ -9,16 +12,46 @@ export function getValidationMode(): ValidationMode {
 	return mode === 'relaxed' ? 'relaxed' : 'strict';
 }
 
+export function getStudyMode(): StudyMode {
+	const config = vscode.workspace.getConfiguration('teluPseudo');
+	const studyMode = config.get<string>('studyMode', 'practice');
+	return studyMode === 'exam' ? 'exam' : 'practice';
+}
+
+export function getLintOnTypeMode(): LintOnTypeMode {
+	const config = vscode.workspace.getConfiguration('teluPseudo');
+	const lintOnType = config.get<string>('lintOnType', 'smart');
+	if (lintOnType === 'onSave' || lintOnType === 'always') {
+		return lintOnType;
+	}
+	return 'smart';
+}
+
 export function updateDiagnostics(
 	document: vscode.TextDocument,
 	collection: vscode.DiagnosticCollection,
-	languageId: string
+	languageId: string,
+	options: { fromTyping?: boolean } = {}
 ): void {
 	if (document.languageId !== languageId) {
 		return;
 	}
 
-	const issues = analyzeTeluDocument(document.getText(), getValidationMode());
+	if (getStudyMode() === 'exam') {
+		collection.delete(document.uri);
+		return;
+	}
+
+	let isTypingDraft = false;
+	if (options.fromTyping) {
+		const lintOnType = getLintOnTypeMode();
+		if (lintOnType === 'onSave') {
+			return;
+		}
+		isTypingDraft = lintOnType === 'smart';
+	}
+
+	const issues = analyzeTeluDocument(document.getText(), getValidationMode(), { isTypingDraft });
 	const diagnostics = issues.map((issue) => {
 		const range = new vscode.Range(
 			issue.line,

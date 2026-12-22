@@ -2,6 +2,11 @@ import { BLOCK_PAIRS } from '../rules/teluSyntax';
 
 export type ValidationMode = 'strict' | 'relaxed';
 
+export interface AnalyzeOptions {
+	/** When true (unsaved active typing), suppresses premature unclosed top-level unit errors until `algoritma` starts or file is saved */
+	readonly isTypingDraft?: boolean;
+}
+
 export interface LintIssue {
 	readonly line: number;
 	readonly startCol: number;
@@ -18,6 +23,7 @@ interface OpenBlock {
 	readonly col: number;
 	readonly strictOnly: boolean;
 	hasElse?: boolean;
+	hasAlgoritma?: boolean;
 }
 
 const OPENER_TO_PAIR = new Map(BLOCK_PAIRS.map((p) => [p.open, p]));
@@ -36,10 +42,17 @@ interface InvalidCharLiteral {
 	readonly literal: string;
 }
 
+interface UnclosedString {
+	readonly line: number;
+	readonly col: number;
+	readonly kind: '"' | "'";
+}
+
 interface MaskResult {
 	readonly lines: string[];
 	readonly commentStrippedLines: string[];
 	readonly unclosedComments: UnclosedComment[];
+	readonly unclosedStrings: UnclosedString[];
 	readonly invalidCharLiterals: InvalidCharLiteral[];
 }
 
@@ -49,12 +62,14 @@ const VALID_CHAR_LITERAL_REGEX =
 /**
  * Replaces comments (`{...}`, `/*...*\/`, `//...`) and string/char literals with spaces
  * while keeping exact line breaks and column offsets intact. Also produces `commentStrippedLines`
- * (comments masked, string/char literals preserved) for validating headers like `for c <- 'a' to 'c' do`.
+ * (comments masked, string/char literals preserved) and tracks unclosed comments, unclosed quotes,
+ * and invalid single-quoted char literals.
  */
 function maskCommentsAndStrings(text: string): MaskResult {
 	const chars = text.split('');
 	const noCommentChars = text.split('');
 	const invalidCharLiterals: InvalidCharLiteral[] = [];
+	const unclosedStrings: UnclosedString[] = [];
 	let i = 0;
 	let line = 0;
 	let col = 0;
@@ -62,6 +77,7 @@ function maskCommentsAndStrings(text: string): MaskResult {
 	let inBlock = false;
 	let inLine = false;
 	let quote: '"' | "'" | null = null;
+	let quoteStart: UnclosedString | null = null;
 	let charStart: { line: number; col: number; idx: number } | null = null;
 	let commentOpen: UnclosedComment | null = null;
 
@@ -70,8 +86,12 @@ function maskCommentsAndStrings(text: string): MaskResult {
 		const next = chars[i + 1];
 
 		if (ch === '\n') {
+			if (quote && quoteStart) {
+				unclosedStrings.push(quoteStart);
+			}
 			inLine = false;
 			quote = null;
+			quoteStart = null;
 			charStart = null;
 			line++;
 			col = 0;
@@ -138,6 +158,7 @@ function maskCommentsAndStrings(text: string): MaskResult {
 					}
 				}
 				quote = null;
+				quoteStart = null;
 				charStart = null;
 			}
 			i++;
@@ -177,6 +198,7 @@ function maskCommentsAndStrings(text: string): MaskResult {
 		}
 		if (ch === '"' || ch === "'") {
 			quote = ch;
+			quoteStart = { line, col, kind: ch };
 			if (ch === "'") {
 				charStart = { line, col, idx: i };
 			}
@@ -190,10 +212,15 @@ function maskCommentsAndStrings(text: string): MaskResult {
 		col++;
 	}
 
+	if (quote && quoteStart) {
+		unclosedStrings.push(quoteStart);
+	}
+
 	return {
 		lines: chars.join('').split(/\r?\n/),
 		commentStrippedLines: noCommentChars.join('').split(/\r?\n/),
 		unclosedComments: commentOpen ? [commentOpen] : [],
+		unclosedStrings,
 		invalidCharLiterals,
 	};
 }
@@ -244,6 +271,179 @@ function collectDeclaredProcedureNames(maskedLines: readonly string[]): Set<stri
 	return names;
 }
 
+/** Pre-scans masked lines for all declared procedure & function names (including forward declarations) */
+function collectAllSubprogramNames(maskedLines: readonly string[]): Set<string> {
+	const names = new Set<string>();
+	for (const line of maskedLines) {
+		const m = /^\s*(?:procedure|function)\s+([A-Za-z_]\w*)\b/i.exec(line);
+		if (m) {
+			names.add(m[1]);
+		}
+	}
+	return names;
+}
+
+const CONTROL_OR_IO_KEYWORDS = new Set([
+	'if',
+	'else',
+	'elseif',
+	'endif',
+	'while',
+	'endwhile',
+	'for',
+	'endfor',
+	'repeat',
+	'until',
+	'return',
+	'endprogram',
+	'endprocedure',
+	'endfunction',
+	'input',
+	'output',
+	'read',
+	'write',
+	'print',
+	'scan',
+]);
+
+const EXPR_IGNORED_WORDS = new Set([
+	...CONTROL_OR_IO_KEYWORDS,
+	'then',
+	'do',
+	'to',
+	'div',
+	'mod',
+	'and',
+	'or',
+	'not',
+	'true',
+	'false',
+	'len',
+	'in',
+	'out',
+	'of',
+	'array',
+]);
+
+/** Checks balanced `()` / `[]` and empty `[]` subscript on a masked line (strings/comments already spaces) */
+function checkLineDelimiters(rawMaskedLine: string, lineIdx: number, issues: LintIssue[]): void {
+	const stack: { ch: '(' | '['; col: number }[] = [];
+	for (let col = 0; col < rawMaskedLine.length; col++) {
+		const ch = rawMaskedLine[col];
+		if (ch === '(' || ch === '[') {
+			stack.push({ ch, col });
+		} else if (ch === ')' || ch === ']') {
+			const expected = ch === ')' ? '(' : '[';
+			if (stack.length > 0 && stack[stack.length - 1].ch === expected) {
+				stack.pop();
+			} else {
+				issues.push({
+					line: lineIdx,
+					startCol: col,
+					endCol: col + 1,
+					message: `Tanda kurung '${ch}' tidak memiliki pasangan pembuka '${expected}'.`,
+					severity: 'error',
+					code: 'unbalanced-delimiter',
+				});
+			}
+		}
+	}
+	for (const open of stack) {
+		const close = open.ch === '(' ? ')' : ']';
+		issues.push({
+			line: lineIdx,
+			startCol: open.col,
+			endCol: open.col + 1,
+			message: `Tanda kurung '${open.ch}' belum ditutup dengan '${close}'.`,
+			severity: 'error',
+			code: 'unbalanced-delimiter',
+		});
+	}
+
+	const emptySubRegex = /\[\s*\]/g;
+	let m: RegExpExecArray | null;
+	while ((m = emptySubRegex.exec(rawMaskedLine)) !== null) {
+		issues.push({
+			line: lineIdx,
+			startCol: m.index,
+			endCol: m.index + m[0].length,
+			message: "Indeks array '[]' tidak boleh kosong.",
+			severity: 'error',
+			code: 'empty-subscript',
+		});
+	}
+}
+
+/** Returns true if an expression (with literals intact, comments stripped) ends with a dangling operator */
+function hasTrailingOperator(exprWithLiterals: string): boolean {
+	const s = exprWithLiterals.trim();
+	if (!s || /(?:<-|←|->|→)$/.test(s)) {
+		return false;
+	}
+	return /(?:[+\-*/]|==|!=|<>|<=|>=|<|>|\b(?:and|or|not|div|mod))$/i.test(s);
+}
+
+/**
+ * Checks every variable reference inside a masked expression slice (strings/comments already spaces)
+ * and flags identifiers not declared in `scopeDeclared` or `allSubprograms`, skipping `.field` and `fn(...)`.
+ */
+function checkExpressionIdentifiers(
+	maskedExpr: string,
+	exprStartCol: number,
+	lineIdx: number,
+	scopeDeclared: ReadonlySet<string>,
+	allSubprograms: ReadonlySet<string>,
+	issues: LintIssue[],
+	reportedOnLine: Set<string>
+): void {
+	const identRe = /[A-Za-z_]\w*/g;
+	let m: RegExpExecArray | null;
+	while ((m = identRe.exec(maskedExpr)) !== null) {
+		const id = m[0];
+		const idx = m.index;
+		if (idx > 0 && maskedExpr[idx - 1] === '.') {
+			continue; // struct field access like `.nim`
+		}
+		if (/^\s*\(/.test(maskedExpr.slice(idx + id.length))) {
+			continue; // function or procedure call name like `cariIndex(...)`
+		}
+		if (EXPR_IGNORED_WORDS.has(id.toLowerCase())) {
+			continue;
+		}
+		if (scopeDeclared.has(id) || allSubprograms.has(id) || reportedOnLine.has(id)) {
+			continue;
+		}
+		reportedOnLine.add(id);
+		issues.push({
+			line: lineIdx,
+			startCol: exprStartCol + idx,
+			endCol: exprStartCol + idx + id.length,
+			message: `Variabel '${id}' belum dideklarasikan di blok kamus.`,
+			severity: 'warning',
+			code: 'undeclared-variable',
+		});
+	}
+}
+
+/**
+ * Returns true for natural-language free-text pseudocode notes (3+ plain alphabetic words,
+ * no operators/digits/delimiters, first word not a declared variable or keyword),
+ * e.g. `Tampilkan ringkasan akhir ke layar`, which convert to `// TODO: ...`.
+ */
+function isFreeTextProse(
+	lineWithLiterals: string,
+	scopeDeclared: ReadonlySet<string>
+): boolean {
+	if (!/^[A-Za-z]+(?:\s+[A-Za-z]+){2,}$/.test(lineWithLiterals)) {
+		return false;
+	}
+	const firstWord = lineWithLiterals.split(/\s+/)[0];
+	if (scopeDeclared.has(firstWord) || EXPR_IGNORED_WORDS.has(firstWord.toLowerCase())) {
+		return false;
+	}
+	return true;
+}
+
 /** Formats an accurate Indonesian error message for a malformed kamus declaration */
 function formatInvalidDeclarationMessage(text: string): string {
 	if (/:=/.test(text)) {
@@ -291,12 +491,17 @@ function hasAlgoritmaAhead(maskedLines: readonly string[], fromLineIdx: number):
 /**
  * Pure linter analyzer for Tel-U pseudocode documents (no VS Code host dependency).
  */
-export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict'): LintIssue[] {
+export function analyzeTeluDocument(
+	text: string,
+	mode: ValidationMode = 'strict',
+	options: AnalyzeOptions = {}
+): LintIssue[] {
 	const issues: LintIssue[] = [];
 	const {
 		lines: maskedLines,
 		commentStrippedLines,
 		unclosedComments,
+		unclosedStrings,
 		invalidCharLiterals,
 	} = maskCommentsAndStrings(text);
 	for (const uc of unclosedComments) {
@@ -308,6 +513,16 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 			message: `Komentar '${uc.kind}' belum ditutup dengan '${expected}' sehingga sisa berkas terabaikan.`,
 			severity: mode === 'strict' ? 'error' : 'warning',
 			code: 'unclosed-comment',
+		});
+	}
+	for (const us of unclosedStrings) {
+		issues.push({
+			line: us.line,
+			startCol: us.col,
+			endCol: us.col + 1,
+			message: `Tanda kutip '${us.kind}' belum ditutup pada baris ini.`,
+			severity: 'error',
+			code: 'unclosed-string',
 		});
 	}
 	for (const ic of invalidCharLiterals) {
@@ -328,6 +543,7 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 	const globalDeclared = new Set<string>();
 	const knownTypes = new Set<string>(['integer', 'real', 'char', 'string', 'boolean']);
 	const declaredProcedures = collectDeclaredProcedureNames(maskedLines);
+	const allSubprograms = collectAllSubprogramNames(maskedLines);
 	let scopeDeclared = new Set<string>();
 	let currentSection: 'top' | 'kamus' | 'algoritma' = 'top';
 	let currentUnit: 'none' | 'program' | 'procedure' | 'function' = 'none';
@@ -352,6 +568,7 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 			}
 			continue;
 		}
+		checkLineDelimiters(rawLine, lineIdx, issues);
 		const typeDeclMatch = /^type\s+([A-Za-z_]\w*)/i.exec(trimmed);
 		if (typeDeclMatch) {
 			knownTypes.add(typeDeclMatch[1].toLowerCase());
@@ -445,6 +662,12 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 				});
 			}
 			sawAlgoritmaInUnit = true;
+			for (let k = blockStack.length - 1; k >= 0; k--) {
+				if (['program', 'procedure', 'function'].includes(blockStack[k].keyword)) {
+					blockStack[k].hasAlgoritma = true;
+					break;
+				}
+			}
 			currentSection = 'algoritma';
 			continue;
 		}
@@ -571,7 +794,8 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					code: 'missing-then',
 				});
 			} else if (isElseIf) {
-				const condMatch = /^(?:else\s+if|elseif)\b(.*?)\bthen\b/i.exec(trimmed);
+				const headerWithLiterals = commentStrippedLines[lineIdx].trim();
+				const condMatch = /^(?:else\s+if|elseif)\b(.*?)\bthen\b/i.exec(headerWithLiterals);
 				if (condMatch && !condMatch[1].trim()) {
 					issues.push({
 						line: lineIdx,
@@ -580,6 +804,15 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 						message: `Percabangan '${kwLabel}' harus memiliki kondisi sebelum 'then'.`,
 						severity: 'error',
 						code: 'missing-condition',
+					});
+				} else if (condMatch && hasTrailingOperator(condMatch[1])) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: "Ekspresi kondisi tidak lengkap: operator di akhir kondisi sebelum 'then'.",
+						severity: 'error',
+						code: 'trailing-operator',
 					});
 				}
 				if (/\bthen\s+\S/i.test(trimmed)) {
@@ -618,7 +851,8 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 					code: 'missing-then',
 				});
 			} else if (kw === 'if') {
-				const condMatch = /^if\b(.*?)\bthen\b/i.exec(trimmed);
+				const headerWithLiterals = commentStrippedLines[lineIdx].trim();
+				const condMatch = /^if\b(.*?)\bthen\b/i.exec(headerWithLiterals);
 				if (condMatch && !condMatch[1].trim()) {
 					issues.push({
 						line: lineIdx,
@@ -627,6 +861,15 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 						message: "Percabangan 'if' harus memiliki kondisi sebelum 'then'.",
 						severity: 'error',
 						code: 'missing-condition',
+					});
+				} else if (condMatch && hasTrailingOperator(condMatch[1])) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: "Ekspresi kondisi tidak lengkap: operator di akhir kondisi sebelum 'then'.",
+						severity: 'error',
+						code: 'trailing-operator',
 					});
 				}
 				if (/\bthen\s+\S/i.test(trimmed)) {
@@ -661,6 +904,15 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 							message: "Perulangan 'while' harus memiliki kondisi sebelum 'do'.",
 							severity: 'error',
 							code: 'missing-condition',
+						});
+					} else if (condMatch && hasTrailingOperator(condMatch[1])) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: rawLine.length,
+							message: "Ekspresi kondisi tidak lengkap: operator di akhir kondisi sebelum 'do'.",
+							severity: 'error',
+							code: 'trailing-operator',
 						});
 					}
 				} else if (
@@ -788,10 +1040,45 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 		if (currentSection === 'algoritma') {
 			const isConditionHeader = /^(?:if|else\s+if|elseif|while|until)\b/i.test(trimmed);
 			const isForHeader = /^for\b/i.test(trimmed);
+			const isControlCloserOrKeyword =
+				/^(?:else|endif|endwhile|endfor|repeat|endprogram|endprocedure|endfunction)\b/i.test(
+					trimmed
+				);
+			const lineWithLiterals = commentStrippedLines[lineIdx].trim();
+			const reportedUndeclared = new Set<string>();
+			let flaggedAssignEq = false;
+
+			// `until` without condition
+			if (/^until\b/i.test(trimmed)) {
+				const untilRest = lineWithLiterals.replace(/^until\b/i, '').trim();
+				if (!untilRest) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: "Perulangan 'repeat ... until' harus memiliki kondisi setelah 'until'.",
+						severity: 'error',
+						code: 'missing-condition',
+					});
+				}
+			}
+
+			// Dangling operator at end of line (excluding `<-` / `->` which have dedicated messages)
+			if (!isControlCloserOrKeyword && hasTrailingOperator(lineWithLiterals)) {
+				issues.push({
+					line: lineIdx,
+					startCol: Math.max(0, rawLine.trimEnd().length - 1),
+					endCol: rawLine.trimEnd().length,
+					message: 'Ekspresi tidak lengkap: operator di akhir baris tanpa operand.',
+					severity: 'error',
+					code: 'trailing-operator',
+				});
+			}
 
 			if (!isConditionHeader && !(isForHeader && mode === 'relaxed')) {
 				const assignEqMatch = /(?:^|[^=!<>+\-*/])(=)(?!=)/.exec(rawLine);
 				if (assignEqMatch && assignEqMatch.index !== undefined) {
+					flaggedAssignEq = true;
 					const eqCol = assignEqMatch.index + assignEqMatch[0].length - 1;
 					issues.push({
 						line: lineIdx,
@@ -804,21 +1091,210 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 				}
 			}
 
-			const lhsMatch =
-				/^(?:for\s+)?([A-Za-z_]\w*)(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*\s*(?:<-|←)/.exec(
-					trimmed
+			// Check undeclared variables in conditions (`if`/`else if`/`elseif`/`while`/`until`) & `for` headers
+			if (isConditionHeader || isForHeader) {
+				checkExpressionIdentifiers(
+					rawLine,
+					0,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
 				);
-			if (lhsMatch) {
-				const varName = lhsMatch[1];
-				if (!scopeDeclared.has(varName)) {
-					const varCol = rawLine.indexOf(varName);
+			} else if (isControlCloserOrKeyword) {
+				// Pure structural marker (`else`, `endif`, `repeat`, etc.) — nothing further to check
+			} else if (/(?:<-|←)/.test(trimmed)) {
+				const arrowMatch = /(?:<-|←)/.exec(rawLine)!;
+				const arrowIdx = arrowMatch.index;
+				const arrowLen = arrowMatch[0].length;
+				const lhsMasked = rawLine.slice(0, arrowIdx).trim();
+				const rhsMasked = rawLine.slice(arrowIdx + arrowLen);
+				const litArrowMatch = /(?:<-|←)/.exec(lineWithLiterals);
+				const rhsLit = litArrowMatch
+					? lineWithLiterals.slice(litArrowMatch.index + litArrowMatch[0].length).trim()
+					: rhsMasked.trim();
+
+				const validLhsMatch =
+					/^([A-Za-z_]\w*)(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*(?:\[[^\]]*\])*)*$/.exec(
+						lhsMasked
+					);
+				if (!validLhsMatch) {
 					issues.push({
 						line: lineIdx,
-						startCol: Math.max(0, varCol),
-						endCol: Math.max(0, varCol) + varName.length,
-						message: `Variabel '${varName}' belum dideklarasikan di blok kamus.`,
-						severity: 'warning',
-						code: 'undeclared-variable',
+						startCol: firstCol,
+						endCol: Math.max(firstCol + 1, arrowIdx),
+						message:
+							"Sisi kiri operator '<-' harus berupa nama variabel, elemen array, atau field struct.",
+						severity: 'error',
+						code: 'invalid-assignment-lhs',
+					});
+				} else {
+					const varName = validLhsMatch[1];
+					if (!scopeDeclared.has(varName)) {
+						reportedUndeclared.add(varName);
+						const varCol = rawLine.indexOf(varName);
+						issues.push({
+							line: lineIdx,
+							startCol: Math.max(0, varCol),
+							endCol: Math.max(0, varCol) + varName.length,
+							message: `Variabel '${varName}' belum dideklarasikan di blok kamus.`,
+							severity: 'warning',
+							code: 'undeclared-variable',
+						});
+					}
+					// Check any index expressions inside LHS like `T[k] <- 1`
+					const bracketIdx = rawLine.indexOf('[', firstCol);
+					if (bracketIdx !== -1 && bracketIdx < arrowIdx) {
+						checkExpressionIdentifiers(
+							rawLine.slice(bracketIdx, arrowIdx),
+							bracketIdx,
+							lineIdx,
+							scopeDeclared,
+							allSubprograms,
+							issues,
+							reportedUndeclared
+						);
+					}
+				}
+
+				if (!rhsLit) {
+					issues.push({
+						line: lineIdx,
+						startCol: arrowIdx,
+						endCol: arrowIdx + arrowLen,
+						message: "Nilai di sebelah kanan operator '<-' belum dituliskan.",
+						severity: 'error',
+						code: 'incomplete-assignment',
+					});
+				} else {
+					checkExpressionIdentifiers(
+						rhsMasked,
+						arrowIdx + arrowLen,
+						lineIdx,
+						scopeDeclared,
+						allSubprograms,
+						issues,
+						reportedUndeclared
+					);
+				}
+			} else if (/(?:->|→)/.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message: "Gunakan panah '<-' untuk penugasan nilai, bukan '->'.",
+					severity: 'error',
+					code: 'invalid-assignment-arrow',
+				});
+			} else if (/<\s+-/.test(trimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message: "Operator penugasan '<-' tidak boleh dipisah spasi ('< -').",
+					severity: 'error',
+					code: 'invalid-assignment-arrow',
+				});
+			} else if (flaggedAssignEq) {
+				// Already reported `assignment-operator`; also validate variables on both sides
+				checkExpressionIdentifiers(
+					rawLine,
+					0,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
+				);
+			} else if (/^return\b/i.test(trimmed)) {
+				checkExpressionIdentifiers(
+					rawLine,
+					0,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
+				);
+			} else if (/^(?:input|output|read|write|print|scan)\s*\(/i.test(trimmed)) {
+				checkExpressionIdentifiers(
+					rawLine,
+					0,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
+				);
+			} else {
+				const spacedParenMatch =
+					/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)\s+\(/.exec(lineWithLiterals);
+				const tightCallMatch = /^([A-Za-z_]\w*)\s*\((.*)\)$/.exec(trimmed);
+				const varNoAssignMatch =
+					/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)(?:\s+\S|\()/.exec(
+						lineWithLiterals
+					);
+
+				if (spacedParenMatch) {
+					const baseName = /^([A-Za-z_]\w*)/.exec(spacedParenMatch[1])![1];
+					if (allSubprograms.has(baseName)) {
+						checkExpressionIdentifiers(
+							rawLine,
+							0,
+							lineIdx,
+							scopeDeclared,
+							allSubprograms,
+							issues,
+							reportedUndeclared
+						);
+					} else {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: firstCol + spacedParenMatch[1].length,
+							message: `Operator assignment '<-' mungkin terlupa; gunakan '${spacedParenMatch[1]} <- ...'.`,
+							severity: 'error',
+							code: 'missing-assignment',
+						});
+					}
+				} else if (
+					tightCallMatch &&
+					(!scopeDeclared.has(tightCallMatch[1]) || allSubprograms.has(tightCallMatch[1]))
+				) {
+					// Legitimate procedure/function call like `tukar(a, b)` or `y(x)`
+					checkExpressionIdentifiers(
+						rawLine,
+						0,
+						lineIdx,
+						scopeDeclared,
+						allSubprograms,
+						issues,
+						reportedUndeclared
+					);
+				} else if (/^[A-Za-z_]\w*$/.test(trimmed) && allSubprograms.has(trimmed)) {
+					// Valid zero-parameter procedure call without parentheses, e.g. `Cetak`
+				} else if (
+					varNoAssignMatch &&
+					scopeDeclared.has(/^([A-Za-z_]\w*)/.exec(varNoAssignMatch[1])![1]) &&
+					!allSubprograms.has(/^([A-Za-z_]\w*)/.exec(varNoAssignMatch[1])![1])
+				) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: firstCol + varNoAssignMatch[1].length,
+						message: `Operator assignment '<-' belum ditulis setelah variabel '${varNoAssignMatch[1]}'; gunakan '${varNoAssignMatch[1]} <- ...'.`,
+						severity: 'error',
+						code: 'missing-assignment',
+					});
+				} else if (!isFreeTextProse(lineWithLiterals, scopeDeclared)) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: 'Baris instruksi tidak dikenali atau sintaks tidak valid.',
+						severity: 'error',
+						code: 'invalid-statement',
 					});
 				}
 			}
@@ -827,6 +1303,14 @@ export function analyzeTeluDocument(text: string, mode: ValidationMode = 'strict
 
 	for (const unclosed of blockStack) {
 		if (unclosed.strictOnly && mode !== 'strict') {
+			continue;
+		}
+		// While actively typing a unit before its `algoritma` section exists, avoid premature red squiggles
+		if (
+			options.isTypingDraft &&
+			!unclosed.hasAlgoritma &&
+			['program', 'procedure', 'function'].includes(unclosed.keyword)
+		) {
 			continue;
 		}
 		issues.push({
