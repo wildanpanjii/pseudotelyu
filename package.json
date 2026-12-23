@@ -58,6 +58,10 @@
       {
         "command": "teluPseudo.convertToGo",
         "title": "Tel-U Pseudo: Convert to Go"
+      },
+      {
+        "command": "teluPseudo.toggleStudyMode",
+        "title": "Tel-U Pseudo: Toggle Practice / Exam Mode"
       }
     ],
     "configuration": {
@@ -71,6 +75,25 @@
           ],
           "default": "strict",
           "description": "Mode validasi notasi algoritmik Tel-U: 'strict' mewajibkan endprogram & aturan ketat, 'relaxed' lebih fleksibel."
+        },
+        "teluPseudo.lintOnType": {
+          "type": "string",
+          "enum": [
+            "smart",
+            "onSave",
+            "always"
+          ],
+          "default": "smart",
+          "description": "Kapan linter berjalan saat mengetik: 'smart' menunda error penutup blok sampai 'algoritma' ditulis atau berkas disimpan, 'onSave' hanya saat disimpan/dibuka, 'always' setiap perubahan."
+        },
+        "teluPseudo.studyMode": {
+          "type": "string",
+          "enum": [
+            "practice",
+            "exam"
+          ],
+          "default": "practice",
+          "description": "Mode belajar: 'practice' mengaktifkan autocomplete, hover padanan Go, linter, dan Convert to Go; 'exam' menonaktifkan bantuan otomatis untuk latihan mandiri/ujian."
         }
       }
     }

@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { findSyntaxEntry, SyntaxEntry } from '../rules/teluSyntax';
+import { getStudyMode } from './diagnosticsProvider';
 
 const SPECIAL_TOKEN_PATTERNS: readonly RegExp[] = [
 	/\bin\/out\b/gi,
@@ -74,6 +75,10 @@ export class TeluHoverProvider implements vscode.HoverProvider {
 		document: vscode.TextDocument,
 		position: vscode.Position
 	): vscode.Hover | undefined {
+		if (getStudyMode() === 'exam') {
+			return undefined;
+		}
+
 		const resolved = extractTokenAtPosition(document, position);
 		if (!resolved) {
 			return undefined;
