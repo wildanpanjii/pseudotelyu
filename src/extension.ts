@@ -144,18 +144,28 @@ export function activate(context: vscode.ExtensionContext): void {
 		}
 
 		const backup = stateStore.get<{ value: boolean | undefined }>(backupKey);
+		if (target === vscode.ConfigurationTarget.WorkspaceFolder) {
+			const studyInspected = vscode.workspace
+				.getConfiguration('teluPseudo', resource)
+				.inspect<string>('studyMode');
+			const parentMode =
+				studyInspected?.workspaceValue !== undefined
+					? studyInspected.workspaceValue
+					: studyInspected?.globalValue;
+			const parentIsExam = parentMode === 'exam';
+
+			if (parentIsExam) {
+				if (!backup && currentAtTarget === undefined && langConfig.get<boolean>('inlineSuggest.enabled') === false) {
+					await stateStore.update(backupKey, { value: undefined });
+					await langConfig.update('inlineSuggest.enabled', true, target, true);
+				}
+				return;
+			}
+		}
+
 		if (backup) {
 			await langConfig.update('inlineSuggest.enabled', backup.value, target, true);
 			await stateStore.update(backupKey, undefined);
-		} else if (
-			target === vscode.ConfigurationTarget.WorkspaceFolder &&
-			currentAtTarget === undefined &&
-			langConfig.get<boolean>('inlineSuggest.enabled') === false
-		) {
-			// Folder explicitly in Practice while parent Workspace/Global is in Exam:
-			// override inherited `false` at WorkspaceFolder level and remember original `undefined`.
-			await stateStore.update(backupKey, { value: undefined });
-			await langConfig.update('inlineSuggest.enabled', true, target, true);
 		}
 	};
 
