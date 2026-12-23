@@ -65,7 +65,7 @@ export function activate(context: vscode.ExtensionContext): void {
 			return;
 		}
 
-		const studyMode = getStudyMode();
+		const studyMode = getStudyMode(active?.document.uri);
 		if (studyMode === 'exam') {
 			studyModeStatusBar.text = '$(shield) Tel-U: Exam';
 			studyModeStatusBar.tooltip =
@@ -128,9 +128,17 @@ export function activate(context: vscode.ExtensionContext): void {
 	const toggleStudyModeCommand = vscode.commands.registerCommand(
 		'teluPseudo.toggleStudyMode',
 		async () => {
-			const nextMode = getStudyMode() === 'exam' ? 'practice' : 'exam';
-			const config = vscode.workspace.getConfiguration('teluPseudo');
-			await config.update('studyMode', nextMode, vscode.ConfigurationTarget.Global);
+			const activeUri = vscode.window.activeTextEditor?.document.uri;
+			const nextMode = getStudyMode(activeUri) === 'exam' ? 'practice' : 'exam';
+			const config = vscode.workspace.getConfiguration('teluPseudo', activeUri);
+			const inspected = config.inspect<string>('studyMode');
+			const target =
+				inspected?.workspaceFolderValue !== undefined
+					? vscode.ConfigurationTarget.WorkspaceFolder
+					: inspected?.workspaceValue !== undefined
+						? vscode.ConfigurationTarget.Workspace
+						: vscode.ConfigurationTarget.Global;
+			await config.update('studyMode', nextMode, target);
 			vscode.window.showInformationMessage(
 				nextMode === 'exam'
 					? 'Tel-U Pseudocode: Exam Mode aktif (bantuan otomatis dinonaktifkan).'
@@ -142,14 +150,14 @@ export function activate(context: vscode.ExtensionContext): void {
 	const convertToGoCommand = vscode.commands.registerCommand(
 		'teluPseudo.convertToGo',
 		async () => {
-			if (getStudyMode() === 'exam') {
+			const editor = vscode.window.activeTextEditor;
+			if (getStudyMode(editor?.document.uri) === 'exam') {
 				vscode.window.showWarningMessage(
 					'Convert to Go dinonaktifkan pada Exam Mode. Beralih ke Practice Mode terlebih dahulu.'
 				);
 				return;
 			}
 
-			const editor = vscode.window.activeTextEditor;
 			if (!editor || editor.document.languageId !== LANGUAGE_ID) {
 				vscode.window.showWarningMessage(
 					'Buka berkas .alg terlebih dahulu untuk menjalankan Convert to Go.'

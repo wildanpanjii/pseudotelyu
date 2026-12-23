@@ -187,7 +187,7 @@ export class TeluCompletionProvider implements vscode.CompletionItemProvider {
 		document: vscode.TextDocument,
 		position: vscode.Position
 	): vscode.CompletionItem[] {
-		if (getStudyMode() === 'exam') {
+		if (getStudyMode(document.uri) === 'exam') {
 			return [];
 		}
 

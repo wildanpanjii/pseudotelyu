@@ -75,7 +75,7 @@ export class TeluHoverProvider implements vscode.HoverProvider {
 		document: vscode.TextDocument,
 		position: vscode.Position
 	): vscode.Hover | undefined {
-		if (getStudyMode() === 'exam') {
+		if (getStudyMode(document.uri) === 'exam') {
 			return undefined;
 		}
 
