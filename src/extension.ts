@@ -69,14 +69,13 @@ export function activate(context: vscode.ExtensionContext): void {
 		if (studyMode === 'exam') {
 			studyModeStatusBar.text = '$(shield) Tel-U: Exam';
 			studyModeStatusBar.tooltip =
-				'Exam Mode aktif (linter, hover Go, autocomplete & Convert to Go nonaktif). Klik untuk beralih ke Practice Mode.';
-			convertStatusBar.hide();
+				'Exam Mode aktif (linter, hover Go, autocomplete, snippet & inline suggest nonaktif; Convert to Go tetap aktif). Klik untuk beralih ke Practice Mode.';
 		} else {
 			studyModeStatusBar.text = '$(mortar-board) Tel-U: Practice';
 			studyModeStatusBar.tooltip =
 				'Practice Mode aktif (semua bantuan aktif). Klik untuk beralih ke Exam Mode.';
-			convertStatusBar.show();
 		}
+		convertStatusBar.show();
 		studyModeStatusBar.show();
 	};
 
@@ -171,13 +170,6 @@ export function activate(context: vscode.ExtensionContext): void {
 		'teluPseudo.convertToGo',
 		async () => {
 			const editor = vscode.window.activeTextEditor;
-			if (getStudyMode(editor?.document.uri) === 'exam') {
-				vscode.window.showWarningMessage(
-					'Convert to Go dinonaktifkan pada Exam Mode. Beralih ke Practice Mode terlebih dahulu.'
-				);
-				return;
-			}
-
 			if (!editor || editor.document.languageId !== LANGUAGE_ID) {
 				vscode.window.showWarningMessage(
 					'Buka berkas .alg terlebih dahulu untuk menjalankan Convert to Go.'
