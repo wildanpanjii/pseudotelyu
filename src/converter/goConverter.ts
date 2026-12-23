@@ -1734,16 +1734,20 @@ export function convertPseudocodeToGo(source: string): string {
 			trimmed
 		);
 		if (constMatch) {
+			const constTeluType = constMatch[2].trim();
 			if (!inSubprogram) {
-				globalVarTypes.set(constMatch[1], constMatch[2].trim());
+				globalVarTypes.set(constMatch[1], constTeluType);
 			} else {
-				scopeVarTypes.set(constMatch[1], constMatch[2].trim());
+				scopeVarTypes.set(constMatch[1], constTeluType);
 			}
-			const goType = convertTeluTypeToGo(constMatch[2]);
+			const goType = convertTeluTypeToGo(constTeluType);
 			const target = !inSubprogram ? 'package' : 'body';
 			const prefix = target === 'body' ? indent() : '';
+			const constExpr = convertExpressionToGo(
+				promoteNumericExpr(constMatch[3], resolveTypeAlias(constTeluType)).expr
+			);
 			emitLine(
-				`${prefix}const ${sanitizeGoIdent(constMatch[1])} ${goType} = ${convertExpressionToGo(constMatch[3])}`,
+				`${prefix}const ${sanitizeGoIdent(constMatch[1])} ${goType} = ${constExpr}`,
 				target
 			);
 			attachTrailingComment();

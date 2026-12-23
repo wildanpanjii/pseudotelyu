@@ -1165,4 +1165,29 @@ runTest('audit 11e84fb fixes: real division `/` preserves fraction before float6
 	);
 });
 
+runTest('converter: constant real division preserves fractional value while div stays integer', () => {
+	const src = [
+		'constant N : integer = 5',
+		'constant K : real = 5 / 2',
+		'constant HALF_N : real = N / 2',
+		'constant KD : real = 5 div 2',
+		'constant KD_N : real = N div 2',
+		'constant KI : integer = 5 div 2',
+		'',
+		'program UjiConstDiv',
+		'kamus',
+		'algoritma',
+		'    output(K, HALF_N, KD, KD_N, KI)',
+		'endprogram',
+	].join('\n');
+
+	const strictIssues = analyzeTeluDocument(src, 'strict');
+	assert.deepEqual(strictIssues, [], `constant real division must have 0 strict issues, got: ${JSON.stringify(strictIssues)}`);
+
+	const go = convertPseudocodeToGo(src);
+	assert.ok(go.includes('const K float64 = float64(5) / 2'), `constant K : real = 5 / 2 must use float64(5) / 2, got:\n${go}`);
+	assert.ok(go.includes('const HALF_N float64 = float64(N) / 2'), `constant HALF_N : real = N / 2 must use float64(N) / 2, got:\n${go}`);
+	verifyGoProgram('constant real division', go, '2.5 2.5 2 2 2');
+});
+
 console.log('\nAll Tel-U Pseudocode tests passed!');
