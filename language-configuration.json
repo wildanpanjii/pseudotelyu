@@ -42,7 +42,7 @@
       }
     },
     {
-      "beforeText": "^\\s* [^\\s{][^{]*\\}\\s*$",
+      "beforeText": "^\\s* (?!.*//)(?!.*/\\*)(?:[^\\s{\"'/][^{\"']*)?\\}\\s*$",
       "action": {
         "indent": "none",
         "removeText": 1
