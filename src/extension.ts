@@ -115,6 +115,10 @@ export function activate(context: vscode.ExtensionContext): void {
 		explicitTarget?: vscode.ConfigurationTarget
 	): Promise<void> => {
 		const target = explicitTarget ?? resolveStudyModeTarget(resource);
+		const stateStore =
+			target === vscode.ConfigurationTarget.Global
+				? context.globalState
+				: context.workspaceState;
 		const backupKey = getInlineSuggestBackupKey(target, resource);
 		const langConfig = vscode.workspace.getConfiguration('editor', {
 			uri: resource,
@@ -129,9 +133,9 @@ export function activate(context: vscode.ExtensionContext): void {
 					: inspected?.globalLanguageValue;
 
 		if (mode === 'exam') {
-			const existingBackup = context.workspaceState.get<{ value: boolean | undefined }>(backupKey);
+			const existingBackup = stateStore.get<{ value: boolean | undefined }>(backupKey);
 			if (!existingBackup) {
-				await context.workspaceState.update(backupKey, { value: currentAtTarget });
+				await stateStore.update(backupKey, { value: currentAtTarget });
 			}
 			if (currentAtTarget !== false) {
 				await langConfig.update('inlineSuggest.enabled', false, target, true);
@@ -139,10 +143,19 @@ export function activate(context: vscode.ExtensionContext): void {
 			return;
 		}
 
-		const backup = context.workspaceState.get<{ value: boolean | undefined }>(backupKey);
+		const backup = stateStore.get<{ value: boolean | undefined }>(backupKey);
 		if (backup) {
 			await langConfig.update('inlineSuggest.enabled', backup.value, target, true);
-			await context.workspaceState.update(backupKey, undefined);
+			await stateStore.update(backupKey, undefined);
+		} else if (
+			target === vscode.ConfigurationTarget.WorkspaceFolder &&
+			currentAtTarget === undefined &&
+			langConfig.get<boolean>('inlineSuggest.enabled') === false
+		) {
+			// Folder explicitly in Practice while parent Workspace/Global is in Exam:
+			// override inherited `false` at WorkspaceFolder level and remember original `undefined`.
+			await stateStore.update(backupKey, { value: undefined });
+			await langConfig.update('inlineSuggest.enabled', true, target, true);
 		}
 	};
 
