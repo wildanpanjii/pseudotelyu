@@ -79,8 +79,79 @@ export function activate(context: vscode.ExtensionContext): void {
 		studyModeStatusBar.show();
 	};
 
+	const resolveStudyModeTarget = (resource?: vscode.Uri): vscode.ConfigurationTarget => {
+		const config = vscode.workspace.getConfiguration('teluPseudo', resource);
+		const inspected = config.inspect<string>('studyMode');
+		const isMultiRoot = Boolean(vscode.workspace.workspaceFile);
+		if (isMultiRoot && inspected?.workspaceFolderValue !== undefined) {
+			return vscode.ConfigurationTarget.WorkspaceFolder;
+		}
+		if (
+			inspected?.workspaceValue !== undefined ||
+			inspected?.workspaceFolderValue !== undefined
+		) {
+			return vscode.ConfigurationTarget.Workspace;
+		}
+		return vscode.ConfigurationTarget.Global;
+	};
+
+	const getInlineSuggestBackupKey = (
+		target: vscode.ConfigurationTarget,
+		resource?: vscode.Uri
+	): string => {
+		if (target === vscode.ConfigurationTarget.WorkspaceFolder && resource) {
+			const folder = vscode.workspace.getWorkspaceFolder(resource);
+			return `inlineSuggestBackup:folder:${folder?.uri.toString() ?? resource.toString()}`;
+		}
+		if (target === vscode.ConfigurationTarget.Workspace) {
+			return 'inlineSuggestBackup:workspace';
+		}
+		return 'inlineSuggestBackup:global';
+	};
+
+	const syncInlineSuggestForStudyMode = async (
+		mode: 'practice' | 'exam',
+		resource?: vscode.Uri,
+		explicitTarget?: vscode.ConfigurationTarget
+	): Promise<void> => {
+		const target = explicitTarget ?? resolveStudyModeTarget(resource);
+		const backupKey = getInlineSuggestBackupKey(target, resource);
+		const langConfig = vscode.workspace.getConfiguration('editor', {
+			uri: resource,
+			languageId: LANGUAGE_ID,
+		});
+		const inspected = langConfig.inspect<boolean>('inlineSuggest.enabled');
+		const currentAtTarget =
+			target === vscode.ConfigurationTarget.WorkspaceFolder
+				? inspected?.workspaceFolderLanguageValue
+				: target === vscode.ConfigurationTarget.Workspace
+					? inspected?.workspaceLanguageValue
+					: inspected?.globalLanguageValue;
+
+		if (mode === 'exam') {
+			const existingBackup = context.workspaceState.get<{ value: boolean | undefined }>(backupKey);
+			if (!existingBackup) {
+				await context.workspaceState.update(backupKey, { value: currentAtTarget });
+			}
+			if (currentAtTarget !== false) {
+				await langConfig.update('inlineSuggest.enabled', false, target, true);
+			}
+			return;
+		}
+
+		const backup = context.workspaceState.get<{ value: boolean | undefined }>(backupKey);
+		if (backup) {
+			await langConfig.update('inlineSuggest.enabled', backup.value, target, true);
+			await context.workspaceState.update(backupKey, undefined);
+		}
+	};
+
 	refreshAllOpenDocuments();
 	updateStatusBars();
+	{
+		const activeUri = vscode.window.activeTextEditor?.document.uri;
+		void syncInlineSuggestForStudyMode(getStudyMode(activeUri), activeUri);
+	}
 
 	const onOpen = vscode.workspace.onDidOpenTextDocument((doc) => {
 		updateDiagnostics(doc, diagnosticCollection, LANGUAGE_ID, { fromTyping: false });
@@ -111,20 +182,13 @@ export function activate(context: vscode.ExtensionContext): void {
 
 	const onActiveEditor = vscode.window.onDidChangeActiveTextEditor((editor) => {
 		updateStatusBars(editor);
+		if (editor?.document.languageId === LANGUAGE_ID) {
+			void syncInlineSuggestForStudyMode(
+				getStudyMode(editor.document.uri),
+				editor.document.uri
+			);
+		}
 	});
-
-	const syncInlineSuggestForStudyMode = async (
-		mode: 'practice' | 'exam',
-		resource?: vscode.Uri,
-		target: vscode.ConfigurationTarget = vscode.ConfigurationTarget.Global
-	): Promise<void> => {
-		const langConfig = vscode.workspace.getConfiguration('editor', {
-			uri: resource,
-			languageId: LANGUAGE_ID,
-		});
-		const nextValue = mode === 'exam' ? false : undefined;
-		await langConfig.update('inlineSuggest.enabled', nextValue, target, true);
-	};
 
 	const onConfigChange = vscode.workspace.onDidChangeConfiguration((event) => {
 		if (
@@ -147,15 +211,7 @@ export function activate(context: vscode.ExtensionContext): void {
 			const activeUri = vscode.window.activeTextEditor?.document.uri;
 			const nextMode = getStudyMode(activeUri) === 'exam' ? 'practice' : 'exam';
 			const config = vscode.workspace.getConfiguration('teluPseudo', activeUri);
-			const inspected = config.inspect<string>('studyMode');
-			const isMultiRoot = Boolean(vscode.workspace.workspaceFile);
-			const target =
-				isMultiRoot && inspected?.workspaceFolderValue !== undefined
-					? vscode.ConfigurationTarget.WorkspaceFolder
-					: inspected?.workspaceValue !== undefined ||
-						  inspected?.workspaceFolderValue !== undefined
-						? vscode.ConfigurationTarget.Workspace
-						: vscode.ConfigurationTarget.Global;
+			const target = resolveStudyModeTarget(activeUri);
 			await config.update('studyMode', nextMode, target);
 			await syncInlineSuggestForStudyMode(nextMode, activeUri, target);
 			vscode.window.showInformationMessage(
