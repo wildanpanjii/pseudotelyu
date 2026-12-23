@@ -1,4 +1,6 @@
+import * as path from 'path';
 import * as vscode from 'vscode';
+import { loadSnippetDefs, SnippetCompletionDef } from '../rules/snippetLoader';
 import {
 	ALL_SYNTAX_ENTRIES,
 	BASIC_TYPES,
@@ -182,12 +184,62 @@ function extractDocumentSymbols(document: vscode.TextDocument): {
 	return { variables, customTypes };
 }
 
+function createSnippetCompletionItem(
+	def: SnippetCompletionDef,
+	sortPrefix: string
+): vscode.CompletionItem {
+	const item = new vscode.CompletionItem(def.prefix, vscode.CompletionItemKind.Snippet);
+	item.detail = `${def.name} (Tel-U Snippet)`;
+	item.sortText = `${sortPrefix}_${def.prefix}`;
+	item.insertText = new vscode.SnippetString(def.body);
+
+	const md = new vscode.MarkdownString();
+	md.appendMarkdown(`**${def.name}** — ${def.description}\n\n`);
+	md.appendCodeblock(def.body.replace(/\$\d+/g, ''), 'telu-pseudo');
+	item.documentation = md;
+
+	return item;
+}
+
+const TOP_LEVEL_SNIPPET_PREFIXES = new Set<string>([
+	'prog',
+	'program',
+	'struct',
+	'type',
+	'proc',
+	'procedure',
+	'func',
+	'function',
+	'isfs',
+]);
+
 export class TeluCompletionProvider implements vscode.CompletionItemProvider {
+	private readonly snippetDefs: readonly SnippetCompletionDef[];
+
+	constructor(extensionPath?: string) {
+		const rootDir = extensionPath ?? path.resolve(__dirname, '..', '..');
+		const snippetsPath = path.join(rootDir, 'snippets', 'telu-pseudo.json');
+		this.snippetDefs = loadSnippetDefs(snippetsPath);
+	}
+
+	private createSnippetItems(section: 'top' | 'kamus' | 'algoritma'): vscode.CompletionItem[] {
+		return this.snippetDefs.map((def) => {
+			const isTopSnippet = TOP_LEVEL_SNIPPET_PREFIXES.has(def.prefix);
+			let sortPrefix = '1';
+			if (section === 'top' || section === 'kamus') {
+				sortPrefix = isTopSnippet ? '0' : '3';
+			} else {
+				sortPrefix = isTopSnippet ? '3' : '1';
+			}
+			return createSnippetCompletionItem(def, sortPrefix);
+		});
+	}
+
 	public provideCompletionItems(
 		document: vscode.TextDocument,
 		position: vscode.Position
 	): vscode.CompletionItem[] {
-		if (getStudyMode() === 'exam') {
+		if (getStudyMode(document.uri) === 'exam') {
 			return [];
 		}
 
@@ -240,7 +292,10 @@ export class TeluCompletionProvider implements vscode.CompletionItemProvider {
 					['kamus', 'algoritma', 'constant'].includes(e.keyword)
 				),
 			];
-			return topEntries.map((entry) => createCompletionItem(entry, '0'));
+			return [
+				...topEntries.map((entry) => createCompletionItem(entry, '0')),
+				...this.createSnippetItems('top'),
+			];
 		}
 
 		if (section === 'kamus') {
@@ -261,6 +316,7 @@ export class TeluCompletionProvider implements vscode.CompletionItemProvider {
 				typeItem.sortText = `1_${typeName}`;
 				items.push(typeItem);
 			}
+			items.push(...this.createSnippetItems('kamus'));
 			return items;
 		}
 
@@ -295,6 +351,8 @@ export class TeluCompletionProvider implements vscode.CompletionItemProvider {
 			varItem.sortText = `0_${v.name}`;
 			items.push(varItem);
 		}
+
+		items.push(...this.createSnippetItems('algoritma'));
 
 		// Fallback safety: if nothing matched, expose all entries
 		if (items.length === 0) {

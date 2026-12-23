@@ -6,20 +6,20 @@ export { AnalyzeOptions, analyzeTeluDocument, LintIssue, ValidationMode } from '
 export type StudyMode = 'practice' | 'exam';
 export type LintOnTypeMode = 'smart' | 'onSave' | 'always';
 
-export function getValidationMode(): ValidationMode {
-	const config = vscode.workspace.getConfiguration('teluPseudo');
+export function getValidationMode(resource?: vscode.Uri): ValidationMode {
+	const config = vscode.workspace.getConfiguration('teluPseudo', resource);
 	const mode = config.get<string>('mode', 'strict');
 	return mode === 'relaxed' ? 'relaxed' : 'strict';
 }
 
-export function getStudyMode(): StudyMode {
-	const config = vscode.workspace.getConfiguration('teluPseudo');
+export function getStudyMode(resource?: vscode.Uri): StudyMode {
+	const config = vscode.workspace.getConfiguration('teluPseudo', resource);
 	const studyMode = config.get<string>('studyMode', 'practice');
 	return studyMode === 'exam' ? 'exam' : 'practice';
 }
 
-export function getLintOnTypeMode(): LintOnTypeMode {
-	const config = vscode.workspace.getConfiguration('teluPseudo');
+export function getLintOnTypeMode(resource?: vscode.Uri): LintOnTypeMode {
+	const config = vscode.workspace.getConfiguration('teluPseudo', resource);
 	const lintOnType = config.get<string>('lintOnType', 'smart');
 	if (lintOnType === 'onSave' || lintOnType === 'always') {
 		return lintOnType;
@@ -37,21 +37,23 @@ export function updateDiagnostics(
 		return;
 	}
 
-	if (getStudyMode() === 'exam') {
+	if (getStudyMode(document.uri) === 'exam') {
 		collection.delete(document.uri);
 		return;
 	}
 
 	let isTypingDraft = false;
 	if (options.fromTyping) {
-		const lintOnType = getLintOnTypeMode();
+		const lintOnType = getLintOnTypeMode(document.uri);
 		if (lintOnType === 'onSave') {
 			return;
 		}
 		isTypingDraft = lintOnType === 'smart';
 	}
 
-	const issues = analyzeTeluDocument(document.getText(), getValidationMode(), { isTypingDraft });
+	const issues = analyzeTeluDocument(document.getText(), getValidationMode(document.uri), {
+		isTypingDraft,
+	});
 	const diagnostics = issues.map((issue) => {
 		const range = new vscode.Range(
 			issue.line,

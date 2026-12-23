@@ -271,6 +271,664 @@ function collectDeclaredProcedureNames(maskedLines: readonly string[]): Set<stri
 	return names;
 }
 
+/** Pre-scans masked lines for all declared `type <Name>` identifiers (including forward references) */
+function collectDeclaredTypeNames(maskedLines: readonly string[]): Set<string> {
+	const types = new Set<string>(['integer', 'real', 'char', 'string', 'boolean']);
+	for (const line of maskedLines) {
+		const m = /^\s*type\s+([A-Za-z_]\w*)\b/i.exec(line);
+		if (m) {
+			types.add(m[1].toLowerCase());
+		}
+	}
+	return types;
+}
+
+/** Validates a Tel-U type expression (basic type, declared custom type, or `array [...] of <elemType>`) */
+function validateTeluTypeExpr(
+	rawType: string,
+	knownTypes: ReadonlySet<string>
+): { ok: true } | { ok: false; code: 'invalid-struct-field' | 'unknown-type'; message: string } {
+	const t = rawType.trim();
+	if (!t) {
+		return {
+			ok: false,
+			code: 'invalid-struct-field',
+			message: "Tipe data belum dituliskan setelah ':'.",
+		};
+	}
+
+	if (/^array\b/i.test(t)) {
+		const arrMatch = /^array\s*\[\s*([^\]]*)\s*\]\s*of\s*(.*)$/i.exec(t);
+		if (!arrMatch) {
+			return {
+				ok: false,
+				code: 'invalid-struct-field',
+				message: "Format tipe array harus 'array [<batas>] of <tipe>'.",
+			};
+		}
+		if (!arrMatch[1].trim()) {
+			return {
+				ok: false,
+				code: 'invalid-struct-field',
+				message: "Batas indeks array '[...]' tidak boleh kosong.",
+			};
+		}
+		if (!arrMatch[2].trim()) {
+			return {
+				ok: false,
+				code: 'invalid-struct-field',
+				message: "Tipe elemen array setelah 'of' belum dituliskan.",
+			};
+		}
+		return validateTeluTypeExpr(arrMatch[2].trim(), knownTypes);
+	}
+
+	if (!/^[A-Za-z_]\w*$/.test(t)) {
+		return {
+			ok: false,
+			code: 'invalid-struct-field',
+			message: `Tipe data '${t}' tidak valid.`,
+		};
+	}
+
+	if (!knownTypes.has(t.toLowerCase())) {
+		return {
+			ok: false,
+			code: 'unknown-type',
+			message: `Tipe data '${t}' tidak dikenal (gunakan integer, real, char, string, boolean, atau tipe bentukan yang sudah dideklarasikan).`,
+		};
+	}
+
+	return { ok: true };
+}
+
+/**
+ * Validates one or more Tel-U struct field declarations on a single line or inline `< ... >` body:
+ * checks missing `:` / type, invalid field names, duplicate field names, and unknown/typo types.
+ */
+function validateStructFieldText(
+	text: string,
+	lineIdx: number,
+	colOffset: number,
+	structFields: Set<string>,
+	knownTypes: ReadonlySet<string>,
+	issues: LintIssue[]
+): void {
+	const trimmedAll = text.trim();
+	if (!trimmedAll) {
+		return;
+	}
+
+	if (trimmedAll.includes('<')) {
+		issues.push({
+			line: lineIdx,
+			startCol: colOffset,
+			endCol: colOffset + trimmedAll.length,
+			message: "Tanda '<' tidak valid di dalam isi deklarasi struct.",
+			severity: 'error',
+			code: 'invalid-struct-field',
+		});
+		return;
+	}
+
+	// Split by `;` outside `[...]`
+	const semiSegments: { text: string; start: number }[] = [];
+	let cur = '';
+	let segStart = 0;
+	let bracketDepth = 0;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+		} else if (ch === ';' && bracketDepth === 0) {
+			semiSegments.push({ text: cur, start: segStart });
+			cur = '';
+			segStart = i + 1;
+			continue;
+		}
+		cur += ch;
+	}
+	semiSegments.push({ text: cur, start: segStart });
+
+	for (let sIdx = 0; sIdx < semiSegments.length; sIdx++) {
+		const seg = semiSegments[sIdx];
+		if (!seg.text.trim()) {
+			continue;
+		}
+		if (/^\s*,\s*$/.test(seg.text)) {
+			const commaPos = colOffset + seg.start + seg.text.indexOf(',');
+			issues.push({
+				line: lineIdx,
+				startCol: commaPos,
+				endCol: commaPos + 1,
+				message: "Deklarasi field struct tidak valid (koma tanpa field).",
+				severity: 'error',
+				code: 'invalid-struct-field',
+			});
+			continue;
+		}
+		// Strip at most one optional trailing comma at the end of a non-empty line/segment
+		const strippedTrailing = seg.text.replace(/,\s*$/, '');
+
+		// Split comma-separated field groups like `x : real, y : real` (only split `,` AFTER `:` + type token outside `[...]`)
+		const groups: { text: string; start: number }[] = [];
+		let gCur = '';
+		let gStart = seg.start;
+		let sawColon = false;
+		let sawTypeChar = false;
+		let bDepth = 0;
+
+		for (let i = 0; i < strippedTrailing.length; i++) {
+			const ch = strippedTrailing[i];
+			if (ch === '[') {
+				bDepth++;
+			} else if (ch === ']') {
+				bDepth = Math.max(0, bDepth - 1);
+			} else if (ch === ':' && bDepth === 0 && !sawColon) {
+				sawColon = true;
+			} else if (sawColon && bDepth === 0 && !/\s/.test(ch) && ch !== ',') {
+				sawTypeChar = true;
+			} else if (ch === ',' && bDepth === 0 && sawColon && sawTypeChar) {
+				groups.push({ text: gCur, start: gStart });
+				gCur = '';
+				gStart = seg.start + i + 1;
+				sawColon = false;
+				sawTypeChar = false;
+				continue;
+			}
+			gCur += ch;
+		}
+		groups.push({ text: gCur, start: gStart });
+
+		for (const grp of groups) {
+			const leadWs = grp.text.search(/\S/);
+			const gTrim = grp.text.trim();
+			const absStart = colOffset + grp.start + Math.max(0, leadWs);
+			const absEnd = absStart + Math.max(1, gTrim.length);
+
+			if (!gTrim) {
+				issues.push({
+					line: lineIdx,
+					startCol: absStart,
+					endCol: absEnd,
+					message: "Deklarasi field struct kosong atau memiliki koma berlebih.",
+					severity: 'error',
+					code: 'invalid-struct-field',
+				});
+				continue;
+			}
+
+			const colonIdx = gTrim.indexOf(':');
+			if (colonIdx === -1) {
+				issues.push({
+					line: lineIdx,
+					startCol: absStart,
+					endCol: absEnd,
+					message: "Format field struct harus 'nama : tipe' (kurang tanda ':' dan/atau tipe data).",
+					severity: 'error',
+					code: 'invalid-struct-field',
+				});
+				continue;
+			}
+
+			const namesPart = gTrim.slice(0, colonIdx).trim();
+			const typePart = gTrim.slice(colonIdx + 1).trim();
+
+			if (!namesPart) {
+				issues.push({
+					line: lineIdx,
+					startCol: absStart,
+					endCol: absEnd,
+					message: "Nama field struct belum dituliskan sebelum ':'.",
+					severity: 'error',
+					code: 'invalid-struct-field',
+				});
+				continue;
+			}
+
+			const rawNames = namesPart.split(',');
+			let validNames = true;
+			for (const rawName of rawNames) {
+				const fieldName = rawName.trim();
+				if (!fieldName || !/^[A-Za-z_]\w*$/.test(fieldName)) {
+					issues.push({
+						line: lineIdx,
+						startCol: absStart,
+						endCol: absEnd,
+						message: `Nama field struct '${fieldName || rawName}' tidak valid.`,
+						severity: 'error',
+						code: 'invalid-struct-field',
+					});
+					validNames = false;
+					break;
+				}
+				if (structFields.has(fieldName)) {
+					issues.push({
+						line: lineIdx,
+						startCol: absStart,
+						endCol: absEnd,
+						message: `Field '${fieldName}' terduplikasi di dalam deklarasi struct yang sama.`,
+						severity: 'error',
+						code: 'duplicate-struct-field',
+					});
+				} else {
+					structFields.add(fieldName);
+				}
+			}
+
+			if (!validNames) {
+				continue;
+			}
+
+			const typeCheck = validateTeluTypeExpr(typePart, knownTypes);
+			if (!typeCheck.ok) {
+				issues.push({
+					line: lineIdx,
+					startCol: absStart,
+					endCol: absEnd,
+					message: typeCheck.message,
+					severity: 'error',
+					code: typeCheck.code,
+				});
+			}
+		}
+	}
+}
+
+type ExprTokenKind =
+	| 'OPERAND'
+	| 'IDENT'
+	| 'UNARY_KW'
+	| 'BIN_OP'
+	| 'SIGN_OP'
+	| 'LPAREN'
+	| 'RPAREN'
+	| 'LBRACKET'
+	| 'RBRACKET'
+	| 'COMMA'
+	| 'DOT'
+	| 'INVALID_OP';
+
+interface ExprToken {
+	readonly kind: ExprTokenKind;
+	readonly value: string;
+	readonly start: number;
+	readonly end: number;
+}
+
+/**
+ * Validates mathematical/logical expression syntax (consecutive binary operators like `n * * r`,
+ * missing operand before `)` / `]` / `,` like `(n + )` or `(5 div)`, empty `()`, missing operator
+ * between operands, etc.) while keeping unary signs, `not`, scientific notation, and literals valid.
+ */
+function checkExpressionSyntax(
+	exprWithLiterals: string,
+	exprStartCol: number,
+	lineIdx: number,
+	issues: LintIssue[],
+	skipEndTrailingOp = false
+): void {
+	const tokens: ExprToken[] = [];
+	const s = exprWithLiterals;
+	let i = 0;
+
+	while (i < s.length) {
+		const ch = s[i];
+		if (/\s/.test(ch)) {
+			i++;
+			continue;
+		}
+
+		// String / char literals -> single OPERAND token
+		if (ch === '"' || ch === "'") {
+			const quote = ch;
+			const start = i;
+			i++;
+			while (i < s.length) {
+				if (s[i] === '\\' && i + 1 < s.length) {
+					i += 2;
+					continue;
+				}
+				if (s[i] === quote) {
+					i++;
+					break;
+				}
+				i++;
+			}
+			tokens.push({ kind: 'OPERAND', value: s.slice(start, i), start, end: i });
+			continue;
+		}
+
+		// Numeric literals (including valid scientific notation like `1.5e-3`, `1.e2`, `.5e2`)
+		if (/\d/.test(ch) || (ch === '.' && i + 1 < s.length && /\d/.test(s[i + 1]))) {
+			const start = i;
+			if (ch === '.') {
+				i++;
+				while (i < s.length && /\d/.test(s[i])) {
+					i++;
+				}
+			} else {
+				while (i < s.length && /\d/.test(s[i])) {
+					i++;
+				}
+				if (i < s.length && s[i] === '.') {
+					i++;
+					while (i < s.length && /\d/.test(s[i])) {
+						i++;
+					}
+				}
+			}
+			const expMatch = /^[eE][+-]?\d+/.exec(s.slice(i));
+			if (expMatch) {
+				i += expMatch[0].length;
+			}
+			tokens.push({ kind: 'OPERAND', value: s.slice(start, i), start, end: i });
+			continue;
+		}
+
+		// Identifiers & keyword operators
+		if (/[A-Za-z_]/.test(ch)) {
+			const start = i;
+			while (i < s.length && /[A-Za-z0-9_]/.test(s[i])) {
+				i++;
+			}
+			const word = s.slice(start, i);
+			const lower = word.toLowerCase();
+			const afterDot = tokens.length > 0 && tokens[tokens.length - 1].kind === 'DOT';
+			let kind: ExprTokenKind = 'IDENT';
+			if (!afterDot) {
+				if (lower === 'true' || lower === 'false') {
+					kind = 'OPERAND';
+				} else if (lower === 'not') {
+					kind = 'UNARY_KW';
+				} else if (lower === 'div' || lower === 'mod' || lower === 'and' || lower === 'or') {
+					kind = 'BIN_OP';
+				}
+			}
+			tokens.push({ kind, value: word, start, end: i });
+			continue;
+		}
+
+		// Multi-character operators
+		const two = s.slice(i, i + 2);
+		if (two === '++' || two === '--') {
+			tokens.push({ kind: 'INVALID_OP', value: two, start: i, end: i + 2 });
+			i += 2;
+			continue;
+		}
+		if (
+			two === '==' ||
+			two === '!=' ||
+			two === '<>' ||
+			two === '<=' ||
+			two === '>=' ||
+			two === '&&' ||
+			two === '||' ||
+			two === '<<' ||
+			two === '>>'
+		) {
+			tokens.push({ kind: 'BIN_OP', value: two, start: i, end: i + 2 });
+			i += 2;
+			continue;
+		}
+
+		// Single-character tokens
+		if (ch === '+' || ch === '-') {
+			tokens.push({ kind: 'SIGN_OP', value: ch, start: i, end: i + 1 });
+		} else if ('*/%<>=^&|'.includes(ch)) {
+			tokens.push({ kind: 'BIN_OP', value: ch, start: i, end: i + 1 });
+		} else if (ch === '(') {
+			tokens.push({ kind: 'LPAREN', value: ch, start: i, end: i + 1 });
+		} else if (ch === ')') {
+			tokens.push({ kind: 'RPAREN', value: ch, start: i, end: i + 1 });
+		} else if (ch === '[') {
+			tokens.push({ kind: 'LBRACKET', value: ch, start: i, end: i + 1 });
+		} else if (ch === ']') {
+			tokens.push({ kind: 'RBRACKET', value: ch, start: i, end: i + 1 });
+		} else if (ch === ',') {
+			tokens.push({ kind: 'COMMA', value: ch, start: i, end: i + 1 });
+		} else if (ch === '.') {
+			tokens.push({ kind: 'DOT', value: ch, start: i, end: i + 1 });
+		} else {
+			tokens.push({ kind: 'INVALID_OP', value: ch, start: i, end: i + 1 });
+		}
+		i++;
+	}
+
+	if (tokens.length === 0) {
+		return;
+	}
+
+	let expect: 'operand' | 'operator' = 'operand';
+	let expectDotIdent = false;
+	let prevKind: ExprTokenKind | null = null;
+	const groupStack: ('call' | 'paren' | 'bracket')[] = [];
+
+	for (const tok of tokens) {
+		if (tok.kind === 'INVALID_OP') {
+			issues.push({
+				line: lineIdx,
+				startCol: exprStartCol + tok.start,
+				endCol: exprStartCol + tok.end,
+				message: `Operator atau simbol '${tok.value}' tidak valid dalam ekspresi.`,
+				severity: 'error',
+				code: 'invalid-expression',
+			});
+			return;
+		}
+
+		if (expectDotIdent) {
+			if (tok.kind === 'IDENT') {
+				expectDotIdent = false;
+				expect = 'operator';
+				prevKind = 'IDENT';
+				continue;
+			}
+			issues.push({
+				line: lineIdx,
+				startCol: exprStartCol + tok.start,
+				endCol: exprStartCol + tok.end,
+				message: "Nama field yang valid harus mengikuti tanda '.'.",
+				severity: 'error',
+				code: 'invalid-expression',
+			});
+			return;
+		}
+
+		if (expect === 'operand') {
+			if (tok.kind === 'OPERAND' || tok.kind === 'IDENT') {
+				expect = 'operator';
+			} else if (tok.kind === 'SIGN_OP' || tok.kind === 'UNARY_KW') {
+				// Unary prefix `+`, `-`, `not`
+				expect = 'operand';
+			} else if (tok.kind === 'LPAREN') {
+				groupStack.push('paren');
+				expect = 'operand';
+			} else if (tok.kind === 'RPAREN') {
+				if (
+					groupStack.length > 0 &&
+					groupStack[groupStack.length - 1] === 'call' &&
+					prevKind === 'LPAREN'
+				) {
+					groupStack.pop();
+					expect = 'operator';
+				} else if (groupStack.length === 0) {
+					return; // unmatched `)` already reported by checkLineDelimiters
+				} else {
+					issues.push({
+						line: lineIdx,
+						startCol: exprStartCol + tok.start,
+						endCol: exprStartCol + tok.end,
+						message:
+							prevKind === 'LPAREN'
+								? "Tanda kurung '()' tidak boleh kosong dalam ekspresi."
+								: "Ekspresi tidak lengkap sebelum tanda ')' (operand hilang setelah operator atau koma).",
+						severity: 'error',
+						code: 'invalid-expression',
+					});
+					return;
+				}
+			} else if (tok.kind === 'RBRACKET') {
+				if (
+					groupStack.length > 0 &&
+					groupStack[groupStack.length - 1] === 'bracket' &&
+					prevKind === 'LBRACKET'
+				) {
+					// Empty `[]` already reported by checkLineDelimiters as `empty-subscript`
+					groupStack.pop();
+					expect = 'operator';
+				} else if (groupStack.length === 0) {
+					return; // unmatched `]` already reported by checkLineDelimiters
+				} else {
+					issues.push({
+						line: lineIdx,
+						startCol: exprStartCol + tok.start,
+						endCol: exprStartCol + tok.end,
+						message: "Indeks array tidak lengkap sebelum tanda ']'.",
+						severity: 'error',
+						code: 'invalid-expression',
+					});
+					return;
+				}
+			} else if (tok.kind === 'BIN_OP') {
+				issues.push({
+					line: lineIdx,
+					startCol: exprStartCol + tok.start,
+					endCol: exprStartCol + tok.end,
+					message: `Operator '${tok.value}' tidak memiliki operand di sebelah kirinya (operator beruntun atau di awal ekspresi).`,
+					severity: 'error',
+					code: 'invalid-expression',
+				});
+				return;
+			} else if (tok.kind === 'COMMA') {
+				issues.push({
+					line: lineIdx,
+					startCol: exprStartCol + tok.start,
+					endCol: exprStartCol + tok.end,
+					message: "Operand hilang sebelum tanda ','.",
+					severity: 'error',
+					code: 'invalid-expression',
+				});
+				return;
+			} else if (tok.kind === 'LBRACKET') {
+				issues.push({
+					line: lineIdx,
+					startCol: exprStartCol + tok.start,
+					endCol: exprStartCol + tok.end,
+					message: "Tanda '[' tidak boleh muncul tanpa nama array di depannya.",
+					severity: 'error',
+					code: 'invalid-expression',
+				});
+				return;
+			} else if (tok.kind === 'DOT') {
+				issues.push({
+					line: lineIdx,
+					startCol: exprStartCol + tok.start,
+					endCol: exprStartCol + tok.end,
+					message: "Tanda '.' tidak memiliki variabel atau angka di sebelah kirinya.",
+					severity: 'error',
+					code: 'invalid-expression',
+				});
+				return;
+			}
+		} else {
+			// expect === 'operator'
+			if (tok.kind === 'BIN_OP' || tok.kind === 'SIGN_OP') {
+				expect = 'operand';
+			} else if (tok.kind === 'LPAREN') {
+				if (prevKind === 'IDENT') {
+					groupStack.push('call');
+					expect = 'operand';
+				} else {
+					issues.push({
+						line: lineIdx,
+						startCol: exprStartCol + tok.start,
+						endCol: exprStartCol + tok.end,
+						message: "Operator hilang sebelum tanda '('.",
+						severity: 'error',
+						code: 'invalid-expression',
+					});
+					return;
+				}
+			} else if (tok.kind === 'LBRACKET') {
+				groupStack.push('bracket');
+				expect = 'operand';
+			} else if (tok.kind === 'DOT') {
+				expectDotIdent = true;
+			} else if (tok.kind === 'RPAREN') {
+				if (
+					groupStack.length > 0 &&
+					(groupStack[groupStack.length - 1] === 'paren' ||
+						groupStack[groupStack.length - 1] === 'call')
+				) {
+					groupStack.pop();
+				}
+				expect = 'operator';
+			} else if (tok.kind === 'RBRACKET') {
+				if (groupStack.length > 0 && groupStack[groupStack.length - 1] === 'bracket') {
+					groupStack.pop();
+				}
+				expect = 'operator';
+			} else if (tok.kind === 'COMMA') {
+				if (groupStack.length === 0 || groupStack[groupStack.length - 1] === 'paren') {
+					issues.push({
+						line: lineIdx,
+						startCol: exprStartCol + tok.start,
+						endCol: exprStartCol + tok.end,
+						message: "Tanda ',' tidak valid di luar pemanggilan fungsi atau indeks array.",
+						severity: 'error',
+						code: 'invalid-expression',
+					});
+					return;
+				}
+				expect = 'operand';
+			} else {
+				issues.push({
+					line: lineIdx,
+					startCol: exprStartCol + tok.start,
+					endCol: exprStartCol + tok.end,
+					message: `Operator hilang sebelum '${tok.value}'.`,
+					severity: 'error',
+					code: 'invalid-expression',
+				});
+				return;
+			}
+		}
+		prevKind = tok.kind;
+	}
+
+	const lastTok = tokens[tokens.length - 1];
+	if (expectDotIdent) {
+		issues.push({
+			line: lineIdx,
+			startCol: exprStartCol + lastTok.start,
+			endCol: exprStartCol + lastTok.end,
+			message: "Nama field belum dituliskan setelah tanda '.'.",
+			severity: 'error',
+			code: 'invalid-expression',
+		});
+		return;
+	}
+
+	if (
+		expect === 'operand' &&
+		prevKind !== 'LPAREN' &&
+		prevKind !== 'LBRACKET' &&
+		!(skipEndTrailingOp && hasTrailingOperator(exprWithLiterals))
+	) {
+		issues.push({
+			line: lineIdx,
+			startCol: exprStartCol + lastTok.start,
+			endCol: exprStartCol + lastTok.end,
+			message: 'Ekspresi tidak lengkap di akhir bagian ini.',
+			severity: 'error',
+			code: 'invalid-expression',
+		});
+	}
+}
+
 /** Pre-scans masked lines for all declared procedure & function names (including forward declarations) */
 function collectAllSubprogramNames(maskedLines: readonly string[]): Set<string> {
 	const names = new Set<string>();
@@ -669,7 +1327,7 @@ export function analyzeTeluDocument(
 	const blockStack: OpenBlock[] = [];
 
 	const globalDeclared = new Set<string>();
-	const knownTypes = new Set<string>(['integer', 'real', 'char', 'string', 'boolean']);
+	const knownTypes = collectDeclaredTypeNames(maskedLines);
 	const declaredProcedures = collectDeclaredProcedureNames(maskedLines);
 	const allSubprograms = collectAllSubprogramNames(maskedLines);
 	let scopeDeclared = new Set<string>();
@@ -678,7 +1336,7 @@ export function analyzeTeluDocument(
 	let sawKamusInProgram = false;
 	let sawAlgoritmaInUnit = false;
 	let reportedMissingAlgoritma = false;
-	let inStructType = false;
+	let activeStruct: { name: string; line: number; col: number; fields: Set<string> } | null = null;
 
 	for (let lineIdx = 0; lineIdx < maskedLines.length; lineIdx++) {
 		const rawLine = maskedLines[lineIdx];
@@ -690,11 +1348,62 @@ export function analyzeTeluDocument(
 		const firstCol = rawLine.search(/\S/);
 		const lower = trimmed.toLowerCase();
 
-		if (inStructType) {
-			if (trimmed.includes('>')) {
-				inStructType = false;
+		if (activeStruct) {
+			const escapesStruct =
+				/^(?:program|procedure|function)\s+[A-Za-z_]\w*(?:\s*\(|$)/i.test(trimmed) ||
+				/^(?:kamus|algoritma|endprogram|endprocedure|endfunction)\b(?!\s*:)/i.test(trimmed) ||
+				/^type\s+[A-Za-z_]\w*(?:\s*[:<]|$)/i.test(trimmed) ||
+				/^(?:constant|const)\s+[A-Za-z_]\w*\s*:/i.test(trimmed);
+
+			if (escapesStruct) {
+				issues.push({
+					line: activeStruct.line,
+					startCol: activeStruct.col,
+					endCol: activeStruct.col + 'type'.length,
+					message: `Deklarasi struct '${activeStruct.name}' belum ditutup dengan '>'.`,
+					severity: 'error',
+					code: 'unclosed-struct',
+				});
+				activeStruct = null;
+			} else {
+				checkLineDelimiters(rawLine, lineIdx, issues);
+				const closeIdx = trimmed.indexOf('>');
+				if (closeIdx !== -1) {
+					const beforeClose = trimmed.slice(0, closeIdx).trim();
+					const afterClose = trimmed.slice(closeIdx + 1).trim();
+					if (beforeClose) {
+						validateStructFieldText(
+							beforeClose,
+							lineIdx,
+							firstCol,
+							activeStruct.fields,
+							knownTypes,
+							issues
+						);
+					}
+					if (afterClose) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol + closeIdx + 1,
+							endCol: rawLine.length,
+							message: "Teks tidak terduga setelah penutup struct '>'.",
+							severity: 'error',
+							code: 'invalid-struct-field',
+						});
+					}
+					activeStruct = null;
+					continue;
+				}
+				validateStructFieldText(
+					trimmed,
+					lineIdx,
+					firstCol,
+					activeStruct.fields,
+					knownTypes,
+					issues
+				);
+				continue;
 			}
-			continue;
 		}
 
 		// Handle multi-line `procedure`/`function` headers before single-line delimiter validation
@@ -706,12 +1415,92 @@ export function analyzeTeluDocument(
 			checkLineDelimiters(rawLine, lineIdx, issues);
 		}
 
-		const typeDeclMatch = /^type\s+([A-Za-z_]\w*)/i.exec(trimmed);
-		if (typeDeclMatch) {
-			knownTypes.add(typeDeclMatch[1].toLowerCase());
-			if (trimmed.includes('<') && !trimmed.includes('>')) {
-				inStructType = true;
+		if (currentSection !== 'algoritma' && (trimmed === '>' || /^>\s*/.test(trimmed))) {
+			issues.push({
+				line: lineIdx,
+				startCol: firstCol,
+				endCol: firstCol + 1,
+				message: "Penutup struct '>' tidak memiliki pembuka '<' yang sesuai.",
+				severity: 'error',
+				code: 'unexpected-struct-close',
+			});
+			continue;
+		}
+
+		if (/^type\b/i.test(trimmed)) {
+			const structStartMatch = /^type\s+([A-Za-z_]\w*)\s*:?\s*<\s*(.*)$/i.exec(trimmed);
+			if (structStartMatch) {
+				const structName = structStartMatch[1];
+				knownTypes.add(structName.toLowerCase());
+				const rest = structStartMatch[2];
+				const restCol = firstCol + (trimmed.length - rest.length);
+				const fields = new Set<string>();
+				const closeIdx = rest.indexOf('>');
+				if (closeIdx !== -1) {
+					const inside = rest.slice(0, closeIdx).trim();
+					const afterClose = rest.slice(closeIdx + 1).trim();
+					if (inside) {
+						validateStructFieldText(inside, lineIdx, restCol, fields, knownTypes, issues);
+					}
+					if (afterClose) {
+						issues.push({
+							line: lineIdx,
+							startCol: restCol + closeIdx + 1,
+							endCol: rawLine.length,
+							message: "Teks tidak terduga setelah penutup struct '>'.",
+							severity: 'error',
+							code: 'invalid-type-declaration',
+						});
+					}
+				} else {
+					activeStruct = { name: structName, line: lineIdx, col: firstCol, fields };
+					if (rest.trim()) {
+						validateStructFieldText(rest, lineIdx, restCol, fields, knownTypes, issues);
+					}
+				}
+				continue;
 			}
+
+			const typeAliasMatch = /^type\s+([A-Za-z_]\w*)\s*:\s*(.+)$/i.exec(trimmed);
+			if (typeAliasMatch) {
+				const aliasName = typeAliasMatch[1];
+				const targetType = typeAliasMatch[2].trim();
+				knownTypes.add(aliasName.toLowerCase());
+				if (targetType.includes('>')) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: "Deklarasi struct tidak memiliki pembuka '<' sebelum '>'.",
+						severity: 'error',
+						code: 'invalid-type-declaration',
+					});
+				} else {
+					const typeCheck = validateTeluTypeExpr(targetType, knownTypes);
+					if (!typeCheck.ok) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: rawLine.length,
+							message: typeCheck.message,
+							severity: 'error',
+							code: typeCheck.code === 'unknown-type' ? 'unknown-type' : 'invalid-type-declaration',
+						});
+					}
+				}
+				continue;
+			}
+
+			issues.push({
+				line: lineIdx,
+				startCol: firstCol,
+				endCol: rawLine.length,
+				message: trimmed.includes('>')
+					? "Deklarasi struct tidak memiliki pembuka '<' sebelum '>'."
+					: "Deklarasi 'type' tidak lengkap; gunakan 'type <Nama> < ... >' untuk struct atau 'type <Nama> : <tipe>' untuk alias/array.",
+				severity: 'error',
+				code: 'invalid-type-declaration',
+			});
 			continue;
 		}
 
@@ -732,6 +1521,13 @@ export function analyzeTeluDocument(
 					allSubprograms,
 					issues,
 					new Set<string>()
+				);
+				checkExpressionSyntax(
+					commentStrippedLines[lineIdx].slice(eqIdx + 1),
+					eqIdx + 1,
+					lineIdx,
+					issues,
+					false
 				);
 			}
 			continue;
@@ -949,9 +1745,12 @@ export function analyzeTeluDocument(
 					code: 'missing-then',
 				});
 			} else if (isElseIf) {
-				const headerWithLiterals = commentStrippedLines[lineIdx].trim();
-				const condMatch = /^(?:else\s+if|elseif)\b(.*?)\bthen\b/i.exec(headerWithLiterals);
-				if (condMatch && !condMatch[1].trim()) {
+				const kwEndCol = firstCol + (elseIfMatch ? elseIfMatch[0].length : 0);
+				const thenRel = /\bthen\b/i.exec(rawLine.slice(kwEndCol));
+				const condText = thenRel
+					? commentStrippedLines[lineIdx].slice(kwEndCol, kwEndCol + thenRel.index)
+					: '';
+				if (thenRel && !condText.trim()) {
 					issues.push({
 						line: lineIdx,
 						startCol: firstCol,
@@ -960,7 +1759,7 @@ export function analyzeTeluDocument(
 						severity: 'error',
 						code: 'missing-condition',
 					});
-				} else if (condMatch && hasTrailingOperator(condMatch[1])) {
+				} else if (thenRel && hasTrailingOperator(condText)) {
 					issues.push({
 						line: lineIdx,
 						startCol: firstCol,
@@ -969,6 +1768,8 @@ export function analyzeTeluDocument(
 						severity: 'error',
 						code: 'trailing-operator',
 					});
+				} else if (thenRel) {
+					checkExpressionSyntax(condText, kwEndCol, lineIdx, issues, true);
 				}
 				if (/\bthen\s+\S/i.test(trimmed)) {
 					issues.push({
@@ -1006,9 +1807,12 @@ export function analyzeTeluDocument(
 					code: 'missing-then',
 				});
 			} else if (kw === 'if') {
-				const headerWithLiterals = commentStrippedLines[lineIdx].trim();
-				const condMatch = /^if\b(.*?)\bthen\b/i.exec(headerWithLiterals);
-				if (condMatch && !condMatch[1].trim()) {
+				const kwEndCol = firstCol + 'if'.length;
+				const thenRel = /\bthen\b/i.exec(rawLine.slice(kwEndCol));
+				const condText = thenRel
+					? commentStrippedLines[lineIdx].slice(kwEndCol, kwEndCol + thenRel.index)
+					: '';
+				if (thenRel && !condText.trim()) {
 					issues.push({
 						line: lineIdx,
 						startCol: firstCol,
@@ -1017,7 +1821,7 @@ export function analyzeTeluDocument(
 						severity: 'error',
 						code: 'missing-condition',
 					});
-				} else if (condMatch && hasTrailingOperator(condMatch[1])) {
+				} else if (thenRel && hasTrailingOperator(condText)) {
 					issues.push({
 						line: lineIdx,
 						startCol: firstCol,
@@ -1026,6 +1830,8 @@ export function analyzeTeluDocument(
 						severity: 'error',
 						code: 'trailing-operator',
 					});
+				} else if (thenRel) {
+					checkExpressionSyntax(condText, kwEndCol, lineIdx, issues, true);
 				}
 				if (/\bthen\s+\S/i.test(trimmed)) {
 					issues.push({
@@ -1050,8 +1856,12 @@ export function analyzeTeluDocument(
 			} else if (kw === 'while' || kw === 'for') {
 				const headerWithLiterals = commentStrippedLines[lineIdx].trim();
 				if (kw === 'while') {
-					const condMatch = /^while\b(.*?)\bdo\b/i.exec(headerWithLiterals);
-					if (condMatch && !condMatch[1].trim()) {
+					const kwEndCol = firstCol + 'while'.length;
+					const doRel = /\bdo\b/i.exec(rawLine.slice(kwEndCol));
+					const condText = doRel
+						? commentStrippedLines[lineIdx].slice(kwEndCol, kwEndCol + doRel.index)
+						: '';
+					if (doRel && !condText.trim()) {
 						issues.push({
 							line: lineIdx,
 							startCol: firstCol,
@@ -1060,7 +1870,7 @@ export function analyzeTeluDocument(
 							severity: 'error',
 							code: 'missing-condition',
 						});
-					} else if (condMatch && hasTrailingOperator(condMatch[1])) {
+					} else if (doRel && hasTrailingOperator(condText)) {
 						issues.push({
 							line: lineIdx,
 							startCol: firstCol,
@@ -1069,20 +1879,31 @@ export function analyzeTeluDocument(
 							severity: 'error',
 							code: 'trailing-operator',
 						});
+					} else if (doRel) {
+						checkExpressionSyntax(condText, kwEndCol, lineIdx, issues, true);
 					}
-				} else if (
-					!/^for\s+[A-Za-z_]\w*\s*(?:<-|←|=)\s*\S.+\bto\b\s+\S.+\bdo\b/i.test(
+				} else {
+					const forParts = /^for\s+[A-Za-z_]\w*\s*(?:<-|←|=)\s*(\S.*?)\s+\bto\b\s+(\S.*?)\s+\bdo\b/i.exec(
 						headerWithLiterals
-					)
-				) {
-					issues.push({
-						line: lineIdx,
-						startCol: firstCol,
-						endCol: rawLine.length,
-						message: "Format perulangan 'for' harus 'for <var> <- <awal> to <akhir> do'.",
-						severity: 'error',
-						code: 'invalid-for-header',
-					});
+					);
+					if (!forParts) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: rawLine.length,
+							message: "Format perulangan 'for' harus 'for <var> <- <awal> to <akhir> do'.",
+							severity: 'error',
+							code: 'invalid-for-header',
+						});
+					} else {
+						const startIdx = commentStrippedLines[lineIdx].indexOf(forParts[1], firstCol);
+						const endIdx = commentStrippedLines[lineIdx].indexOf(
+							forParts[2],
+							Math.max(firstCol, startIdx + forParts[1].length)
+						);
+						checkExpressionSyntax(forParts[1], Math.max(firstCol, startIdx), lineIdx, issues, false);
+						checkExpressionSyntax(forParts[2], Math.max(firstCol, endIdx), lineIdx, issues, false);
+					}
 				}
 				if (/\bdo\s+\S/i.test(trimmed)) {
 					issues.push({
@@ -1203,10 +2024,11 @@ export function analyzeTeluDocument(
 			const reportedUndeclared = new Set<string>();
 			let flaggedAssignEq = false;
 
-			// `until` without condition
+			// `until` without condition (or invalid condition expression)
 			if (/^until\b/i.test(trimmed)) {
-				const untilRest = lineWithLiterals.replace(/^until\b/i, '').trim();
-				if (!untilRest) {
+				const untilEndCol = firstCol + 'until'.length;
+				const untilRest = commentStrippedLines[lineIdx].slice(untilEndCol);
+				if (!untilRest.trim()) {
 					issues.push({
 						line: lineIdx,
 						startCol: firstCol,
@@ -1215,6 +2037,8 @@ export function analyzeTeluDocument(
 						severity: 'error',
 						code: 'missing-condition',
 					});
+				} else {
+					checkExpressionSyntax(untilRest, untilEndCol, lineIdx, issues, true);
 				}
 			}
 
@@ -1295,7 +2119,7 @@ export function analyzeTeluDocument(
 							code: 'undeclared-variable',
 						});
 					}
-					// Check any index expressions inside LHS like `T[k] <- 1`
+					// Check any index expressions inside LHS like `T[k] <- 1` or `T[i + ] <- 1`
 					const bracketIdx = rawLine.indexOf('[', firstCol);
 					if (bracketIdx !== -1 && bracketIdx < arrowIdx) {
 						checkExpressionIdentifiers(
@@ -1306,6 +2130,13 @@ export function analyzeTeluDocument(
 							allSubprograms,
 							issues,
 							reportedUndeclared
+						);
+						checkExpressionSyntax(
+							commentStrippedLines[lineIdx].slice(firstCol, arrowIdx),
+							firstCol,
+							lineIdx,
+							issues,
+							false
 						);
 					}
 				}
@@ -1328,6 +2159,13 @@ export function analyzeTeluDocument(
 						allSubprograms,
 						issues,
 						reportedUndeclared
+					);
+					checkExpressionSyntax(
+						commentStrippedLines[lineIdx].slice(arrowIdx + arrowLen),
+						arrowIdx + arrowLen,
+						lineIdx,
+						issues,
+						true
 					);
 				}
 			} else if (/(?:->|→)/.test(trimmed)) {
@@ -1369,6 +2207,11 @@ export function analyzeTeluDocument(
 					issues,
 					reportedUndeclared
 				);
+				const retEndCol = firstCol + 'return'.length;
+				const retExpr = commentStrippedLines[lineIdx].slice(retEndCol);
+				if (retExpr.trim()) {
+					checkExpressionSyntax(retExpr, retEndCol, lineIdx, issues, true);
+				}
 			} else if (/^(?:input|output|read|write|print|scan)\s*\(/i.test(trimmed)) {
 				checkExpressionIdentifiers(
 					rawLine,
@@ -1378,6 +2221,13 @@ export function analyzeTeluDocument(
 					allSubprograms,
 					issues,
 					reportedUndeclared
+				);
+				checkExpressionSyntax(
+					commentStrippedLines[lineIdx].slice(firstCol),
+					firstCol,
+					lineIdx,
+					issues,
+					true
 				);
 			} else {
 				const spacedParenMatch =
@@ -1399,6 +2249,13 @@ export function analyzeTeluDocument(
 							allSubprograms,
 							issues,
 							reportedUndeclared
+						);
+						checkExpressionSyntax(
+							commentStrippedLines[lineIdx].slice(firstCol),
+							firstCol,
+							lineIdx,
+							issues,
+							true
 						);
 					} else {
 						issues.push({
@@ -1423,6 +2280,13 @@ export function analyzeTeluDocument(
 						allSubprograms,
 						issues,
 						reportedUndeclared
+					);
+					checkExpressionSyntax(
+						commentStrippedLines[lineIdx].slice(firstCol),
+						firstCol,
+						lineIdx,
+						issues,
+						true
 					);
 				} else if (/^[A-Za-z_]\w*$/.test(trimmed) && allSubprograms.has(trimmed)) {
 					// Valid zero-parameter procedure call without parentheses, e.g. `Cetak`
@@ -1451,6 +2315,17 @@ export function analyzeTeluDocument(
 				}
 			}
 		}
+	}
+
+	if (activeStruct) {
+		issues.push({
+			line: activeStruct.line,
+			startCol: activeStruct.col,
+			endCol: activeStruct.col + 'type'.length,
+			message: `Deklarasi struct '${activeStruct.name}' belum ditutup dengan '>'.`,
+			severity: 'error',
+			code: 'unclosed-struct',
+		});
 	}
 
 	for (const unclosed of blockStack) {

@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { convertPseudocodeToGo, convertTeluTypeToGo } from '../converter/goConverter';
 import { analyzeTeluDocument } from '../providers/diagnosticsAnalyzer';
+import { loadSnippetDefs } from '../rules/snippetLoader';
 import {
 	ALL_SYNTAX_ENTRIES,
 	findSyntaxEntry,
@@ -1188,6 +1189,268 @@ runTest('converter: constant real division preserves fractional value while div 
 	assert.ok(go.includes('const K float64 = float64(5) / 2'), `constant K : real = 5 / 2 must use float64(5) / 2, got:\n${go}`);
 	assert.ok(go.includes('const HALF_N float64 = float64(N) / 2'), `constant HALF_N : real = N / 2 must use float64(N) / 2, got:\n${go}`);
 	verifyGoProgram('constant real division', go, '2.5 2.5 2 2 2');
+});
+
+runTest('diagnostics: validates struct declarations (missing colon/type, duplicate field, unknown type, missing < or >)', () => {
+	// Valid structs: multiline with commas, inline with semicolons/commas, forward-referenced type, nested array, comments
+	const validStructs = [
+		'type Tim <',
+		'    { anggota tim }',
+		'    ketua : Anggota, // forward ref',
+		'    skor : array [1..3, 1..3] of integer,',
+		'>',
+		'type Anggota <',
+		'    nama, nim : string',
+		'    ipk : real',
+		'>',
+		'type Titik < x : real, y : real >',
+		'type Ringkas < a : integer; b : boolean >',
+		'type tabAnggota : array [0..9] of Anggota',
+		'',
+		'program UjiStructValid',
+		'kamus',
+		'    t : Tim',
+		'    p : Titik',
+		'    r : Ringkas',
+		'algoritma',
+		'    t.ketua.nama <- "Ani"',
+		'    p.x <- 1.5',
+		'    r.b <- true',
+		'    output(t.ketua.nama, p.x, r.b)',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(
+		analyzeTeluDocument(validStructs, 'strict'),
+		[],
+		'Valid structs (commas, inline, forward refs, arrays, comments) must have 0 strict issues'
+	);
+
+	// 1. Missing colon or missing type
+	const missingColon = ['type Mhs <', '    nama string', '>'].join('\n');
+	assert.ok(
+		analyzeTeluDocument(missingColon, 'strict').some((i) => i.code === 'invalid-struct-field'),
+		'Struct field without colon must be flagged'
+	);
+
+	const missingType = ['type Mhs <', '    nama :', '>'].join('\n');
+	assert.ok(
+		analyzeTeluDocument(missingType, 'strict').some((i) => i.code === 'invalid-struct-field'),
+		'Struct field without type after colon must be flagged'
+	);
+
+	const missingName = ['type Mhs <', '    : string', '>'].join('\n');
+	assert.ok(
+		analyzeTeluDocument(missingName, 'strict').some((i) => i.code === 'invalid-struct-field'),
+		'Struct field without name before colon must be flagged'
+	);
+
+	const wrongEqSep = ['type Mhs <', '    nama = string', '>'].join('\n');
+	assert.ok(
+		analyzeTeluDocument(wrongEqSep, 'strict').some((i) => i.code === 'invalid-struct-field'),
+		'Struct field with = instead of : must be flagged'
+	);
+
+	// 2. Duplicate fields (across lines, same line, inline)
+	const dupMulti = ['type Mhs <', '    nama : string', '    nama : integer', '>'].join('\n');
+	assert.ok(
+		analyzeTeluDocument(dupMulti, 'strict').some((i) => i.code === 'duplicate-struct-field'),
+		'Duplicate struct field across lines must be flagged'
+	);
+
+	const dupSameLine = ['type Mhs <', '    nama, nama : string', '>'].join('\n');
+	assert.ok(
+		analyzeTeluDocument(dupSameLine, 'strict').some((i) => i.code === 'duplicate-struct-field'),
+		'Duplicate struct field on same line must be flagged'
+	);
+
+	const dupInline = 'type Mhs < x : real; x : integer >';
+	assert.ok(
+		analyzeTeluDocument(dupInline, 'strict').some((i) => i.code === 'duplicate-struct-field'),
+		'Duplicate struct field inline must be flagged'
+	);
+
+	// 3. Typo / unknown data types (in field, array element, type alias)
+	const typoType = ['type Mhs <', '    umur : integr', '>'].join('\n');
+	assert.ok(
+		analyzeTeluDocument(typoType, 'strict').some((i) => i.code === 'unknown-type'),
+		'Typo type in struct field must be flagged as unknown-type'
+	);
+
+	const typoArrayElem = ['type Mhs <', '    nilai : array [1..5] of flaot', '>'].join('\n');
+	assert.ok(
+		analyzeTeluDocument(typoArrayElem, 'strict').some((i) => i.code === 'unknown-type'),
+		'Typo element type in struct array field must be flagged as unknown-type'
+	);
+
+	const typoAlias = 'type tabSalah : array [0..9] of strng';
+	assert.ok(
+		analyzeTeluDocument(typoAlias, 'strict').some((i) => i.code === 'unknown-type'),
+		'Typo element type in type alias must be flagged as unknown-type'
+	);
+
+	// 4. Missing opening `<` or missing closing `>`
+	const missingOpen = ['type Mhs', '    nama : string', '>'].join('\n');
+	const missingOpenCodes = new Set(analyzeTeluDocument(missingOpen, 'strict').map((i) => i.code));
+	assert.ok(
+		missingOpenCodes.has('invalid-type-declaration') && missingOpenCodes.has('unexpected-struct-close'),
+		`Missing '<' must flag invalid-type-declaration & unexpected-struct-close, got: ${[...missingOpenCodes]}`
+	);
+
+	const missingOpenInline = 'type Mhs nama : string >';
+	assert.ok(
+		analyzeTeluDocument(missingOpenInline, 'strict').some((i) => i.code === 'invalid-type-declaration'),
+		'Inline struct missing < must flag invalid-type-declaration'
+	);
+
+	const missingCloseEof = ['type Mhs <', '    nama : string'].join('\n');
+	assert.ok(
+		analyzeTeluDocument(missingCloseEof, 'strict').some((i) => i.code === 'unclosed-struct'),
+		'Struct missing > at EOF must flag unclosed-struct'
+	);
+
+	const missingCloseBeforeProg = [
+		'type Mhs <',
+		'    nama : string',
+		'program Uji',
+		'kamus',
+		'    m : Mhs',
+		'algoritma',
+		'    m.nama <- "A"',
+		'endprogram',
+	].join('\n');
+	assert.ok(
+		analyzeTeluDocument(missingCloseBeforeProg, 'strict').some((i) => i.code === 'unclosed-struct'),
+		'Struct missing > before program must flag unclosed-struct'
+	);
+});
+
+runTest('diagnostics: validates malformed mathematical expressions (n * * r, r / (n + ), r + (5 div), etc.)', () => {
+	const invalidExprCases = [
+		'avg <- n * * r',
+		'avg <- r / (n + )',
+		'avg <- r + (5 div)',
+		'avg <- r + (5 mod)',
+		'avg <- () + 1',
+		'avg <- * 5',
+		'avg <- n / / 2',
+		'avg <- r + (* 2)',
+		'avg <- 2(n + 1)',
+		'avg <- n r',
+		'output(r / (n + ))',
+		'output(n, )',
+		'if (n + ) > 0 then',
+	];
+
+	for (const badStmt of invalidExprCases) {
+		const extraClose = badStmt.startsWith('if ') ? '\n        output(n)\n    endif' : '';
+		const doc = [
+			'program UjiExprSalah',
+			'kamus',
+			'    r, avg : real',
+			'    n : integer',
+			'algoritma',
+			'    r <- 7.5',
+			'    n <- 2',
+			`    ${badStmt}${extraClose}`,
+			'endprogram',
+		].join('\n');
+		const issues = analyzeTeluDocument(doc, 'strict');
+		assert.ok(
+			issues.some((i) => i.code === 'invalid-expression' || i.code === 'trailing-operator'),
+			`Expected invalid-expression for '${badStmt}', got: ${JSON.stringify(issues)}`
+		);
+	}
+
+	// Malformed `for` bound and `constant` expression
+	const badForDoc = [
+		'program UjiForExpr',
+		'kamus',
+		'    i, N : integer',
+		'algoritma',
+		'    N <- 5',
+		'    for i <- 1 to N + do',
+		'        output(i)',
+		'    endfor',
+		'endprogram',
+	].join('\n');
+	assert.ok(
+		analyzeTeluDocument(badForDoc, 'strict').some((i) => i.code === 'invalid-expression'),
+		'for bound ending with dangling operator must flag invalid-expression'
+	);
+
+	const badConstDoc = [
+		'constant K : real = 5 * * 2',
+		'program UjiConstExpr',
+		'kamus',
+		'algoritma',
+		'    output(K)',
+		'endprogram',
+	].join('\n');
+	assert.ok(
+		analyzeTeluDocument(badConstDoc, 'strict').some((i) => i.code === 'invalid-expression'),
+		'Malformed constant expression must flag invalid-expression'
+	);
+
+	// Valid tricky expressions must stay at 0 issues
+	const validExprDoc = [
+		'program UjiExprValid',
+		'kamus',
+		'    r, avg : real',
+		'    n : integer',
+		'    ok : boolean',
+		'algoritma',
+		'    r <- -7.5',
+		'    n <- 2',
+		'    avg <- r + (5 / n) * -1',
+		'    ok <- (n < -5) or (not (n == 0))',
+		'    output(avg, ok, 1.5e-3)',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(
+		analyzeTeluDocument(validExprDoc, 'strict'),
+		[],
+		'Valid unary signs, not, scientific notation, and compound expressions must have 0 issues'
+	);
+});
+
+runTest('exam mode snippets: snippets loaded dynamically from snippets/telu-pseudo.json and removed from declarative contributes.snippets', () => {
+	const pkgPath = path.resolve(__dirname, '..', '..', 'package.json');
+	const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+		contributes?: { snippets?: unknown };
+	};
+	assert.equal(
+		pkg.contributes?.snippets,
+		undefined,
+		'package.json must not register declarative contributes.snippets so Exam Mode suppresses all snippets'
+	);
+
+	const snippetsPath = path.resolve(__dirname, '..', '..', 'snippets', 'telu-pseudo.json');
+	const defs = loadSnippetDefs(snippetsPath);
+	const prefixes = new Set(defs.map((d) => d.prefix));
+	for (const expected of [
+		'prog',
+		'program',
+		'struct',
+		'type',
+		'proc',
+		'procedure',
+		'func',
+		'function',
+		'if',
+		'ifelse',
+		'ifelseif',
+		'elif',
+		'elseif',
+		'for',
+		'while',
+		'repeat',
+		'isfs',
+	]) {
+		assert.ok(prefixes.has(expected), `Expected snippet prefix '${expected}' to be loaded`);
+	}
+	const progSnippet = defs.find((d) => d.prefix === 'prog');
+	assert.ok(progSnippet && progSnippet.body.includes('endprogram'), 'prog snippet body must be preserved');
+	assert.deepEqual(loadSnippetDefs(path.join(snippetsPath, 'nonexistent.json')), []);
 });
 
 console.log('\nAll Tel-U Pseudocode tests passed!');
