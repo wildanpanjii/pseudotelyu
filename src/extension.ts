@@ -13,8 +13,7 @@ export function activate(context: vscode.ExtensionContext): void {
 	const completionProvider = vscode.languages.registerCompletionItemProvider(
 		selector,
 		new TeluCompletionProvider(context.extensionPath),
-		':',
-		' '
+		':'
 	);
 
 	const hoverProvider = vscode.languages.registerHoverProvider(
