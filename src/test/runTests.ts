@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { convertPseudocodeToGo, convertTeluTypeToGo } from '../converter/goConverter';
 import { analyzeTeluDocument } from '../providers/diagnosticsAnalyzer';
+import { loadSnippetDefs } from '../rules/snippetLoader';
 import {
 	ALL_SYNTAX_ENTRIES,
 	findSyntaxEntry,
@@ -1410,6 +1411,46 @@ runTest('diagnostics: validates malformed mathematical expressions (n * * r, r /
 		[],
 		'Valid unary signs, not, scientific notation, and compound expressions must have 0 issues'
 	);
+});
+
+runTest('exam mode snippets: snippets loaded dynamically from snippets/telu-pseudo.json and removed from declarative contributes.snippets', () => {
+	const pkgPath = path.resolve(__dirname, '..', '..', 'package.json');
+	const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+		contributes?: { snippets?: unknown };
+	};
+	assert.equal(
+		pkg.contributes?.snippets,
+		undefined,
+		'package.json must not register declarative contributes.snippets so Exam Mode suppresses all snippets'
+	);
+
+	const snippetsPath = path.resolve(__dirname, '..', '..', 'snippets', 'telu-pseudo.json');
+	const defs = loadSnippetDefs(snippetsPath);
+	const prefixes = new Set(defs.map((d) => d.prefix));
+	for (const expected of [
+		'prog',
+		'program',
+		'struct',
+		'type',
+		'proc',
+		'procedure',
+		'func',
+		'function',
+		'if',
+		'ifelse',
+		'ifelseif',
+		'elif',
+		'elseif',
+		'for',
+		'while',
+		'repeat',
+		'isfs',
+	]) {
+		assert.ok(prefixes.has(expected), `Expected snippet prefix '${expected}' to be loaded`);
+	}
+	const progSnippet = defs.find((d) => d.prefix === 'prog');
+	assert.ok(progSnippet && progSnippet.body.includes('endprogram'), 'prog snippet body must be preserved');
+	assert.deepEqual(loadSnippetDefs(path.join(snippetsPath, 'nonexistent.json')), []);
 });
 
 console.log('\nAll Tel-U Pseudocode tests passed!');

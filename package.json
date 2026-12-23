@@ -48,12 +48,6 @@
         }
       }
     ],
-    "snippets": [
-      {
-        "language": "telu-pseudo",
-        "path": "./snippets/telu-pseudo.json"
-      }
-    ],
     "commands": [
       {
         "command": "teluPseudo.convertToGo",
@@ -88,6 +82,7 @@
         },
         "teluPseudo.studyMode": {
           "type": "string",
+          "scope": "resource",
           "enum": [
             "practice",
             "exam"

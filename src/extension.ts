@@ -12,7 +12,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
 	const completionProvider = vscode.languages.registerCompletionItemProvider(
 		selector,
-		new TeluCompletionProvider(),
+		new TeluCompletionProvider(context.extensionPath),
 		':',
 		' '
 	);
@@ -132,10 +132,12 @@ export function activate(context: vscode.ExtensionContext): void {
 			const nextMode = getStudyMode(activeUri) === 'exam' ? 'practice' : 'exam';
 			const config = vscode.workspace.getConfiguration('teluPseudo', activeUri);
 			const inspected = config.inspect<string>('studyMode');
+			const isMultiRoot = Boolean(vscode.workspace.workspaceFile);
 			const target =
-				inspected?.workspaceFolderValue !== undefined
+				isMultiRoot && inspected?.workspaceFolderValue !== undefined
 					? vscode.ConfigurationTarget.WorkspaceFolder
-					: inspected?.workspaceValue !== undefined
+					: inspected?.workspaceValue !== undefined ||
+						  inspected?.workspaceFolderValue !== undefined
 						? vscode.ConfigurationTarget.Workspace
 						: vscode.ConfigurationTarget.Global;
 			await config.update('studyMode', nextMode, target);
