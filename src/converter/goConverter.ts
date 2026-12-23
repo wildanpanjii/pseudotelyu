@@ -56,6 +56,7 @@ interface ProcedureMeta {
 interface SubprogramMetadata {
 	readonly procMetaMap: Map<string, ProcedureMeta>;
 	readonly funcReturnTypes: Map<string, string>;
+	readonly subprogramParamTypes: Map<string, string[]>;
 }
 
 /**
@@ -742,10 +743,11 @@ function parseStructFields(rawText: string): { names: string; rawType: string }[
 	return fields;
 }
 
-/** First pass: collect procedure pointer parameter positions and function return types (ignoring multiline comments) */
+/** First pass: collect procedure pointer parameter positions, parameter types, and function return types (ignoring multiline comments) */
 function collectSubprogramMetadata(lines: string[]): SubprogramMetadata {
 	const procMetaMap = new Map<string, ProcedureMeta>();
 	const funcReturnTypes = new Map<string, string>();
+	const subprogramParamTypes = new Map<string, string[]>();
 	let inBlockComment: BlockCommentKind | null = null;
 
 	for (let i = 0; i < lines.length; i++) {
@@ -781,24 +783,36 @@ function collectSubprogramMetadata(lines: string[]): SubprogramMetadata {
 			const procName = procMatch[1];
 			const params = parseSubprogramParams(procMatch[2] ?? '', true);
 			const pointerIndices = new Set<number>();
+			const paramTypes: string[] = [];
 			let idx = 0;
 			for (const group of params) {
 				for (let k = 0; k < group.names.length; k++) {
 					if (group.isPointer) {
 						pointerIndices.add(idx);
 					}
+					paramTypes.push(group.rawType);
 					idx++;
 				}
 			}
 			procMetaMap.set(procName, { pointerParamIndices: pointerIndices });
+			subprogramParamTypes.set(procName, paramTypes);
 			continue;
 		}
-		const funcMatch = /^function\s+([A-Za-z_]\w*)(?:\s*\([^)]*\))?\s*(?:->|→)\s*(.+)$/i.exec(code);
+		const funcMatch = /^function\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?\s*(?:->|→)\s*(.+)$/i.exec(code);
 		if (funcMatch) {
-			funcReturnTypes.set(funcMatch[1], funcMatch[2].trim());
+			const funcName = funcMatch[1];
+			const params = parseSubprogramParams(funcMatch[2] ?? '', false);
+			const paramTypes: string[] = [];
+			for (const group of params) {
+				for (let k = 0; k < group.names.length; k++) {
+					paramTypes.push(group.rawType);
+				}
+			}
+			funcReturnTypes.set(funcName, funcMatch[3].trim());
+			subprogramParamTypes.set(funcName, paramTypes);
 		}
 	}
-	return { procMetaMap, funcReturnTypes };
+	return { procMetaMap, funcReturnTypes, subprogramParamTypes };
 }
 
 /** Strips outer matching parentheses while ignoring parentheses inside string/char literals */
@@ -951,7 +965,7 @@ function findLastTopLevelDot(expr: string): number {
  */
 export function convertPseudocodeToGo(source: string): string {
 	const rawLines = source.split(/\r?\n/);
-	const { procMetaMap, funcReturnTypes } = collectSubprogramMetadata(rawLines);
+	const { procMetaMap, funcReturnTypes, subprogramParamTypes } = collectSubprogramMetadata(rawLines);
 
 	const packageDecls: string[] = [];
 	const bodyLines: string[] = [];
@@ -1227,20 +1241,23 @@ export function convertPseudocodeToGo(source: string): string {
 	const FLOAT_LITERAL_REGEX = /^(?:\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)$/;
 
 	/**
-	 * Promotes mixed `real` (`float64`) and `integer` (`int`) subexpressions in Tel-U syntax
-	 * by wrapping `integer` operands with `float64(...)` so the converted Go code compiles cleanly.
-	 * Preserves exact original spacing whenever no promotion is needed.
+	 * Promotes mixed `real` (`float64`) / `integer` (`int`) expressions and real division (`/`)
+	 * in Tel-U syntax so `/` preserves fractional precision (while `div`/`mod` stay integer division)
+	 * and generated Go compiles cleanly. Preserves exact original spacing when no promotion is needed.
 	 */
 	const promoteNumericExpr = (
 		rawExpr: string,
 		expectedType?: string
-	): { expr: string; type: 'real' | 'integer' | 'boolean' | undefined; changed: boolean } => {
+	): { expr: string; type: 'real' | 'integer' | 'int-lit' | 'boolean' | undefined; changed: boolean } => {
 		const trimmed = rawExpr.trim();
 		if (!trimmed) {
 			return { expr: rawExpr, type: undefined, changed: false };
 		}
 
-		const wantReal = expectedType?.toLowerCase() === 'real';
+		const expectedLower = expectedType?.toLowerCase();
+		const wantReal = expectedLower === 'real';
+		const wantInt = expectedLower === 'integer';
+		const childNumericExpected = wantInt ? 'integer' : undefined;
 
 		// Precedence order: or -> and -> rel -> add -> mul
 		for (const tier of ['or', 'and', 'rel', 'add', 'mul'] as const) {
@@ -1272,26 +1289,31 @@ export function convertPseudocodeToGo(source: string): string {
 				};
 			}
 
-			const l = promoteNumericExpr(leftTrimmed);
-			const r = promoteNumericExpr(rightTrimmed);
-
 			if (split.op === 'div' || split.op === 'mod' || split.op === '%') {
+				const l = promoteNumericExpr(leftTrimmed, 'integer');
+				const r = promoteNumericExpr(rightTrimmed, 'integer');
 				const changed = l.changed || r.changed;
 				let outExpr = changed
 					? `${leadSpaceLeft}${l.expr}${trailSpaceLeft}${opText}${leadSpaceRight}${r.expr}${trailSpaceRight}`
 					: trimmed;
-				let resType: 'real' | 'integer' = 'integer';
-				if (wantReal) {
+				const isTypedInt = l.type === 'integer' || r.type === 'integer';
+				const resType: 'integer' | 'int-lit' =
+					!isTypedInt && l.type === 'int-lit' && r.type === 'int-lit' ? 'int-lit' : 'integer';
+				if (wantReal && resType === 'integer') {
 					outExpr = wrapFloat64(outExpr);
-					resType = 'real';
-					return { expr: outExpr, type: resType, changed: true };
+					return { expr: outExpr, type: 'real', changed: true };
 				}
 				return { expr: outExpr, type: resType, changed };
 			}
 
+			const operandExpected = tier === 'rel' ? undefined : childNumericExpected;
+			const l = promoteNumericExpr(leftTrimmed, operandExpected);
+			const r = promoteNumericExpr(rightTrimmed, operandExpected);
+
 			let lExpr = l.expr;
 			let rExpr = r.expr;
 			let promoted = l.changed || r.changed;
+			let realDivisionPromoted = false;
 
 			if (l.type === 'real' && r.type === 'integer') {
 				rExpr = wrapFloat64(rExpr);
@@ -1299,19 +1321,27 @@ export function convertPseudocodeToGo(source: string): string {
 			} else if (l.type === 'integer' && r.type === 'real') {
 				lExpr = wrapFloat64(lExpr);
 				promoted = true;
-			} else if (
-				tier === 'mul' &&
-				split.op === '/' &&
-				wantReal &&
-				(l.type === 'integer' || r.type === 'integer')
-			) {
-				if (l.type === 'integer') {
+			} else if (tier === 'mul' && split.op === '/' && !wantInt) {
+				// In Tel-U spec, `/` is real division (unlike integer `div`).
+				// Cast integer / int-lit operands BEFORE dividing so fractional precision is never lost.
+				if (l.type === 'integer' && r.type === 'integer') {
 					lExpr = wrapFloat64(lExpr);
-				}
-				if (r.type === 'integer') {
 					rExpr = wrapFloat64(rExpr);
+					promoted = true;
+					realDivisionPromoted = true;
+				} else if (l.type === 'integer' && r.type === 'int-lit') {
+					lExpr = wrapFloat64(lExpr);
+					promoted = true;
+					realDivisionPromoted = true;
+				} else if (l.type === 'int-lit' && r.type === 'integer') {
+					rExpr = wrapFloat64(rExpr);
+					promoted = true;
+					realDivisionPromoted = true;
+				} else if (l.type === 'int-lit' && r.type === 'int-lit') {
+					lExpr = wrapFloat64(lExpr);
+					promoted = true;
+					realDivisionPromoted = true;
 				}
-				promoted = true;
 			}
 
 			const outExpr = promoted
@@ -1322,15 +1352,13 @@ export function convertPseudocodeToGo(source: string): string {
 				return { expr: outExpr, type: 'boolean', changed: promoted };
 			}
 
-			let combinedType: 'real' | 'integer' | undefined;
-			if (
-				l.type === 'real' ||
-				r.type === 'real' ||
-				(tier === 'mul' && split.op === '/' && wantReal && (l.type === 'integer' || r.type === 'integer'))
-			) {
+			let combinedType: 'real' | 'integer' | 'int-lit' | undefined;
+			if (l.type === 'real' || r.type === 'real' || realDivisionPromoted) {
 				combinedType = 'real';
 			} else if (l.type === 'integer' || r.type === 'integer') {
 				combinedType = 'integer';
+			} else if (l.type === 'int-lit' && r.type === 'int-lit') {
+				combinedType = 'int-lit';
 			}
 
 			if (wantReal && combinedType === 'integer') {
@@ -1355,7 +1383,7 @@ export function convertPseudocodeToGo(source: string): string {
 			const sign = trimmed[0];
 			const restRaw = trimmed.slice(1);
 			const leadSpace = restRaw.slice(0, restRaw.length - restRaw.trimStart().length);
-			const inner = promoteNumericExpr(restRaw.trim());
+			const inner = promoteNumericExpr(restRaw.trim(), childNumericExpected);
 			const outExpr = inner.changed ? `${sign}${leadSpace}${inner.expr}` : trimmed;
 			if (wantReal && inner.type === 'integer') {
 				return { expr: wrapFloat64(outExpr), type: 'real', changed: true };
@@ -1369,9 +1397,13 @@ export function convertPseudocodeToGo(source: string): string {
 			if (stripped !== trimmed) {
 				// Peel exactly one pair of outer parens
 				const innerRaw = trimmed.slice(1, -1);
-				const inner = promoteNumericExpr(innerRaw, wantReal ? 'real' : undefined);
+				const inner = promoteNumericExpr(innerRaw, childNumericExpected);
+				const parenExpr = inner.changed ? `(${inner.expr})` : trimmed;
+				if (wantReal && inner.type === 'integer') {
+					return { expr: wrapFloat64(parenExpr), type: 'real', changed: true };
+				}
 				return {
-					expr: inner.changed ? `(${inner.expr})` : trimmed,
+					expr: parenExpr,
 					type: inner.type,
 					changed: inner.changed,
 				};
@@ -1384,9 +1416,12 @@ export function convertPseudocodeToGo(source: string): string {
 			const openIdx = trimmed.indexOf('(');
 			const argStr = trimmed.slice(openIdx + 1, -1);
 			const rawArgs = splitTopLevelArgs(argStr);
+			const calleeParamTypes = subprogramParamTypes.get(calleeName);
 			let anyChanged = false;
-			const newArgs = rawArgs.map((a) => {
-				const promotedArg = promoteNumericExpr(a);
+			const newArgs = rawArgs.map((a, idx) => {
+				const rawParamType = calleeParamTypes?.[idx];
+				const resolvedParamType = rawParamType ? resolveTypeAlias(rawParamType) : undefined;
+				const promotedArg = promoteNumericExpr(a, resolvedParamType);
 				if (promotedArg.changed) {
 					anyChanged = true;
 				}
@@ -1413,7 +1448,7 @@ export function convertPseudocodeToGo(source: string): string {
 			return { expr: trimmed, type: 'real', changed: false };
 		}
 		if (/^\d+$/.test(trimmed)) {
-			return { expr: trimmed, type: undefined, changed: false };
+			return { expr: trimmed, type: 'int-lit', changed: false };
 		}
 
 		const resolved = resolveExprTeluType(trimmed)?.toLowerCase();
@@ -1496,6 +1531,7 @@ export function convertPseudocodeToGo(source: string): string {
 		if (callMatch) {
 			const callee = callMatch[1];
 			const meta = procMetaMap.get(callee);
+			const calleeParamTypes = subprogramParamTypes.get(callee);
 			const args = splitTopLevelArgs(callMatch[2]).map((arg, idx) => {
 				if (meta?.pointerParamIndices.has(idx) && !arg.startsWith('&')) {
 					const normalized = sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(arg));
@@ -1504,7 +1540,9 @@ export function convertPseudocodeToGo(source: string): string {
 					}
 					return `&${applyPointerDereference(normalized, activePointerParams)}`;
 				}
-				return convertTypedExpressionToGo(arg);
+				const rawParamType = calleeParamTypes?.[idx];
+				const resolvedParamType = rawParamType ? resolveTypeAlias(rawParamType) : undefined;
+				return convertTypedExpressionToGo(arg, resolvedParamType);
 			});
 			emitLine(`${indent()}${sanitizeGoIdent(callee)}(${args.join(', ')})`);
 			return;
@@ -1892,8 +1930,9 @@ export function convertPseudocodeToGo(source: string): string {
 			);
 			if (forMatch) {
 				const loopVar = sanitizeGoIdent(forMatch[1]);
-				const startExpr = convertTypedExpressionToGo(forMatch[2]);
-				const endExpr = convertTypedExpressionToGo(forMatch[3]);
+				const loopVarType = resolveExprTeluType(forMatch[1]);
+				const startExpr = convertTypedExpressionToGo(forMatch[2], loopVarType);
+				const endExpr = convertTypedExpressionToGo(forMatch[3], loopVarType);
 				if (activePointerParams.has(loopVar)) {
 					emitLine(
 						`${indent()}for *${loopVar} = ${startExpr}; *${loopVar} <= ${endExpr}; (*${loopVar})++ {`

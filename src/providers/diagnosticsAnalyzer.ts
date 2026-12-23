@@ -402,10 +402,13 @@ function checkExpressionIdentifiers(
 		const id = m[0];
 		const idx = m.index;
 		const before = maskedExpr.slice(0, idx);
-		if (idx > 0 && /\d\.?$/.test(before)) {
+		// Only treat `[eE]...` as a scientific-notation exponent when preceded by a real numeric literal
+		// (NOT an identifier ending in digits followed by `.`, e.g. `m1.email` or `m1.e5`).
+		const alreadyHasExp = /(?:^|[^\w.])(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$/.test(before);
+		const hasNumericPrefix =
+			alreadyHasExp || /(?:^|[^\w.])(?:\d+(?:\.\d*)?|\.\d+)$/.test(before);
+		if (idx > 0 && hasNumericPrefix) {
 			const after = maskedExpr.slice(idx + id.length);
-			// Reject second exponent (e.g. `1e+2e3`)
-			const alreadyHasExp = /(?:^|[^\w.])\d+(?:\.\d*)?[eE][+-]?\d+$/.test(before);
 			if (!alreadyHasExp && /^[eE]\d+$/.test(id) && !after.startsWith('.')) {
 				continue; // valid unsigned exponent like `1e5`, `1.5E10`
 			}

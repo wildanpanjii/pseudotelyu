@@ -1110,4 +1110,59 @@ runTest('ALPRO 1&2 real-world fixes: struct trailing commas, real/int promotion,
 	);
 });
 
+runTest('audit 11e84fb fixes: real division `/` preserves fraction before float64 cast & m1.email field access', () => {
+	const src = [
+		'type Akun <',
+		'    email : string,',
+		'    e5 : integer',
+		'>',
+		'',
+		'program UjiAudit11e84fb',
+		'kamus',
+		'    r, avg1, avg2, avg3 : real',
+		'    n : integer',
+		'    m1 : Akun',
+		'algoritma',
+		'    r <- 7.5',
+		'    n <- 2',
+		'    avg1 <- r + (5 / n)',
+		'    avg2 <- r + (5 div n)',
+		'    avg3 <- r + (5 / 2)',
+		'    m1.email <- "user@telkomuniversity.ac.id"',
+		'    m1.e5 <- 42',
+		'    output(avg1, avg2, avg3)',
+		'    output(5 / n, 5 div n)',
+		'    if (5 / n) > 2 then',
+		'        output(m1.email, m1.e5)',
+		'    endif',
+		'endprogram',
+	].join('\n');
+
+	const strictIssues = analyzeTeluDocument(src, 'strict');
+	assert.deepEqual(
+		strictIssues,
+		[],
+		`m1.email / m1.e5 and real division must have 0 strict issues, got: ${JSON.stringify(strictIssues)}`
+	);
+
+	const go = convertPseudocodeToGo(src);
+	assert.ok(
+		go.includes('avg1 = r + (5 / float64(n))'),
+		`r + (5 / n) must divide as float64 before adding, got:\n${go}`
+	);
+	assert.ok(
+		go.includes('avg2 = r + float64(5 / n)'),
+		`r + (5 div n) must keep integer div before float64 cast, got:\n${go}`
+	);
+	assert.ok(
+		go.includes('avg3 = r + (float64(5) / 2)'),
+		`r + (5 / 2) must divide as float64, got:\n${go}`
+	);
+	verifyGoProgram(
+		'audit 11e84fb real division & m1.email',
+		go,
+		'10 9.5 10\n2.5 2\nuser@telkomuniversity.ac.id 42'
+	);
+});
+
 console.log('\nAll Tel-U Pseudocode tests passed!');
