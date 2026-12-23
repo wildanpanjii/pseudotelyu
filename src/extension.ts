@@ -114,6 +114,19 @@ export function activate(context: vscode.ExtensionContext): void {
 		updateStatusBars(editor);
 	});
 
+	const syncInlineSuggestForStudyMode = async (
+		mode: 'practice' | 'exam',
+		resource?: vscode.Uri,
+		target: vscode.ConfigurationTarget = vscode.ConfigurationTarget.Global
+	): Promise<void> => {
+		const langConfig = vscode.workspace.getConfiguration('editor', {
+			uri: resource,
+			languageId: LANGUAGE_ID,
+		});
+		const nextValue = mode === 'exam' ? false : undefined;
+		await langConfig.update('inlineSuggest.enabled', nextValue, target, true);
+	};
+
 	const onConfigChange = vscode.workspace.onDidChangeConfiguration((event) => {
 		if (
 			event.affectsConfiguration('teluPseudo.mode') ||
@@ -122,6 +135,10 @@ export function activate(context: vscode.ExtensionContext): void {
 		) {
 			refreshAllOpenDocuments();
 			updateStatusBars();
+			if (event.affectsConfiguration('teluPseudo.studyMode')) {
+				const activeUri = vscode.window.activeTextEditor?.document.uri;
+				void syncInlineSuggestForStudyMode(getStudyMode(activeUri), activeUri);
+			}
 		}
 	});
 
@@ -141,9 +158,10 @@ export function activate(context: vscode.ExtensionContext): void {
 						? vscode.ConfigurationTarget.Workspace
 						: vscode.ConfigurationTarget.Global;
 			await config.update('studyMode', nextMode, target);
+			await syncInlineSuggestForStudyMode(nextMode, activeUri, target);
 			vscode.window.showInformationMessage(
 				nextMode === 'exam'
-					? 'Tel-U Pseudocode: Exam Mode aktif (bantuan otomatis dinonaktifkan).'
+					? 'Tel-U Pseudocode: Exam Mode aktif (bantuan otomatis & inline suggest dinonaktifkan).'
 					: 'Tel-U Pseudocode: Practice Mode aktif (semua bantuan aktif).'
 			);
 		}
