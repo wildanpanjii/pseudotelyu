@@ -2054,19 +2054,10 @@ export function analyzeTeluDocument(
 				});
 			}
 
-			if (!isConditionHeader && !(isForHeader && mode === 'relaxed')) {
+			if (!isConditionHeader) {
 				const assignEqMatch = /(?:^|[^=!<>+\-*/])(=)(?!=)/.exec(rawLine);
 				if (assignEqMatch && assignEqMatch.index !== undefined) {
 					flaggedAssignEq = true;
-					const eqCol = assignEqMatch.index + assignEqMatch[0].length - 1;
-					issues.push({
-						line: lineIdx,
-						startCol: eqCol,
-						endCol: eqCol + 1,
-						message: "Gunakan operator '<-' untuk penugasan nilai, bukan '='.",
-						severity: mode === 'strict' ? 'error' : 'warning',
-						code: 'assignment-operator',
-					});
 				}
 			}
 

@@ -107,7 +107,7 @@ runTest('diagnostics: detects unclosed if, wrong = assignment, undeclared var, m
 	const issues = analyzeTeluDocument(broken, 'strict');
 	const codes = new Set(issues.map((i) => i.code));
 	assert.ok(codes.has('missing-kamus'), 'should flag missing kamus');
-	assert.ok(codes.has('assignment-operator'), 'should flag = instead of <-');
+	assert.ok(!codes.has('assignment-operator'), '= assignment is valid in strict mode too');
 	assert.ok(codes.has('undeclared-variable'), 'should flag undeclared variable y');
 	assert.ok(codes.has('unclosed-block'), 'should flag unclosed if block');
 });
