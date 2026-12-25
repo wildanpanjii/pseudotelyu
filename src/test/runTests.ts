@@ -5,6 +5,12 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { convertPseudocodeToGo, convertTeluTypeToGo } from '../converter/goConverter';
 import { analyzeTeluDocument } from '../providers/diagnosticsAnalyzer';
+import {
+	decideChildScopeAction,
+	InlineSuggestBackup,
+	planInlineSuggestSync,
+	resolveParentNonExamEffective,
+} from '../rules/inlineSuggestPolicy';
 import { loadSnippetDefs } from '../rules/snippetLoader';
 import {
 	ALL_SYNTAX_ENTRIES,
@@ -20,7 +26,12 @@ let loggedGoSkip = false;
  * Compiles generated Go source with `go build` (when Go is available on PATH)
  * and optionally executes the binary to verify exact stdout.
  */
-function verifyGoProgram(label: string, goCode: string, expectedStdout?: string): void {
+function verifyGoProgram(
+	label: string,
+	goCode: string,
+	expectedStdout?: string,
+	stdinInput?: string
+): void {
 	if (!HAS_GO) {
 		if (!loggedGoSkip) {
 			console.log('SKIP: go tidak ditemukan di PATH — melewati verifikasi go build');
@@ -46,7 +57,11 @@ function verifyGoProgram(label: string, goCode: string, expectedStdout?: string)
 		);
 
 		if (expectedStdout !== undefined) {
-			const run = spawnSync(binFile, [], { cwd: tmpDir, encoding: 'utf8' });
+			const run = spawnSync(binFile, [], {
+				cwd: tmpDir,
+				input: stdinInput,
+				encoding: 'utf8',
+			});
 			assert.equal(run.status, 0, `[${label}] binary exited with ${run.status}: ${run.stderr}`);
 			const actual = run.stdout.replace(/\r\n/g, '\n').trimEnd();
 			assert.equal(actual, expectedStdout, `[${label}] unexpected stdout`);
@@ -107,7 +122,7 @@ runTest('diagnostics: detects unclosed if, wrong = assignment, undeclared var, m
 	const issues = analyzeTeluDocument(broken, 'strict');
 	const codes = new Set(issues.map((i) => i.code));
 	assert.ok(codes.has('missing-kamus'), 'should flag missing kamus');
-	assert.ok(codes.has('assignment-operator'), 'should flag = instead of <-');
+	assert.ok(!codes.has('assignment-operator'), '= assignment is valid in strict mode too');
 	assert.ok(codes.has('undeclared-variable'), 'should flag undeclared variable y');
 	assert.ok(codes.has('unclosed-block'), 'should flag unclosed if block');
 });
@@ -1451,6 +1466,1512 @@ runTest('exam mode snippets: snippets loaded dynamically from snippets/telu-pseu
 	const progSnippet = defs.find((d) => d.prefix === 'prog');
 	assert.ok(progSnippet && progSnippet.body.includes('endprogram'), 'prog snippet body must be preserved');
 	assert.deepEqual(loadSnippetDefs(path.join(snippetsPath, 'nonexistent.json')), []);
+});
+
+runTest('audit 38c9ae5 fix 1: unified assignment validation for =, <-, and ← while preserving comparisons', () => {
+	const invalidTemplates: { tpl: string; expectedCodes: string[] }[] = [
+		{ tpl: '5 OP x', expectedCodes: ['invalid-assignment-lhs'] },
+		{ tpl: 'x + 1 OP 2', expectedCodes: ['invalid-assignment-lhs'] },
+		{ tpl: 'x OP 5 * * 2', expectedCodes: ['invalid-expression'] },
+		{ tpl: 'x OP (5 + )', expectedCodes: ['invalid-expression'] },
+		{ tpl: 'x OP', expectedCodes: ['incomplete-assignment'] },
+		{ tpl: 'x OP (5 div)', expectedCodes: ['invalid-expression'] },
+		{ tpl: 'x OP 5 1', expectedCodes: ['invalid-expression'] },
+		{ tpl: 'y OP 1', expectedCodes: ['undeclared-variable'] },
+		{ tpl: 'T[i + ] OP 5', expectedCodes: ['invalid-expression'] },
+	];
+
+	for (const op of ['=', '<-', '←'] as const) {
+		for (const mode of ['strict', 'relaxed'] as const) {
+			for (const { tpl, expectedCodes } of invalidTemplates) {
+				const stmt = tpl.replace('OP', op);
+				const doc = [
+					'program UjiAssignParity',
+					'kamus',
+					'    x, i : integer',
+					'    T : array [1..5] of integer',
+					'algoritma',
+					'    x <- 1',
+					'    i <- 1',
+					`    ${stmt}`,
+					'    output(x)',
+					'endprogram',
+				].join('\n');
+				const issues = analyzeTeluDocument(doc, mode);
+				assert.ok(
+					issues.some((iss) => expectedCodes.includes(iss.code)),
+					`[${mode}] '${stmt}' expected one of [${expectedCodes.join(', ')}], got: ${JSON.stringify(issues)}`
+				);
+			}
+		}
+	}
+
+	// Valid `=` assignments & comparison operators must have 0 issues in both strict and relaxed modes
+	const validDoc = [
+		'function cek(a, b : integer) -> boolean',
+		'kamus',
+		'algoritma',
+		'    return a == b',
+		'endfunction',
+		'',
+		'function cekRelax(a, b : integer) -> boolean',
+		'kamus',
+		'algoritma',
+		'    return a = b',
+		'endfunction',
+		'',
+		'program UjiValidEqAndCmp',
+		'kamus',
+		'    x, y : integer',
+		'    ok : boolean',
+		'    T : array [1..5] of integer',
+		'algoritma',
+		'    x = 5',
+		'    y <- 2',
+		'    T[1] = x + y',
+		'    ok = (x == y)',
+		'    ok = x != y',
+		'    ok = x <= y',
+		'    ok = x >= y',
+		'    ok = x < -5',
+		'    ok <- x = y',
+		'    if x == 5 and y != 0 then',
+		'        output(ok, x == y, cek(x, y), cekRelax(x, y))',
+		'    else if x = 2 then',
+		'        output(x)',
+		'    endif',
+		'    while x >= 10 do',
+		'        x = x - 1',
+		'    endwhile',
+		'    repeat',
+		'        y = y + 1',
+		'    until y >= 3',
+		'endprogram',
+	].join('\n');
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		assert.deepEqual(
+			analyzeTeluDocument(validDoc, mode),
+			[],
+			`[${mode}] valid = assignments & comparisons must have 0 issues`
+		);
+	}
+
+	// Bare comparison statement on its own line in algoritma must still be flagged
+	const bareCmp = [
+		'program UjiBareCmp',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    x <- 1',
+		'    x == 2',
+		'endprogram',
+	].join('\n');
+	assert.ok(
+		analyzeTeluDocument(bareCmp, 'strict').length > 0,
+		'Bare comparison statement `x == 2` in algoritma must be flagged'
+	);
+});
+
+runTest('audit 38c9ae5 fix 2: inlineSuggest policy multi-root toggle recovery, manual false/true, and global backup', () => {
+	// Simulator mirroring VS Code's Global / Workspace / WorkspaceFolder config & backup stores
+	interface SimState {
+		globalLang: boolean | undefined;
+		wsLang: boolean | undefined;
+		folderALang: boolean | undefined;
+		globalBackup: InlineSuggestBackup | undefined;
+		wsBackup: InlineSuggestBackup | undefined;
+		folderABackup: InlineSuggestBackup | undefined;
+		globalMode: 'practice' | 'exam' | undefined;
+		wsMode: 'practice' | 'exam' | undefined;
+		folderAMode: 'practice' | 'exam' | undefined;
+	}
+
+	const effectiveA = (s: SimState): boolean =>
+		s.folderALang ?? s.wsLang ?? s.globalLang ?? true;
+	const effectiveB = (s: SimState): boolean => s.wsLang ?? s.globalLang ?? true;
+
+	const syncAll = (s: SimState): void => {
+		// 1. Global
+		const gMode: 'practice' | 'exam' = s.globalMode === 'exam' ? 'exam' : 'practice';
+		if (gMode === 'exam' || s.globalBackup !== undefined) {
+			const p = planInlineSuggestSync({
+				mode: gMode,
+				target: 'global',
+				currentAtTarget: s.globalLang,
+				backup: s.globalBackup,
+				parentIsExam: false,
+				parentNonExamEffective: true,
+			});
+			if (p.writeBackup) {
+				s.globalBackup = p.nextBackup;
+			}
+			if (p.writeConfig) {
+				s.globalLang = p.nextConfigValue;
+			}
+		}
+		// 2. Workspace
+		const wMode: 'practice' | 'exam' = s.wsMode === 'exam' ? 'exam' : 'practice';
+		if (wMode === 'exam' || s.wsBackup !== undefined) {
+			const p = planInlineSuggestSync({
+				mode: wMode,
+				target: 'workspace',
+				currentAtTarget: s.wsLang,
+				backup: s.wsBackup,
+				parentIsExam: s.globalMode === 'exam',
+				parentNonExamEffective: resolveParentNonExamEffective({
+					globalBackup: s.globalBackup,
+					globalLanguageValue: s.globalLang,
+					defaultValue: true,
+				}),
+			});
+			if (p.writeBackup) {
+				s.wsBackup = p.nextBackup;
+			}
+			if (p.writeConfig) {
+				s.wsLang = p.nextConfigValue;
+			}
+		}
+		// 3. Folder A (explicit override)
+		if (s.folderAMode !== undefined || s.folderABackup !== undefined) {
+			const parentMode = s.wsMode ?? s.globalMode;
+			const p = planInlineSuggestSync({
+				mode: s.folderAMode ?? (parentMode === 'exam' ? 'exam' : 'practice'),
+				target: 'workspaceFolder',
+				currentAtTarget: s.folderALang,
+				backup: s.folderABackup,
+				parentIsExam: parentMode === 'exam',
+				parentNonExamEffective: resolveParentNonExamEffective({
+					wsBackup: s.wsBackup,
+					wsLanguageValue: s.wsLang,
+					globalBackup: s.globalBackup,
+					globalLanguageValue: s.globalLang,
+					defaultValue: true,
+				}),
+			});
+			if (p.writeBackup) {
+				s.folderABackup = p.nextBackup;
+			}
+			if (p.writeConfig) {
+				s.folderALang = p.nextConfigValue;
+			}
+		}
+	};
+
+	// Scenario 1: Workspace = Exam, Folder A = Practice (default undefined), 2x toggle Practice->Exam->Practice + 4x tab switches
+	const s1: SimState = {
+		globalLang: true,
+		wsLang: undefined,
+		folderALang: undefined,
+		globalBackup: undefined,
+		wsBackup: undefined,
+		folderABackup: undefined,
+		globalMode: undefined,
+		wsMode: 'exam',
+		folderAMode: 'practice',
+	};
+	syncAll(s1);
+	assert.equal(effectiveA(s1), true, 'Folder A Practice must be true while Workspace is Exam');
+	assert.equal(effectiveB(s1), false, 'Folder B inheriting Workspace Exam must be false');
+	// 4x repeated tab switches without changing mode
+	for (let k = 0; k < 4; k++) {
+		syncAll(s1);
+		assert.equal(effectiveA(s1), true, `Visit ${k + 1} to Folder A must remain true`);
+		assert.equal(effectiveB(s1), false, `Visit ${k + 1} to Folder B must remain false`);
+	}
+	// 2 cycles of toggle Practice -> Exam -> Practice on Folder A
+	for (let cycle = 1; cycle <= 2; cycle++) {
+		s1.folderAMode = 'exam';
+		syncAll(s1);
+		assert.equal(effectiveA(s1), false, `Cycle ${cycle}: Folder A Exam must be false`);
+		assert.equal(effectiveB(s1), false, `Cycle ${cycle}: Folder B must remain false`);
+
+		s1.folderAMode = 'practice';
+		syncAll(s1);
+		assert.equal(effectiveA(s1), true, `Cycle ${cycle}: Folder A back to Practice must recover to true`);
+		assert.equal(effectiveB(s1), false, `Cycle ${cycle}: Folder B must still follow Workspace Exam (false)`);
+	}
+	// Parent Workspace returns to Practice -> Folder A override cleanly restored to undefined
+	s1.wsMode = 'practice';
+	syncAll(s1);
+	assert.equal(s1.folderALang, undefined, 'Folder A override must be cleaned up when parent leaves Exam');
+	assert.equal(s1.folderABackup, undefined, 'Folder A backup must be cleared when parent leaves Exam');
+	assert.equal(effectiveA(s1), true);
+	assert.equal(effectiveB(s1), true);
+
+	// Scenario 2: Global = Exam, Folder A = Practice with manual `true` at Folder A, toggle Practice->Exam->Practice
+	const s2: SimState = {
+		globalLang: true,
+		wsLang: undefined,
+		folderALang: true,
+		globalBackup: undefined,
+		wsBackup: undefined,
+		folderABackup: undefined,
+		globalMode: 'exam',
+		wsMode: undefined,
+		folderAMode: 'practice',
+	};
+	syncAll(s2);
+	assert.equal(effectiveA(s2), true);
+	assert.equal(effectiveB(s2), false);
+	s2.folderAMode = 'exam';
+	syncAll(s2);
+	assert.equal(effectiveA(s2), false);
+	s2.folderAMode = 'practice';
+	syncAll(s2);
+	assert.equal(effectiveA(s2), true, 'Manual true at Folder A must recover after Exam -> Practice under Global Exam');
+	assert.equal(s2.folderALang, true);
+	assert.equal(s2.folderABackup, undefined);
+
+	// Scenario 3: Manual `false` at Folder A stays `false` across Practice -> Exam -> Practice
+	const s3: SimState = {
+		globalLang: true,
+		wsLang: undefined,
+		folderALang: false,
+		globalBackup: undefined,
+		wsBackup: undefined,
+		folderABackup: undefined,
+		globalMode: undefined,
+		wsMode: 'exam',
+		folderAMode: 'practice',
+	};
+	syncAll(s3);
+	assert.equal(effectiveA(s3), false);
+	s3.folderAMode = 'exam';
+	syncAll(s3);
+	assert.equal(effectiveA(s3), false);
+	s3.folderAMode = 'practice';
+	syncAll(s3);
+	assert.equal(effectiveA(s3), false, 'Manual false at Folder A must stay false');
+
+	// Scenario 4: Both Practice, user manually set Workspace inlineSuggest = false -> Folder A stays false
+	const s4: SimState = {
+		globalLang: true,
+		wsLang: false,
+		folderALang: undefined,
+		globalBackup: undefined,
+		wsBackup: undefined,
+		folderABackup: undefined,
+		globalMode: undefined,
+		wsMode: 'practice',
+		folderAMode: 'practice',
+	};
+	syncAll(s4);
+	assert.equal(effectiveA(s4), false, 'User-disabled Workspace inlineSuggest must NOT be overridden when parent is Practice');
+	assert.equal(s4.folderALang, undefined);
+
+	// Scenario 5: Global backup restores true, false, and undefined across workspaces
+	for (const orig of [true, false, undefined] as const) {
+		const sg: SimState = {
+			globalLang: orig,
+			wsLang: undefined,
+			folderALang: undefined,
+			globalBackup: undefined,
+			wsBackup: undefined,
+			folderABackup: undefined,
+			globalMode: 'exam',
+			wsMode: undefined,
+			folderAMode: undefined,
+		};
+		syncAll(sg);
+		assert.equal(sg.globalLang, false);
+		// Simulate closing Workspace A & opening Workspace B (workspaceState wiped, globalState preserved)
+		sg.wsBackup = undefined;
+		sg.folderABackup = undefined;
+		sg.globalMode = 'practice';
+		syncAll(sg);
+		assert.equal(sg.globalLang, orig, `Global inlineSuggest must restore exact original value: ${String(orig)}`);
+		assert.equal(sg.globalBackup, undefined);
+	}
+});
+
+runTest('audit 39b99c6 fix: inherited Exam suppresses child manual inlineSuggest=true and restores on Practice', () => {
+	interface MultiRootSim {
+		globalMode: 'practice' | 'exam' | undefined;
+		wsMode: 'practice' | 'exam' | undefined;
+		folderAMode: 'practice' | 'exam' | undefined;
+		folderBMode: 'practice' | 'exam' | undefined;
+		globalLang: boolean | undefined;
+		wsLang: boolean | undefined;
+		wsNonLang: boolean | undefined;
+		folderALang: boolean | undefined;
+		folderANonLang: boolean | undefined;
+		folderBLang: boolean | undefined;
+		folderBNonLang: boolean | undefined;
+		globalBackup: InlineSuggestBackup | undefined;
+		wsBackup: InlineSuggestBackup | undefined;
+		folderABackup: InlineSuggestBackup | undefined;
+		folderBBackup: InlineSuggestBackup | undefined;
+	}
+
+	const effectiveA = (s: MultiRootSim): boolean =>
+		s.folderALang ?? s.folderANonLang ?? s.wsLang ?? s.wsNonLang ?? s.globalLang ?? true;
+	const effectiveB = (s: MultiRootSim): boolean =>
+		s.folderBLang ?? s.folderBNonLang ?? s.wsLang ?? s.wsNonLang ?? s.globalLang ?? true;
+
+	const syncMultiRoot = (s: MultiRootSim): void => {
+		const globalEffective: 'practice' | 'exam' = s.globalMode === 'exam' ? 'exam' : 'practice';
+		if (globalEffective === 'exam') {
+			const p = planInlineSuggestSync({
+				mode: 'exam',
+				target: 'global',
+				currentAtTarget: s.globalLang,
+				backup: s.globalBackup,
+				parentIsExam: false,
+				parentNonExamEffective: true,
+			});
+			if (p.writeBackup) {
+				s.globalBackup = p.nextBackup;
+			}
+			if (p.writeConfig) {
+				s.globalLang = p.nextConfigValue;
+			}
+		} else if (s.globalBackup !== undefined) {
+			const orig = s.globalBackup.value;
+			s.globalBackup = undefined;
+			s.globalLang = orig;
+		}
+
+		const wsDecision = decideChildScopeAction({
+			explicitStudyMode: s.wsMode,
+			inheritedMode: globalEffective,
+			langValue: s.wsLang,
+			nonLangValue: s.wsNonLang,
+			hasBackup: s.wsBackup !== undefined,
+		});
+		if (wsDecision.action === 'sync' && wsDecision.mode) {
+			const p = planInlineSuggestSync({
+				mode: wsDecision.mode,
+				target: 'workspace',
+				currentAtTarget: s.wsLang,
+				scopeNonLangValue: s.wsNonLang,
+				backup: s.wsBackup,
+				parentIsExam: globalEffective === 'exam',
+				parentNonExamEffective: resolveParentNonExamEffective({
+					globalBackup: s.globalBackup,
+					globalLanguageValue: s.globalLang,
+					defaultValue: true,
+				}),
+			});
+			if (p.writeBackup) {
+				s.wsBackup = p.nextBackup;
+			}
+			if (p.writeConfig) {
+				s.wsLang = p.nextConfigValue;
+			}
+		} else if (wsDecision.action === 'restore' && s.wsBackup !== undefined) {
+			const orig = s.wsBackup.value;
+			s.wsBackup = undefined;
+			s.wsLang = orig;
+		}
+
+		const wsEffective: 'practice' | 'exam' =
+			s.wsMode !== undefined ? s.wsMode : globalEffective;
+
+		const syncFolder = (which: 'A' | 'B'): void => {
+			const modeKey = which === 'A' ? 'folderAMode' : 'folderBMode';
+			const langKey = which === 'A' ? 'folderALang' : 'folderBLang';
+			const nonLangKey = which === 'A' ? 'folderANonLang' : 'folderBNonLang';
+			const backupKey = which === 'A' ? 'folderABackup' : 'folderBBackup';
+			const d = decideChildScopeAction({
+				explicitStudyMode: s[modeKey],
+				inheritedMode: wsEffective,
+				langValue: s[langKey],
+				nonLangValue: s[nonLangKey],
+				hasBackup: s[backupKey] !== undefined,
+			});
+			if (d.action === 'sync' && d.mode) {
+				const p = planInlineSuggestSync({
+					mode: d.mode,
+					target: 'workspaceFolder',
+					currentAtTarget: s[langKey],
+					scopeNonLangValue: s[nonLangKey],
+					backup: s[backupKey],
+					parentIsExam: wsEffective === 'exam',
+					parentNonExamEffective: resolveParentNonExamEffective({
+						wsBackup: s.wsBackup,
+						wsLanguageValue: s.wsLang,
+						wsValue: s.wsNonLang,
+						globalBackup: s.globalBackup,
+						globalLanguageValue: s.globalLang,
+						defaultValue: true,
+					}),
+				});
+				if (p.writeBackup) {
+					s[backupKey] = p.nextBackup;
+				}
+				if (p.writeConfig) {
+					s[langKey] = p.nextConfigValue;
+				}
+			} else if (d.action === 'restore' && s[backupKey] !== undefined) {
+				const orig = s[backupKey]!.value;
+				s[backupKey] = undefined;
+				s[langKey] = orig;
+			}
+		};
+
+		syncFolder('A');
+		syncFolder('B');
+	};
+
+	const baseSim = (): MultiRootSim => ({
+		globalMode: undefined,
+		wsMode: undefined,
+		folderAMode: undefined,
+		folderBMode: undefined,
+		globalLang: true,
+		wsLang: undefined,
+		wsNonLang: undefined,
+		folderALang: undefined,
+		folderANonLang: undefined,
+		folderBLang: undefined,
+		folderBNonLang: undefined,
+		globalBackup: undefined,
+		wsBackup: undefined,
+		folderABackup: undefined,
+		folderBBackup: undefined,
+	});
+
+	// 1. Workspace = Exam, Folder A = Practice, Folder B has NO studyMode + manual [telu-pseudo] inlineSuggest = true
+	const wsExam = baseSim();
+	wsExam.wsMode = 'exam';
+	wsExam.folderAMode = 'practice';
+	wsExam.folderBLang = true;
+	syncMultiRoot(wsExam);
+	assert.equal(effectiveA(wsExam), true, 'Folder A Practice stays true');
+	assert.equal(effectiveB(wsExam), false, 'Folder B inheriting Workspace Exam must be suppressed to false');
+	assert.deepEqual(wsExam.folderBBackup, { value: true }, 'Folder B manual true must be backed up');
+	for (let i = 0; i < 4; i++) {
+		syncMultiRoot(wsExam);
+		assert.equal(effectiveB(wsExam), false);
+		assert.deepEqual(wsExam.folderBBackup, { value: true });
+	}
+	wsExam.wsMode = 'practice';
+	syncMultiRoot(wsExam);
+	assert.equal(effectiveB(wsExam), true, 'Folder B must restore manual true when Workspace returns to Practice');
+	assert.equal(wsExam.folderBLang, true, 'Folder B language setting must be restored to explicit true');
+	assert.equal(wsExam.folderBBackup, undefined, 'Folder B backup must be cleared after restore');
+	// Second cycle Practice -> Exam -> Practice
+	wsExam.wsMode = 'exam';
+	syncMultiRoot(wsExam);
+	assert.equal(effectiveB(wsExam), false, 'Second cycle Workspace Exam must suppress Folder B again');
+	wsExam.wsMode = 'practice';
+	syncMultiRoot(wsExam);
+	assert.equal(effectiveB(wsExam), true, 'Second cycle Workspace Practice must restore Folder B true again');
+
+	// 2. Global = Exam, Workspace unset, Folder B has NO studyMode + manual [telu-pseudo] inlineSuggest = true
+	const globalExam = baseSim();
+	globalExam.globalMode = 'exam';
+	globalExam.folderBLang = true;
+	syncMultiRoot(globalExam);
+	assert.equal(effectiveB(globalExam), false, 'Folder B inheriting Global Exam must be suppressed to false');
+	assert.equal(globalExam.wsLang, undefined, 'Clean Workspace settings must not be polluted');
+	assert.equal(globalExam.wsBackup, undefined, 'Clean Workspace must have no backup');
+	assert.deepEqual(globalExam.folderBBackup, { value: true });
+	globalExam.globalMode = 'practice';
+	syncMultiRoot(globalExam);
+	assert.equal(effectiveB(globalExam), true, 'Folder B must restore manual true when Global returns to Practice');
+	assert.equal(globalExam.folderBLang, true);
+	assert.equal(globalExam.folderBBackup, undefined);
+
+	// 3. Workspace = Exam, Folder B has NO studyMode + non-language editor.inlineSuggest.enabled = true
+	const nonLang = baseSim();
+	nonLang.wsMode = 'exam';
+	nonLang.folderBNonLang = true;
+	syncMultiRoot(nonLang);
+	assert.equal(effectiveB(nonLang), false, 'Non-language Folder B true must be suppressed during inherited Exam');
+	assert.deepEqual(nonLang.folderBBackup, { value: undefined });
+	nonLang.wsMode = 'practice';
+	syncMultiRoot(nonLang);
+	assert.equal(nonLang.folderBLang, undefined, 'Temporary language override must be removed on Practice');
+	assert.equal(effectiveB(nonLang), true, 'Effective Folder B returns to true via non-language setting');
+	assert.equal(nonLang.folderBBackup, undefined);
+
+	// 4. Clean Folder B (no inlineSuggest) and manual-false Folder B stay untouched (noop) under inherited Exam
+	assert.deepEqual(
+		decideChildScopeAction({
+			explicitStudyMode: undefined,
+			inheritedMode: 'exam',
+			langValue: undefined,
+			nonLangValue: undefined,
+			hasBackup: false,
+		}),
+		{ action: 'noop' }
+	);
+	assert.deepEqual(
+		decideChildScopeAction({
+			explicitStudyMode: undefined,
+			inheritedMode: 'exam',
+			langValue: false,
+			nonLangValue: true,
+			hasBackup: false,
+		}),
+		{ action: 'noop' }
+	);
+
+	// 5. Global = Exam, Workspace has NO studyMode + manual [telu-pseudo] inlineSuggest = true, Folder A = Practice, Folder B clean
+	const wsManualTrue = baseSim();
+	wsManualTrue.globalMode = 'exam';
+	wsManualTrue.wsLang = true;
+	wsManualTrue.folderAMode = 'practice';
+	syncMultiRoot(wsManualTrue);
+	assert.equal(effectiveB(wsManualTrue), false, 'Workspace inheriting Global Exam must suppress its manual true');
+	assert.equal(effectiveA(wsManualTrue), true, 'Folder A explicit Practice still recovers true');
+	assert.deepEqual(wsManualTrue.wsBackup, { value: true });
+	assert.equal(wsManualTrue.folderBLang, undefined, 'Clean Folder B stays untouched');
+	wsManualTrue.globalMode = 'practice';
+	syncMultiRoot(wsManualTrue);
+	assert.equal(wsManualTrue.wsLang, true, 'Workspace manual true must be restored when Global returns to Practice');
+	assert.equal(wsManualTrue.wsBackup, undefined);
+	assert.equal(wsManualTrue.folderALang, undefined);
+
+	// 6. Cross-workspace: Folder B suppressed via multi-root Exam, then opened standalone (workspaceState wiped, folder backup preserved in globalState)
+	const crossGlobalStore = new Map<string, InlineSuggestBackup>();
+	const folderBKey = 'inlineSuggestBackup:folder:/tmp/folderb';
+	// Multi-root Exam suppresses Folder B manual true -> persists backup under global folder key
+	let folderBDiskLang: boolean | undefined = true;
+	const multiPlan = planInlineSuggestSync({
+		mode: 'exam',
+		target: 'workspaceFolder',
+		currentAtTarget: folderBDiskLang,
+		backup: crossGlobalStore.get(folderBKey),
+		parentIsExam: true,
+		parentNonExamEffective: true,
+	});
+	if (multiPlan.writeBackup && multiPlan.nextBackup) {
+		crossGlobalStore.set(folderBKey, multiPlan.nextBackup);
+	}
+	if (multiPlan.writeConfig) {
+		folderBDiskLang = multiPlan.nextConfigValue;
+	}
+	assert.equal(folderBDiskLang, false);
+	assert.deepEqual(crossGlobalStore.get(folderBKey), { value: true });
+
+	// Standalone Folder B opens in Practice (no workspace Exam) -> looks up same global folder key and restores true
+	const standaloneDecision = decideChildScopeAction({
+		explicitStudyMode: undefined,
+		inheritedMode: 'practice',
+		langValue: folderBDiskLang,
+		nonLangValue: undefined,
+		hasBackup: crossGlobalStore.has(folderBKey),
+	});
+	assert.deepEqual(standaloneDecision, { action: 'restore' });
+	const restoredVal = crossGlobalStore.get(folderBKey)!.value;
+	folderBDiskLang = restoredVal;
+	crossGlobalStore.delete(folderBKey);
+	assert.equal(folderBDiskLang, true, 'Standalone Folder B must restore manual true from global folder backup');
+	assert.equal(crossGlobalStore.has(folderBKey), false);
+});
+
+runTest('audit 79bdee6 fix 1: exponentiation ^ converts to math.Pow (int & real) with right-associativity and builds/runs in Go', () => {
+	const src = [
+		'procedure kuadrat(in/out v : integer)',
+		'algoritma',
+		'    v <- v ^ 2',
+		'endprocedure',
+		'',
+		'function pangkatTiga(n : integer) -> integer',
+		'algoritma',
+		'    return n ^ 3',
+		'endfunction',
+		'',
+		'program UjiPangkat',
+		'kamus',
+		'    x, y, i, math : integer',
+		'    a, b, r1, r2, r3, r4, r5 : real',
+		'    T : array [1..10] of integer',
+		'algoritma',
+		'    x <- 2 ^ 3',
+		'    y <- 2 ^ 3 ^ 2',
+		'    math <- (1 + 2) ^ 2',
+		'    a <- 2.5',
+		'    b <- 3.0',
+		'    r1 <- a ^ b',
+		'    r2 <- 2 ^ -3',
+		'    r3 <- -2 ^ 2',
+		'    r4 <- (-2) ^ 2',
+		'    r5 <- x ^ 2',
+		'    T[2 ^ 2 + 1] <- 42',
+		'    kuadrat(math)',
+		'    for i <- 1 to 2 ^ 2 do',
+		'        T[i] <- i',
+		'    endfor',
+		'    output(x, y, math, pangkatTiga(3), r1, r2, r3, r4, r5, T[2 ^ 2], T[5])',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Valid ^ program must have 0 strict lint issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('"math"'), 'Generated Go must import "math"');
+	assert.ok(goCode.includes('"fmt"'), 'Generated Go must import "fmt"');
+	assert.ok(goCode.includes('math.Pow('), 'Generated Go must use math.Pow');
+	assert.ok(!goCode.includes('2 ^ 3'), 'Generated Go must not emit Go XOR ^ for exponentiation');
+	assert.ok(goCode.includes('var x, y, i, math_ int'), 'User variable named math must be sanitized when math package is imported');
+	verifyGoProgram('audit-79bdee6-pow', goCode, '8 512 81 27 15.625 0.125 -4 4 64 4 42');
+
+	// Math-only program without fmt must only import "math" (no unused "fmt")
+	const mathOnly = [
+		'function f(x : real) -> real',
+		'algoritma',
+		'    return x ^ 2',
+		'endfunction',
+		'program OnlyMath',
+		'kamus',
+		'    r : real',
+		'algoritma',
+		'    r <- f(3.0)',
+		'    if r == 9.0 then',
+		'        r <- r ^ 0.5',
+		'    endif',
+		'endprogram',
+	].join('\n');
+	const mathOnlyGo = convertPseudocodeToGo(mathOnly);
+	assert.ok(mathOnlyGo.includes('import "math"'), 'Math-only Go must emit import "math"');
+	assert.ok(!mathOnlyGo.includes('"fmt"'), 'Math-only Go must not emit unused fmt import');
+	verifyGoProgram('audit-79bdee6-pow-math-only', mathOnlyGo);
+});
+
+runTest('audit 79bdee6 fix 2: not precedence wraps comparisons as !(x == y) per Spec 4.4 and compiles in Go', () => {
+	const src = [
+		'function beda(a, b : integer) -> boolean',
+		'algoritma',
+		'    return not a == b',
+		'endfunction',
+		'',
+		'program UjiNotPrecedence',
+		'kamus',
+		'    x, y, z : integer',
+		'    ok, found : boolean',
+		'algoritma',
+		'    x <- 3',
+		'    y <- 5',
+		'    z <- 1',
+		'    found <- false',
+		'    ok <- not x == y',
+		'    if not x == y then',
+		'        output("A")',
+		'    else if not x != y then',
+		'        output("B")',
+		'    endif',
+		'    if not x == y and z > 0 then',
+		'        output("C")',
+		'    endif',
+		'    if not (x == y) and not(x > y) and not found then',
+		'        output("D")',
+		'    endif',
+		'    if not x + 2 == y then',
+		'        output("E")',
+		'    endif',
+		'    if not 2 ^ 3 == 9 then',
+		'        output("F")',
+		'    endif',
+		'    while not x == y do',
+		'        x <- x + 1',
+		'    endwhile',
+		'    repeat',
+		'        z <- z + 1',
+		'    until not z < 3',
+		'    output(ok, beda(1, 2), x, z)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Valid not-comparison program must have 0 strict lint issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('if !(x == y) {'), `Expected 'if !(x == y) {' in Go:\n${goCode}`);
+	assert.ok(goCode.includes('} else if !(x != y) {'), `Expected '} else if !(x != y) {' in Go:\n${goCode}`);
+	assert.ok(goCode.includes('if !(x == y) && z > 0 {'), `Expected 'if !(x == y) && z > 0 {' in Go:\n${goCode}`);
+	assert.ok(goCode.includes('if !(x == y) && !(x > y) && !found {'), `Expected clean parens and !found in Go:\n${goCode}`);
+	assert.ok(goCode.includes('for !(x == y) {'), `Expected 'for !(x == y) {' in Go:\n${goCode}`);
+	assert.ok(goCode.includes('if !(z < 3) {'), `Expected 'if !(z < 3) {' in Go:\n${goCode}`);
+	assert.ok(goCode.includes('return !(a == b)'), `Expected 'return !(a == b)' in Go:\n${goCode}`);
+	assert.ok(!goCode.includes('!x == y'), 'Must never emit invalid !x == y');
+	verifyGoProgram(
+		'audit-79bdee6-not-precedence',
+		goCode,
+		['A', 'C', 'D', 'F', 'true true 5 3'].join('\n')
+	);
+});
+
+runTest('audit 79bdee6 fix 3: assignment operator <- / ← / := inside conditions or expressions is flagged in strict & relaxed', () => {
+	const invalidCases: { name: string; body: string }[] = [
+		{ name: 'if <-', body: 'if x <- 1 then\n    output(x)\nendif' },
+		{ name: 'if ←', body: 'if x ← 1 then\n    output(x)\nendif' },
+		{ name: 'if :=', body: 'if x := 1 then\n    output(x)\nendif' },
+		{ name: 'else if <-', body: 'if x == 0 then\n    output(x)\nelse if x <- 1 then\n    output(x)\nendif' },
+		{ name: 'elseif <-', body: 'if x == 0 then\n    output(x)\nelseif x <- 1 then\n    output(x)\nendif' },
+		{ name: 'while <-', body: 'while x <- 1 do\n    output(x)\nendwhile' },
+		{ name: 'until <-', body: 'repeat\n    output(x)\nuntil x <- 1' },
+		{ name: 'output <-', body: 'output(x <- 1)' },
+		{ name: 'chained <-', body: 'y <- x <- 1' },
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const tc of invalidCases) {
+			const doc = [
+				'program UjiAssignInCond',
+				'kamus',
+				'    x, y : integer',
+				'algoritma',
+				'    x <- 0',
+				'    y <- 0',
+				...tc.body.split('\n').map((l) => `    ${l}`),
+				'endprogram',
+			].join('\n');
+			const issues = analyzeTeluDocument(doc, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'assignment-in-expression' && iss.severity === 'error'),
+				`[${mode}] ${tc.name} must flag assignment-in-expression error, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+
+	// Valid negative comparisons (with space `< -1`, `<= -1`, `< (-1)`) and string literal `"<-"` must remain 0 issues
+	const validDoc = [
+		'program UjiValidNegCmp',
+		'kamus',
+		'    x : integer',
+		'    s : string',
+		'algoritma',
+		'    x <- 0',
+		'    s <- "<-"',
+		'    if x < -1 or x <= -5 or x < (-1) or s == "<-" then',
+		'        output(x)',
+		'    endif',
+		'endprogram',
+	].join('\n');
+	for (const mode of ['strict', 'relaxed'] as const) {
+		assert.deepEqual(analyzeTeluDocument(validDoc, mode), [], `[${mode}] valid < -1 and "<-" must pass`);
+	}
+});
+
+runTest('audit 79bdee6 fix 4: function missing -> return type is flagged in strict & relaxed and Go converter keeps body scoped', () => {
+	const invalidFunctions: { name: string; src: string }[] = [
+		{
+			name: 'missing -> type',
+			src: [
+				'function f(a : integer)',
+				'algoritma',
+				'    return a + 1',
+				'endfunction',
+			].join('\n'),
+		},
+		{
+			name: 'empty after ->',
+			src: [
+				'function f(a : integer) ->',
+				'algoritma',
+				'    return a + 1',
+				'endfunction',
+			].join('\n'),
+		},
+		{
+			name: 'colon instead of ->',
+			src: [
+				'function f(a : integer) : integer',
+				'algoritma',
+				'    return a + 1',
+				'endfunction',
+			].join('\n'),
+		},
+		{
+			name: 'zero-param missing ->',
+			src: [
+				'function f()',
+				'algoritma',
+				'    return 1',
+				'endfunction',
+			].join('\n'),
+		},
+		{
+			name: 'multiline header missing ->',
+			src: [
+				'function f(',
+				'    a : integer,',
+				'    b : integer',
+				')',
+				'algoritma',
+				'    return a + b',
+				'endfunction',
+			].join('\n'),
+		},
+		{
+			name: 'forward function in kamus missing ->',
+			src: [
+				'program P',
+				'kamus',
+				'    function f(a : integer)',
+				'    x : integer',
+				'algoritma',
+				'    x <- 1',
+				'endprogram',
+			].join('\n'),
+		},
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const tc of invalidFunctions) {
+			const issues = analyzeTeluDocument(tc.src, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'missing-return-type' && iss.severity === 'error'),
+				`[${mode}] ${tc.name} must flag missing-return-type error, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+
+	// Valid functions (ASCII ->, Unicode →, custom type, array return, multiline header) must pass with 0 issues
+	const validFuncs = [
+		'type tabInt : array [1..5] of integer',
+		'',
+		'function f1(a : integer) -> integer',
+		'algoritma',
+		'    return a',
+		'endfunction',
+		'',
+		'function f2(a : real) → real',
+		'algoritma',
+		'    return a',
+		'endfunction',
+		'',
+		'function f3(',
+		'    a : integer,',
+		'    b : integer',
+		') -> tabInt',
+		'kamus',
+		'    T : tabInt',
+		'algoritma',
+		'    T[1] <- a + b',
+		'    return T',
+		'endfunction',
+		'',
+		'program UjiValidFuncs',
+		'kamus',
+		'    function f1(a : integer) -> integer',
+		'    x : integer',
+		'algoritma',
+		'    x <- f1(1)',
+		'    output(x)',
+		'endprogram',
+	].join('\n');
+	for (const mode of ['strict', 'relaxed'] as const) {
+		assert.deepEqual(analyzeTeluDocument(validFuncs, mode), [], `[${mode}] valid functions must have 0 issues`);
+	}
+
+	// Go converter must not spill body of malformed `function f(a : integer)` to top-level
+	const malformedGo = convertPseudocodeToGo(
+		[
+			'function f(a : integer)',
+			'kamus',
+			'    x : integer',
+			'algoritma',
+			'    x <- a + 1',
+			'    return x',
+			'endfunction',
+		].join('\n')
+	);
+	assert.ok(
+		malformedGo.includes('func f(a int) /* TODO: tambahkan tipe kembalian (-> tipe) */ {'),
+		`Expected scoped func fallback header in Go:\n${malformedGo}`
+	);
+	assert.ok(malformedGo.includes('\tvar x int'), 'Local kamus must remain indented inside func body');
+	assert.ok(malformedGo.includes('\tx = a + 1'), 'Local statements must remain indented inside func body');
+	assert.ok(malformedGo.includes('\treturn x'), 'Return statement must remain indented inside func body');
+});
+
+runTest('audit 36f120e fix 1 (O2-24): ^ in input(...) and out/in/out pointer argument indices builds & runs in Go', () => {
+	const src = [
+		'type barang <',
+		'    harga : integer',
+		'>',
+		'',
+		'procedure tambahSatu(in/out v : integer)',
+		'algoritma',
+		'    v <- v + 1',
+		'endprocedure',
+		'',
+		'program UjiInputPtrPow',
+		'kamus',
+		'    T : array [1..8] of integer',
+		'    M : array [1..4, 1..4] of integer',
+		'    B : array [1..8] of barang',
+		'algoritma',
+		'    input(T[2 ^ 3])',
+		'    tambahSatu(T[2 ^ 3])',
+		'    input(M[2 ^ 2, 2 ^ 1])',
+		'    input(B[2 ^ 3].harga)',
+		'    output(T[8], T[1], M[4, 2], B[8].harga)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Valid input/pointer ^ index program must have 0 strict issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('fmt.Scan(&T[int(math.Pow(float64(2), float64(3)))])'), `Expected math.Pow in fmt.Scan:\n${goCode}`);
+	assert.ok(goCode.includes('tambahSatu(&T[int(math.Pow(float64(2), float64(3)))])'), `Expected math.Pow in pointer arg:\n${goCode}`);
+	assert.ok(!goCode.includes('2 ^ 3'), 'Must not leave Go XOR ^ in input/pointer indices');
+	verifyGoProgram('audit-36f120e-o2-24', goCode, '100 0 55 777', '99 55 777\n');
+});
+
+runTest('audit 36f120e fix 2 (O2-25): constant integer power folds to Go const usable as array size without unused math import', () => {
+	const src = [
+		'constant BASE : integer = 2',
+		'constant N : integer = BASE ^ 3',
+		'constant K : integer = 2 ^ 3',
+		'constant R : real = 2 ^ -3',
+		'type tabN : array [1..N] of integer',
+		'',
+		'program UjiConstPowArray',
+		'kamus',
+		'    A : tabN',
+		'    B : array [1..K] of integer',
+		'    C : array [0..N-1] of integer',
+		'    D : array [1..2 ^ 2] of integer',
+		'algoritma',
+		'    A[8] <- 88',
+		'    B[8] <- 77',
+		'    C[7] <- 66',
+		'    D[4] <- 44',
+		'    output(N, K, R, A[8], B[8], C[7], D[4])',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Valid constant ^ array size program must have 0 strict issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('const N int = 8'), `Expected folded const N int = 8:\n${goCode}`);
+	assert.ok(goCode.includes('const K int = 8'), `Expected folded const K int = 8:\n${goCode}`);
+	assert.ok(goCode.includes('const R float64 = 0.125'), `Expected folded const R float64 = 0.125:\n${goCode}`);
+	assert.ok(!goCode.includes('var N int'), 'Constant integer power must stay const, not var');
+	assert.ok(!goCode.includes('"math"'), 'Fully folded constant powers must not emit unused "math" import');
+	verifyGoProgram('audit-36f120e-o2-25', goCode, '8 8 0.125 88 77 66 44');
+});
+
+runTest('audit 36f120e fix 3 (O2-12): math + math_ and range + range_ + range__ avoid duplicate Go declarations', () => {
+	const src = [
+		'procedure tambah(in/out math : integer, in math_ : integer)',
+		'algoritma',
+		'    math <- math + math_',
+		'endprocedure',
+		'',
+		'program UjiCollision',
+		'kamus',
+		'    math, math_ : integer',
+		'    range, range_, range__ : integer',
+		'algoritma',
+		'    math <- 2 ^ 3',
+		'    math_ <- 10',
+		'    tambah(math, math_)',
+		'    range <- 1',
+		'    range_ <- 2',
+		'    range__ <- 3',
+		'    output(math, math_, range, range_, range__)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Reserved + underscore identifier program must have 0 strict issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('var math__, math_ int'), `Expected collision-free math__, math_:\n${goCode}`);
+	assert.ok(goCode.includes('var range___, range_, range__ int'), `Expected collision-free range___:\n${goCode}`);
+	assert.ok(goCode.includes('math.Pow('), 'Imported math.Pow must remain intact');
+	verifyGoProgram('audit-36f120e-o2-12', goCode, '18 10 1 2 3');
+});
+
+runTest('audit 36f120e notes: malformed function parens do not emit missing-return-type & string literal __TELU_MATH_POW__ stays intact', () => {
+	const malformedParenHeaders = [
+		'function f(a : integer -> integer',
+		'function f(a : integer)) -> integer',
+		'function f((a : integer)) -> integer',
+		'function f a : integer) -> integer',
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const header of malformedParenHeaders) {
+			const doc = [header, 'algoritma', '    return a', 'endfunction'].join('\n');
+			const issues = analyzeTeluDocument(doc, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'invalid-function-header'),
+				`[${mode}] '${header}' must flag invalid-function-header, got: ${JSON.stringify(issues)}`
+			);
+			assert.ok(
+				!issues.some((iss) => iss.code === 'missing-return-type'),
+				`[${mode}] '${header}' has -> integer so must NOT flag missing-return-type, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+
+	const sentinelLiteralSrc = [
+		'program UjiSentinelLiteral',
+		'kamus',
+		'    s : string',
+		'    x : integer',
+		'algoritma',
+		'    s <- "__TELU_MATH_POW__(2, 3)"',
+		'    x <- 2 ^ 3',
+		'    output(s, x)',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(sentinelLiteralSrc, 'strict'), []);
+	const goCode = convertPseudocodeToGo(sentinelLiteralSrc);
+	assert.ok(
+		goCode.includes('"__TELU_MATH_POW__(2, 3)"'),
+		`String literal containing sentinel must not be altered:\n${goCode}`
+	);
+	verifyGoProgram('audit-36f120e-sentinel-literal', goCode, '__TELU_MATH_POW__(2, 3) 8');
+});
+
+runTest('audit 526db51 fix 1 (O2-29): local constant scope does not leak between functions', () => {
+	const src = [
+		'program Cek',
+		'kamus',
+		'algoritma',
+		'    output(A(), B())',
+		'endprogram',
+		'',
+		'function A() -> integer',
+		'kamus',
+		'    constant BASE : integer = 3',
+		'algoritma',
+		'    return BASE',
+		'endfunction',
+		'',
+		'function B() -> real',
+		'kamus',
+		'    constant BASE : real = 1.5',
+		'    constant S : real = BASE ^ 2',
+		'algoritma',
+		'    return S',
+		'endfunction',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Valid scoped-constant program must have 0 strict issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('const S float64 = 2.25'), `Expected local real BASE ^ 2 = 2.25:\n${goCode}`);
+	verifyGoProgram('audit-526db51-o2-29', goCode, '3 2.25');
+
+	// Also verify local constant shadows a global constant of the same name
+	const shadowSrc = [
+		'constant BASE : integer = 10',
+		'program CekShadow',
+		'kamus',
+		'algoritma',
+		'    output(BASE, C())',
+		'endprogram',
+		'',
+		'function C() -> real',
+		'kamus',
+		'    constant BASE : real = 1.5',
+		'    constant S : real = BASE ^ 2',
+		'algoritma',
+		'    return S',
+		'endfunction',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(shadowSrc, 'strict'), []);
+	verifyGoProgram('audit-526db51-o2-29-shadow', convertPseudocodeToGo(shadowSrc), '10 2.25');
+});
+
+runTest('audit 526db51 fix 2 (O2-26): multiline malformed function headers with -> integer do not emit missing-return-type', () => {
+	const malformedMultilineHeaders = [
+		'function jumlah(x : integer,\n    y : integer -> integer',
+		'function jumlah(x : integer,\n    y : integer)) -> integer',
+		'function jumlah((x : integer,\n    y : integer) -> integer',
+		'function jumlah x : integer,\n    y : integer) -> integer',
+		'function jumlah(\n    x : integer,\n    y : integer -> integer',
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const header of malformedMultilineHeaders) {
+			const doc = [header, 'algoritma', '    return x + y', 'endfunction'].join('\n');
+			const issues = analyzeTeluDocument(doc, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'invalid-function-header'),
+				`[${mode}] multiline '${header}' must flag invalid-function-header, got: ${JSON.stringify(issues)}`
+			);
+			assert.ok(
+				!issues.some((iss) => iss.code === 'missing-return-type'),
+				`[${mode}] multiline '${header}' has -> integer so must NOT flag missing-return-type, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+
+	// Valid multiline header where `-> integer` is on the line after `)` must pass with 0 issues
+	const validNextLineArrow = [
+		'function jumlah(',
+		'    x : integer,',
+		'    y : integer',
+		')',
+		'-> integer',
+		'algoritma',
+		'    return x + y',
+		'endfunction',
+	].join('\n');
+	for (const mode of ['strict', 'relaxed'] as const) {
+		assert.deepEqual(analyzeTeluDocument(validNextLineArrow, mode), []);
+	}
+});
+
+runTest('audit 526db51 fix 3 (O2-30): array [0..N] allocates [N + 1] slots so T[N] compiles and runs in Go', () => {
+	const src = [
+		'constant N : integer = 5',
+		'type tabZero : array [0..N] of integer',
+		'',
+		'program UjiZeroToN',
+		'kamus',
+		'    T : tabZero',
+		'    U : array [0..N] of integer',
+		'    V : array [0..N-1] of integer',
+		'algoritma',
+		'    T[0] <- 10',
+		'    T[N] <- 50',
+		'    U[N] <- 60',
+		'    V[N - 1] <- 40',
+		'    output(T[0], T[N], U[N], V[N - 1])',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('type tabZero [N + 1]int'), `Expected [N + 1]int for 0..N:\n${goCode}`);
+	assert.ok(goCode.includes('var U [N + 1]int'), `Expected var U [N + 1]int for 0..N:\n${goCode}`);
+	assert.ok(goCode.includes('var V [N]int'), `Expected var V [N]int preserved for 0..N-1:\n${goCode}`);
+	verifyGoProgram('audit-526db51-o2-30', goCode, '10 50 60 40');
+});
+
+runTest('audit 526db51 fix 4 (O2-31): chained real constants R = 1.5, S = R ^ 2, Z = S + 1 all remain Go const', () => {
+	const src = [
+		'constant R : real = 1.5',
+		'constant S : real = R ^ 2',
+		'constant Z : real = S + 1',
+		'',
+		'program UjiChainedRealConst',
+		'kamus',
+		'algoritma',
+		'    output(R, S, Z)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('const R float64 = 1.5'), `Expected const R:\n${goCode}`);
+	assert.ok(goCode.includes('const S float64 = 2.25'), `Expected folded const S:\n${goCode}`);
+	assert.ok(goCode.includes('const Z float64 = S + 1'), `Expected const Z:\n${goCode}`);
+	assert.ok(!goCode.includes('var S float64'), 'S must stay const, not var');
+	assert.ok(!goCode.includes('"math"'), 'Folded real constants must not emit unused "math" import');
+	verifyGoProgram('audit-526db51-o2-31', goCode, '1.5 2.25 3.25');
+});
+
+runTest('audit 526db51 fix 5 (O2-32): power assignment/return/param on named type alias (Bilangan : integer, Desimal : real) builds & runs in Go', () => {
+	const src = [
+		'type Bilangan : integer',
+		'type Desimal : real',
+		'',
+		'function pangkatBil(n : Bilangan) -> Bilangan',
+		'algoritma',
+		'    return n ^ 3',
+		'endfunction',
+		'',
+		'procedure cetakBil(in b : Bilangan)',
+		'algoritma',
+		'    output(b)',
+		'endprocedure',
+		'',
+		'program UjiTypeAliasPow',
+		'kamus',
+		'    x, y : Bilangan',
+		'    a, b : Desimal',
+		'    T : array [1..5] of Bilangan',
+		'algoritma',
+		'    x <- 2 ^ 3',
+		'    y <- x + 2 ^ 2',
+		'    T[1] <- 3 ^ 2',
+		'    a <- 2.5 ^ 2',
+		'    b <- a ^ 2',
+		'    cetakBil(2 ^ 4)',
+		'    output(x, y, T[1], pangkatBil(2), a, b)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('x = Bilangan(math.Pow(float64(2), float64(3)))'), `Expected Bilangan cast on pow:\n${goCode}`);
+	assert.ok(goCode.includes('a = Desimal(math.Pow(2.5, float64(2)))'), `Expected Desimal cast on pow:\n${goCode}`);
+	verifyGoProgram('audit-526db51-o2-32', goCode, '16\n8 12 9 8 6.25 39.0625');
+});
+
+runTest('audit 526db51 fix 6 (O2-12): functions/procedures named main and init are sanitized cleanly and compile/run in Go', () => {
+	const src = [
+		'function main(x : integer) -> integer',
+		'algoritma',
+		'    return x + 1',
+		'endfunction',
+		'',
+		'function init(x : integer) -> integer',
+		'algoritma',
+		'    return x * 2',
+		'endfunction',
+		'',
+		'function main_(x : integer) -> integer',
+		'algoritma',
+		'    return x + 10',
+		'endfunction',
+		'',
+		'program UjiMainInit',
+		'kamus',
+		'    a, b, c : integer',
+		'algoritma',
+		'    a <- main(5)',
+		'    b <- init(3)',
+		'    c <- main_(5)',
+		'    output(a, b, c)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('func main__(x int) int {'), `Expected collision-free func main__:\n${goCode}`);
+	assert.ok(goCode.includes('func init_(x int) int {'), `Expected sanitized func init_:\n${goCode}`);
+	assert.ok(goCode.includes('func main_(x int) int {'), `Expected user func main_ preserved:\n${goCode}`);
+	assert.ok(goCode.includes('func main() {'), 'Program entrypoint func main() must remain intact');
+	verifyGoProgram('audit-526db51-o2-12-main-init', goCode, '6 6 15');
+});
+
+runTest('audit 08d7daf fix 1 (O2-29): global constant scope is restored after endfunction/endprocedure', () => {
+	const src = [
+		'constant BASE : real = 2',
+		'function A() -> real',
+		'kamus',
+		'    constant BASE : real = 3',
+		'algoritma',
+		'    return BASE',
+		'endfunction',
+		'constant S : real = BASE ^ 2',
+		'program Uji',
+		'kamus',
+		'algoritma',
+		'    output(A(), S)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('const S float64 = 4'), `Expected global BASE ^ 2 = 4 after endfunction:\n${goCode}`);
+	verifyGoProgram('audit-08d7daf-o2-29-real', goCode, '3 4');
+
+	const intSrc = [
+		'constant K : integer = 2',
+		'procedure P()',
+		'kamus',
+		'    constant K : integer = 5',
+		'algoritma',
+		'    output(K)',
+		'endprocedure',
+		'constant N : integer = K ^ 3',
+		'program UjiIntScope',
+		'kamus',
+		'    T : array [1..N] of integer',
+		'algoritma',
+		'    P()',
+		'    T[8] <- N',
+		'    output(T[8])',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(intSrc, 'strict'), []);
+	const intGo = convertPseudocodeToGo(intSrc);
+	assert.ok(intGo.includes('const N int = 8'), `Expected global K ^ 3 = 8 after endprocedure:\n${intGo}`);
+	verifyGoProgram('audit-08d7daf-o2-29-int', intGo, '5\n8');
+});
+
+runTest('audit 08d7daf fix 2 (O2-33): converter joins function return arrow (-> and →) on next line cleanly', () => {
+	const src = [
+		'function jumlah(',
+		'    x : integer,',
+		'    y : integer',
+		')',
+		'-> integer',
+		'algoritma',
+		'    return x + y',
+		'endfunction',
+		'',
+		'function kali(',
+		'    a : real,',
+		'    b : real',
+		')',
+		'→ real',
+		'algoritma',
+		'    return a * b',
+		'endfunction',
+		'',
+		'function tambahSatu(n : integer)',
+		'-> integer',
+		'algoritma',
+		'    return n + 1',
+		'endfunction',
+		'',
+		'program UjiNextLineArrow',
+		'kamus',
+		'algoritma',
+		'    output(jumlah(3, 4), kali(2.5, 4.0), tambahSatu(9))',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(!goCode.includes('TODO:'), `Must not emit TODO for next-line return arrows:\n${goCode}`);
+	assert.ok(goCode.includes('func jumlah(x int, y int) int {'), `Expected joined func jumlah:\n${goCode}`);
+	assert.ok(goCode.includes('func kali(a float64, b float64) float64 {'), `Expected joined func kali:\n${goCode}`);
+	assert.ok(goCode.includes('func tambahSatu(n int) int {'), `Expected joined func tambahSatu:\n${goCode}`);
+	verifyGoProgram('audit-08d7daf-o2-33', goCode, '7 10 10');
+});
+
+runTest('audit 08d7daf fix 3 (O2-32): power on compound real-alias expressions (x + 1) ^ 2 and (-x) ^ 2 compiles & runs in Go', () => {
+	const src = [
+		'type Desimal : real',
+		'program UjiDesimalExprPow',
+		'kamus',
+		'    x, y, z : Desimal',
+		'algoritma',
+		'    x <- 2.5',
+		'    y <- (x + 1) ^ 2',
+		'    z <- (-x) ^ 2',
+		'    output(y, z)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(
+		goCode.includes('y = Desimal(math.Pow(float64(x + 1), float64(2)))'),
+		`Expected float64 cast around (x + 1):\n${goCode}`
+	);
+	assert.ok(
+		goCode.includes('z = Desimal(math.Pow(float64(-x), float64(2)))'),
+		`Expected float64 cast around (-x):\n${goCode}`
+	);
+	verifyGoProgram('audit-08d7daf-o2-32-desimal-expr', goCode, '12.25 6.25');
+});
+
+runTest('audit 08d7daf fix 4 (O2-26): 3-line function headers without opening ( emit invalid-function-header, not missing-return-type', () => {
+	const cases = [
+		'function jumlah x : integer,\n    y : integer,\n    z : integer) -> integer',
+		'function jumlah\n    x : integer,\n    y : integer) -> integer',
+		'function jumlah x : integer\n    y : integer\n    z : integer) -> integer',
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const header of cases) {
+			const doc = [header, 'algoritma', '    return x + y', 'endfunction'].join('\n');
+			const issues = analyzeTeluDocument(doc, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'invalid-function-header'),
+				`[${mode}] 3-line '${header}' must emit invalid-function-header, got: ${JSON.stringify(issues)}`
+			);
+			assert.ok(
+				!issues.some((iss) => iss.code === 'missing-return-type'),
+				`[${mode}] 3-line '${header}' has -> integer so must NOT emit missing-return-type, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+});
+
+runTest('audit 08d7daf fix 5 (O2-34): malformed forward function in kamus with -> integer does not swallow next variable declaration', () => {
+	const cases = [
+		[
+			'program UjiKamusForward',
+			'kamus',
+			'    function f(a : integer -> integer',
+			'    hasil : integer',
+			'algoritma',
+			'    hasil <- 1',
+			'    output(hasil)',
+			'endprogram',
+		].join('\n'),
+		[
+			'program UjiKamusForwardMulti',
+			'kamus',
+			'    function f(a : integer,',
+			'        b : integer -> integer',
+			'    hasil : integer',
+			'algoritma',
+			'    hasil <- 2',
+			'    output(hasil)',
+			'endprogram',
+		].join('\n'),
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const doc of cases) {
+			const issues = analyzeTeluDocument(doc, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'invalid-function-header'),
+				`[${mode}] must flag invalid-function-header, got: ${JSON.stringify(issues)}`
+			);
+			assert.ok(
+				!issues.some((iss) => iss.code === 'undeclared-variable'),
+				`[${mode}] 'hasil' must remain declared in kamus (no undeclared-variable), got: ${JSON.stringify(issues)}`
+			);
+			assert.ok(
+				!issues.some((iss) => iss.code === 'missing-return-type'),
+				`[${mode}] must NOT emit missing-return-type when -> integer is present, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+});
+
+runTest('audit 1a31c8d fix 1 (O2-35): mixed real-alias (Desimal) and integer operations cast to Desimal with & without ^', () => {
+	const src = [
+		'type Desimal : real',
+		'program UjiDesimalMixedInt',
+		'kamus',
+		'    x, y1, y2, y3, y4, y5 : Desimal',
+		'    n : integer',
+		'algoritma',
+		'    x <- 2.5',
+		'    n <- 1',
+		'    y1 <- x + n',
+		'    y2 <- n + x',
+		'    y3 <- (x + n) ^ 2',
+		'    y4 <- (n + x) ^ 2',
+		'    y5 <- n',
+		'    if x > n then',
+		'        output(y1, y2, y3, y4, y5, x + n)',
+		'    endif',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('y1 = x + Desimal(n)'), `Expected Desimal(n) in y1 = x + n:\n${goCode}`);
+	assert.ok(goCode.includes('y2 = Desimal(n) + x'), `Expected Desimal(n) in y2 = n + x:\n${goCode}`);
+	assert.ok(
+		goCode.includes('y3 = Desimal(math.Pow(float64(x + Desimal(n)), float64(2)))'),
+		`Expected Desimal(n) inside (x + n) ^ 2:\n${goCode}`
+	);
+	assert.ok(!goCode.includes('x + float64(n)'), `Must not emit mismatched x + float64(n):\n${goCode}`);
+	verifyGoProgram('audit-1a31c8d-o2-35', goCode, '3.5 3.5 12.25 12.25 1 3.5');
+});
+
+runTest('audit 1a31c8d fix 2 (O2-34): multiline kamus forward function missing -> does not swallow subsequent var/const declarations', () => {
+	const doc = [
+		'program UjiKamusMultiMissingArrow',
+		'kamus',
+		'    function f(',
+		'        a : integer',
+		'    )',
+		'    hasil : integer',
+		'    constant K : integer = (2 + 3)',
+		'algoritma',
+		'    hasil <- K',
+		'    output(hasil)',
+		'endprogram',
+	].join('\n');
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		const issues = analyzeTeluDocument(doc, mode);
+		assert.ok(
+			issues.some((iss) => iss.code === 'missing-return-type'),
+			`[${mode}] must flag missing-return-type on f, got: ${JSON.stringify(issues)}`
+		);
+		assert.ok(
+			!issues.some((iss) => iss.code === 'undeclared-variable'),
+			`[${mode}] 'hasil' and 'K' must remain declared (no undeclared-variable), got: ${JSON.stringify(issues)}`
+		);
+	}
 });
 
 console.log('\nAll Tel-U Pseudocode tests passed!');

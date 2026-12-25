@@ -28,18 +28,403 @@ const GO_RESERVED_IDENTS = new Set<string>([
 	'type',
 	'var',
 	'fmt',
+	'math',
+	'main',
+	'init',
 ]);
 
-/** Renames Go reserved keywords / `fmt` (e.g. `range` -> `range_`) so exported Go compiles cleanly */
-export function sanitizeGoIdent(name: string): string {
+/** Renames Go reserved keywords / imported packages (e.g. `range` -> `range_`), using `renameMap` to avoid collisions with existing identifiers like `math_` */
+export function sanitizeGoIdent(name: string, renameMap?: ReadonlyMap<string, string>): string {
+	const mapped = renameMap?.get(name);
+	if (mapped !== undefined) {
+		return mapped;
+	}
 	return GO_RESERVED_IDENTS.has(name) ? `${name}_` : name;
 }
 
 /** Sanitizes Go reserved identifiers across a code expression without touching string/char literals */
-function sanitizeGoIdentifiersInExpr(expr: string): string {
+function sanitizeGoIdentifiersInExpr(expr: string, renameMap?: ReadonlyMap<string, string>): string {
 	return transformOutsideLiterals(expr, (span) =>
-		span.replace(/\b([A-Za-z_]\w*)\b/g, (id) => sanitizeGoIdent(id))
+		span.replace(/\b([A-Za-z_]\w*)\b/g, (id) => sanitizeGoIdent(id, renameMap))
 	);
+}
+
+/** Builds a collision-free rename map for Go reserved identifiers present in source code (e.g. `math` + `math_` -> `math__`, `math_`) */
+function buildIdentRenameMap(rawLines: readonly string[]): Map<string, string> {
+	const allIdents = new Set<string>();
+	let inBlockComment: BlockCommentKind | null = null;
+
+	for (const original of rawLines) {
+		let lineForCode = original;
+		if (inBlockComment) {
+			const closeToken = inBlockComment === '{' ? '}' : '*/';
+			const closeIdx = original.indexOf(closeToken);
+			if (closeIdx === -1) {
+				continue;
+			}
+			inBlockComment = null;
+			lineForCode = original.slice(closeIdx + closeToken.length);
+		}
+		const split = splitCodeAndComment(lineForCode);
+		if (split.opensBlockComment) {
+			inBlockComment = split.opensBlockComment;
+		}
+		if (!split.code) {
+			continue;
+		}
+		transformOutsideLiterals(split.code, (span) => {
+			const re = /\b([A-Za-z_]\w*)\b/g;
+			let m: RegExpExecArray | null;
+			while ((m = re.exec(span)) !== null) {
+				allIdents.add(m[1]);
+			}
+			return span;
+		});
+	}
+
+	const usedIdents = new Set<string>(allIdents);
+	const renameMap = new Map<string, string>();
+	for (const id of allIdents) {
+		if (GO_RESERVED_IDENTS.has(id)) {
+			let candidate = `${id}_`;
+			while (usedIdents.has(candidate) || GO_RESERVED_IDENTS.has(candidate)) {
+				candidate += '_';
+			}
+			renameMap.set(id, candidate);
+			usedIdents.add(candidate);
+		}
+	}
+	return renameMap;
+}
+
+const MAX_CONST_POW_EXP = 62n;
+const MAX_CONST_INT_ABS = (1n << 62n) - 1n;
+
+type ConstToken =
+	| { kind: 'INT'; value: string }
+	| { kind: 'FLOAT'; value: string }
+	| { kind: 'IDENT'; value: string }
+	| { kind: 'OP'; value: string };
+
+function tokenizeConstExpr(expr: string): ConstToken[] | undefined {
+	const tokens: ConstToken[] = [];
+	let i = 0;
+	while (i < expr.length) {
+		const ch = expr[i];
+		if (/\s/.test(ch)) {
+			i++;
+			continue;
+		}
+		if (/\d/.test(ch)) {
+			const start = i;
+			while (i < expr.length && /\d/.test(expr[i])) {
+				i++;
+			}
+			if (expr[i] === '.' && /\d/.test(expr[i + 1] ?? '')) {
+				i++;
+				while (i < expr.length && /\d/.test(expr[i])) {
+					i++;
+				}
+				const expMatch = /^[eE][+-]?\d+/.exec(expr.slice(i));
+				if (expMatch) {
+					i += expMatch[0].length;
+				}
+				tokens.push({ kind: 'FLOAT', value: expr.slice(start, i) });
+			} else {
+				const expMatch = /^[eE][+-]?\d+/.exec(expr.slice(i));
+				if (expMatch) {
+					i += expMatch[0].length;
+					tokens.push({ kind: 'FLOAT', value: expr.slice(start, i) });
+				} else {
+					tokens.push({ kind: 'INT', value: expr.slice(start, i) });
+				}
+			}
+			continue;
+		}
+		if (/[A-Za-z_]/.test(ch)) {
+			const start = i;
+			while (i < expr.length && /[A-Za-z0-9_]/.test(expr[i])) {
+				i++;
+			}
+			const word = expr.slice(start, i);
+			const lower = word.toLowerCase();
+			if (lower === 'div' || lower === 'mod') {
+				tokens.push({ kind: 'OP', value: lower });
+			} else {
+				tokens.push({ kind: 'IDENT', value: word });
+			}
+			continue;
+		}
+		if ('+-*/%^()'.includes(ch)) {
+			tokens.push({ kind: 'OP', value: ch });
+			i++;
+			continue;
+		}
+		return undefined;
+	}
+	return tokens;
+}
+
+/** Evaluates a compile-time constant integer expression (supporting `^`, `div`, `mod`, `+`, `-`, `*`, `()`, and known integer constants) */
+function tryEvalConstantIntExpr(
+	expr: string,
+	constIntValues: ReadonlyMap<string, bigint>
+): bigint | undefined {
+	const tokens = tokenizeConstExpr(expr.trim());
+	if (!tokens || tokens.length === 0) {
+		return undefined;
+	}
+	let pos = 0;
+
+	const inBounds = (v: bigint): bigint | undefined =>
+		v >= -MAX_CONST_INT_ABS && v <= MAX_CONST_INT_ABS ? v : undefined;
+
+	const parseAddSub = (): bigint | undefined => {
+		let left = parseMul();
+		if (left === undefined) {
+			return undefined;
+		}
+		while (pos < tokens.length && tokens[pos].kind === 'OP' && (tokens[pos].value === '+' || tokens[pos].value === '-')) {
+			const op = tokens[pos++].value;
+			const right = parseMul();
+			if (right === undefined) {
+				return undefined;
+			}
+			left = inBounds(op === '+' ? left + right : left - right);
+			if (left === undefined) {
+				return undefined;
+			}
+		}
+		return left;
+	};
+
+	const parseMul = (): bigint | undefined => {
+		let left = parseUnary();
+		if (left === undefined) {
+			return undefined;
+		}
+		while (
+			pos < tokens.length &&
+			tokens[pos].kind === 'OP' &&
+			(tokens[pos].value === '*' || tokens[pos].value === 'div' || tokens[pos].value === 'mod' || tokens[pos].value === '%')
+		) {
+			const op = tokens[pos++].value;
+			const right = parseUnary();
+			if (right === undefined) {
+				return undefined;
+			}
+			if (op === '*') {
+				left = inBounds(left * right);
+			} else if (op === 'div') {
+				if (right === 0n) {
+					return undefined;
+				}
+				left = inBounds(left / right);
+			} else {
+				if (right === 0n) {
+					return undefined;
+				}
+				left = inBounds(left % right);
+			}
+			if (left === undefined) {
+				return undefined;
+			}
+		}
+		return left;
+	};
+
+	const parseUnary = (): bigint | undefined => {
+		if (pos < tokens.length && tokens[pos].kind === 'OP' && (tokens[pos].value === '+' || tokens[pos].value === '-')) {
+			const op = tokens[pos++].value;
+			const val = parseUnary();
+			if (val === undefined) {
+				return undefined;
+			}
+			return inBounds(op === '-' ? -val : val);
+		}
+		return parsePow();
+	};
+
+	const parsePow = (): bigint | undefined => {
+		const base = parseAtom();
+		if (base === undefined) {
+			return undefined;
+		}
+		if (pos < tokens.length && tokens[pos].kind === 'OP' && tokens[pos].value === '^') {
+			pos++;
+			const exp = parseUnary();
+			if (exp === undefined || exp < 0n || exp > MAX_CONST_POW_EXP) {
+				return undefined;
+			}
+			let result = 1n;
+			let b = base;
+			let e = exp;
+			while (e > 0n) {
+				if ((e & 1n) === 1n) {
+					const next = inBounds(result * b);
+					if (next === undefined) {
+						return undefined;
+					}
+					result = next;
+				}
+				e >>= 1n;
+				if (e > 0n) {
+					const nextB = inBounds(b * b);
+					if (nextB === undefined) {
+						return undefined;
+					}
+					b = nextB;
+				}
+			}
+			return result;
+		}
+		return base;
+	};
+
+	const parseAtom = (): bigint | undefined => {
+		if (pos >= tokens.length) {
+			return undefined;
+		}
+		const tok = tokens[pos];
+		if (tok.kind === 'INT') {
+			pos++;
+			return inBounds(BigInt(tok.value));
+		}
+		if (tok.kind === 'IDENT') {
+			pos++;
+			return constIntValues.get(tok.value);
+		}
+		if (tok.kind === 'OP' && tok.value === '(') {
+			pos++;
+			const inner = parseAddSub();
+			if (inner === undefined || pos >= tokens.length || tokens[pos].kind !== 'OP' || tokens[pos].value !== ')') {
+				return undefined;
+			}
+			pos++;
+			return inner;
+		}
+		return undefined;
+	};
+
+	const result = parseAddSub();
+	return pos === tokens.length ? result : undefined;
+}
+
+/** Evaluates a compile-time constant real expression when all operands are static literals/constants */
+function tryEvalConstantRealExpr(
+	expr: string,
+	constIntValues: ReadonlyMap<string, bigint>,
+	constRealValues?: ReadonlyMap<string, number>
+): number | undefined {
+	const tokens = tokenizeConstExpr(expr.trim());
+	if (!tokens || tokens.length === 0) {
+		return undefined;
+	}
+	let pos = 0;
+
+	const parseAddSub = (): number | undefined => {
+		let left = parseMul();
+		if (left === undefined) {
+			return undefined;
+		}
+		while (pos < tokens.length && tokens[pos].kind === 'OP' && (tokens[pos].value === '+' || tokens[pos].value === '-')) {
+			const op = tokens[pos++].value;
+			const right = parseMul();
+			if (right === undefined) {
+				return undefined;
+			}
+			left = op === '+' ? left + right : left - right;
+			if (!Number.isFinite(left)) {
+				return undefined;
+			}
+		}
+		return left;
+	};
+
+	const parseMul = (): number | undefined => {
+		let left = parseUnary();
+		if (left === undefined) {
+			return undefined;
+		}
+		while (pos < tokens.length && tokens[pos].kind === 'OP' && (tokens[pos].value === '*' || tokens[pos].value === '/')) {
+			const op = tokens[pos++].value;
+			const right = parseUnary();
+			if (right === undefined) {
+				return undefined;
+			}
+			if (op === '/' && right === 0) {
+				return undefined;
+			}
+			left = op === '*' ? left * right : left / right;
+			if (!Number.isFinite(left)) {
+				return undefined;
+			}
+		}
+		return left;
+	};
+
+	const parseUnary = (): number | undefined => {
+		if (pos < tokens.length && tokens[pos].kind === 'OP' && (tokens[pos].value === '+' || tokens[pos].value === '-')) {
+			const op = tokens[pos++].value;
+			const val = parseUnary();
+			if (val === undefined) {
+				return undefined;
+			}
+			return op === '-' ? -val : val;
+		}
+		return parsePow();
+	};
+
+	const parsePow = (): number | undefined => {
+		const base = parseAtom();
+		if (base === undefined) {
+			return undefined;
+		}
+		if (pos < tokens.length && tokens[pos].kind === 'OP' && tokens[pos].value === '^') {
+			pos++;
+			const exp = parseUnary();
+			if (exp === undefined) {
+				return undefined;
+			}
+			const val = Math.pow(base, exp);
+			return Number.isFinite(val) ? val : undefined;
+		}
+		return base;
+	};
+
+	const parseAtom = (): number | undefined => {
+		if (pos >= tokens.length) {
+			return undefined;
+		}
+		const tok = tokens[pos];
+		if (tok.kind === 'INT' || tok.kind === 'FLOAT') {
+			pos++;
+			const num = Number(tok.value);
+			return Number.isFinite(num) ? num : undefined;
+		}
+		if (tok.kind === 'IDENT') {
+			pos++;
+			const rv = constRealValues?.get(tok.value);
+			if (rv !== undefined) {
+				return rv;
+			}
+			const bi = constIntValues.get(tok.value);
+			return bi !== undefined ? Number(bi) : undefined;
+		}
+		if (tok.kind === 'OP' && tok.value === '(') {
+			pos++;
+			const inner = parseAddSub();
+			if (inner === undefined || pos >= tokens.length || tokens[pos].kind !== 'OP' || tokens[pos].value !== ')') {
+				return undefined;
+			}
+			pos++;
+			return inner;
+		}
+		return undefined;
+	};
+
+	const result = parseAddSub();
+	return pos === tokens.length && result !== undefined && Number.isFinite(result) ? result : undefined;
 }
 
 interface ParsedParam {
@@ -208,7 +593,11 @@ function splitCodeAndComment(line: string): SplitCommentResult {
 }
 
 /** Converts a single array range dimension `start..end` into a Go bracket size `[N]` */
-function convertArrayDimToGo(dim: string): string {
+function convertArrayDimToGo(
+	dim: string,
+	renameMap?: ReadonlyMap<string, string>,
+	constIntValues?: ReadonlyMap<string, bigint>
+): string {
 	const rangeMatch = /^([^.\]]+?)\s*\.\.\s*(.+)$/.exec(dim.trim());
 	if (!rangeMatch) {
 		return `[${dim.trim()}]`;
@@ -224,18 +613,28 @@ function convertArrayDimToGo(dim: string): string {
 		return `[${size}]`;
 	}
 
+	// Static constant expression bounds containing `^` (e.g. `1..2 ^ 3` -> `[9]`)
+	if (endExpr.includes('^') || startExpr.includes('^')) {
+		const startFold = tryEvalConstantIntExpr(startExpr, constIntValues ?? new Map());
+		const endFold = tryEvalConstantIntExpr(endExpr, constIntValues ?? new Map());
+		if (startFold !== undefined && endFold !== undefined) {
+			const size = startFold >= 1n ? endFold + 1n : endFold - startFold + 1n;
+			return `[${size.toString()}]`;
+		}
+	}
+
 	// Common Alpro 2 pattern: `0..NMAX-1` -> `[NMAX]`
 	const zeroBasedMinusOne = /^([A-Za-z_]\w*)\s*-\s*1$/.exec(endExpr);
 	if (startExpr === '0' && zeroBasedMinusOne) {
-		return `[${sanitizeGoIdent(zeroBasedMinusOne[1])}]`;
+		return `[${sanitizeGoIdent(zeroBasedMinusOne[1], renameMap)}]`;
 	}
 
-	// Common 1-based symbolic pattern: `1..N` -> `[N + 1]`
-	if (startExpr === '1') {
-		return `[${sanitizeGoIdentifiersInExpr(endExpr)} + 1]`;
+	// Common 0-based and 1-based inclusive symbolic patterns: `0..N` or `1..N` -> `[N + 1]`
+	if (startExpr === '0' || startExpr === '1') {
+		return `[${sanitizeGoIdentifiersInExpr(endExpr, renameMap)} + 1]`;
 	}
 
-	return `[${sanitizeGoIdentifiersInExpr(endExpr)}]`;
+	return `[${sanitizeGoIdentifiersInExpr(endExpr, renameMap)}]`;
 }
 
 /**
@@ -336,35 +735,44 @@ function countTopLevelCommas(indexContent: string): number {
  * - `array [1..10] of integer` -> `[11]int` (preserves 1-based indexing safely in Go)
  * - `array [1..3, 1..3] of integer` -> `[4][4]int`
  */
-export function convertTeluTypeToGo(rawType: string): string {
+export function convertTeluTypeToGo(
+	rawType: string,
+	renameMap?: ReadonlyMap<string, string>,
+	constIntValues?: ReadonlyMap<string, bigint>
+): string {
 	const trimmed = rawType.trim();
 	const arrayMatch = /^array\s*\[\s*([^\]]+)\s*\]\s*of\s+(.+)$/i.exec(trimmed);
 	if (arrayMatch) {
 		const dims = arrayMatch[1]
 			.split(',')
-			.map((d) => convertArrayDimToGo(d))
+			.map((d) => convertArrayDimToGo(d, renameMap, constIntValues))
 			.join('');
-		const elemType = convertTeluTypeToGo(arrayMatch[2].trim());
+		const elemType = convertTeluTypeToGo(arrayMatch[2].trim(), renameMap, constIntValues);
 		return `${dims}${elemType}`;
 	}
 
 	const mapped = mapBasicTypeToGo(trimmed);
-	return mapped === trimmed ? sanitizeGoIdent(mapped) : mapped;
+	return mapped === trimmed ? sanitizeGoIdent(mapped, renameMap) : mapped;
 }
 
 /** Converts a Tel-U expression (conditions, arithmetic, boolean ops, 2D indexing) to Go without touching literals */
-export function convertExpressionToGo(expr: string): string {
+export function convertExpressionToGo(expr: string, renameMap?: ReadonlyMap<string, string>): string {
 	const indexed = convertMultiDimIndexing(expr.trim());
 	return transformOutsideLiterals(indexed, (span) => {
 		const opsMapped = mapExpressionOperatorsToGo(span);
 		// Convert standalone `=` inside condition expressions to `==` (preserve `==`, `!=`, `<=`, `>=`)
 		const eqMapped = opsMapped.replace(/(?<![=!<>])=(?!=)/g, '==');
-		return eqMapped.replace(/\b([A-Za-z_]\w*)\b/g, (id) => sanitizeGoIdent(id));
+		return eqMapped.replace(/\b([A-Za-z_]\w*)\b/g, (id) => sanitizeGoIdent(id, renameMap));
 	});
 }
 
 /** Parses procedure/function parameter list into typed Go parameter groups */
-function parseSubprogramParams(paramText: string, isProcedure: boolean): ParsedParam[] {
+function parseSubprogramParams(
+	paramText: string,
+	isProcedure: boolean,
+	renameMap?: ReadonlyMap<string, string>,
+	constIntValues?: ReadonlyMap<string, bigint>
+): ParsedParam[] {
 	const trimmed = paramText.trim();
 	if (!trimmed) {
 		return [];
@@ -386,7 +794,7 @@ function parseSubprogramParams(paramText: string, isProcedure: boolean): ParsedP
 			.map((n) => n.trim())
 			.filter(Boolean);
 		const rawType = match[3].trim();
-		const goType = convertTeluTypeToGo(rawType);
+		const goType = convertTeluTypeToGo(rawType, renameMap, constIntValues);
 		const isPointer = isProcedure && (activeMode === 'in/out' || activeMode === 'out');
 
 		result.push({ names, rawType, goType, isPointer });
@@ -395,9 +803,12 @@ function parseSubprogramParams(paramText: string, isProcedure: boolean): ParsedP
 	return result;
 }
 
-function formatGoParams(params: ParsedParam[]): string {
+function formatGoParams(params: ParsedParam[], renameMap?: ReadonlyMap<string, string>): string {
 	return params
-		.map((p) => `${p.names.map(sanitizeGoIdent).join(', ')} ${p.isPointer ? '*' : ''}${p.goType}`)
+		.map(
+			(p) =>
+				`${p.names.map((n) => sanitizeGoIdent(n, renameMap)).join(', ')} ${p.isPointer ? '*' : ''}${p.goType}`
+		)
 		.join(', ');
 }
 
@@ -628,8 +1039,8 @@ interface JoinedHeaderResult {
 }
 
 /**
- * Joins a multi-line `procedure` or `function` header whose parameter `(...)` spans multiple lines.
- * Returns undefined if the header is already single-line or never closes before the next section/unit.
+ * Joins a multi-line `procedure` or `function` header whose parameter `(...)` spans multiple lines
+ * and/or whose `function` return arrow (`->` / `→`) appears on the immediately following non-empty line.
  */
 function joinMultilineSubprogramHeader(
 	lines: readonly string[],
@@ -638,17 +1049,85 @@ function joinMultilineSubprogramHeader(
 	firstTrailingComment: string,
 	initialBlockComment: BlockCommentKind | null
 ): JoinedHeaderResult | undefined {
-	if (!/^(?:procedure|function)\s+[A-Za-z_]\w*\s*\(/i.test(firstCode)) {
+	const headerStart = /^(procedure|function)\s+[A-Za-z_]\w*\b/i.exec(firstCode);
+	if (!headerStart) {
 		return undefined;
 	}
-	let balance = countParenBalance(firstCode);
-	if (balance <= 0) {
-		return undefined;
-	}
+	const isFunc = headerStart[1].toLowerCase() === 'function';
+	const isBoundaryCode = (code: string): boolean =>
+		/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction)\b/i.test(
+			code
+		);
 
+	const peekNextArrowLine = (
+		fromIdx: number,
+		startBlockComment: BlockCommentKind | null
+	): {
+		code: string;
+		trailingComment: string;
+		endIdx: number;
+		blockComment: BlockCommentKind | null;
+	} | undefined => {
+		let blk = startBlockComment;
+		for (let k = fromIdx + 1; k < lines.length; k++) {
+			let text = lines[k];
+			if (blk) {
+				const closeToken = blk === '{' ? '}' : '*/';
+				const closeIdx = text.indexOf(closeToken);
+				if (closeIdx === -1) {
+					continue;
+				}
+				blk = null;
+				text = text.slice(closeIdx + closeToken.length);
+			}
+			const split = splitCodeAndComment(text);
+			if (split.opensBlockComment) {
+				blk = split.opensBlockComment;
+			}
+			if (!split.code) {
+				continue;
+			}
+			if (!isBoundaryCode(split.code) && /^(?:->|→)/.test(split.code)) {
+				return {
+					code: split.code,
+					trailingComment: split.trailingComment,
+					endIdx: k,
+					blockComment: blk,
+				};
+			}
+			return undefined;
+		}
+		return undefined;
+	};
+
+	let balance = countParenBalance(firstCode);
 	const parts: string[] = [firstCode];
 	let comment = firstTrailingComment;
 	let blockComment = initialBlockComment;
+
+	if (balance <= 0) {
+		// Single-line parameter list (or no parens), check if `-> <type>` / `→ <type>` sits on the next line
+		if (isFunc && !/(?:->|→)/.test(firstCode)) {
+			const nextArrow = peekNextArrowLine(startIdx, initialBlockComment);
+			if (nextArrow) {
+				parts.push(nextArrow.code);
+				if (nextArrow.trailingComment && !comment) {
+					comment = nextArrow.trailingComment;
+				}
+				return {
+					header: parts.join(' '),
+					endIdx: nextArrow.endIdx,
+					trailingComment: comment,
+					inBlockComment: nextArrow.blockComment,
+				};
+			}
+		}
+		return undefined;
+	}
+
+	if (!/^(?:procedure|function)\s+[A-Za-z_]\w*\s*\(/i.test(firstCode)) {
+		return undefined;
+	}
 
 	for (let j = startIdx + 1; j < lines.length; j++) {
 		let activeText = lines[j];
@@ -669,7 +1148,7 @@ function joinMultilineSubprogramHeader(
 		if (!code) {
 			continue;
 		}
-		if (/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction)\b/i.test(code)) {
+		if (isBoundaryCode(code)) {
 			return undefined;
 		}
 
@@ -679,8 +1158,21 @@ function joinMultilineSubprogramHeader(
 		}
 		balance += countParenBalance(code);
 		if (balance <= 0) {
-			const header = parts.join(' ');
-			return { header, endIdx: j, trailingComment: comment, inBlockComment: blockComment };
+			let endIdx = j;
+			let joined = parts.join(' ');
+			if (isFunc && !/(?:->|→)/.test(joined)) {
+				const nextArrow = peekNextArrowLine(j, blockComment);
+				if (nextArrow) {
+					parts.push(nextArrow.code);
+					joined = parts.join(' ');
+					endIdx = nextArrow.endIdx;
+					blockComment = nextArrow.blockComment;
+					if (nextArrow.trailingComment && !comment) {
+						comment = nextArrow.trailingComment;
+					}
+				}
+			}
+			return { header: joined, endIdx, trailingComment: comment, inBlockComment: blockComment };
 		}
 	}
 	return undefined;
@@ -965,12 +1457,20 @@ function findLastTopLevelDot(expr: string): number {
  */
 export function convertPseudocodeToGo(source: string): string {
 	const rawLines = source.split(/\r?\n/);
+	const identRenameMap = buildIdentRenameMap(rawLines);
+	const sanitizeIdent = (name: string): string => sanitizeGoIdent(name, identRenameMap);
 	const { procMetaMap, funcReturnTypes, subprogramParamTypes } = collectSubprogramMetadata(rawLines);
 
 	const packageDecls: string[] = [];
 	const bodyLines: string[] = [];
 
 	let usesFmt = false;
+	let usesMath = false;
+	const MATH_POW_SENTINEL = '__TELU_MATH_POW__';
+	const globalConstIntValues = new Map<string, bigint>();
+	const globalConstRealValues = new Map<string, number>();
+	let scopeConstIntValues = new Map<string, bigint>();
+	let scopeConstRealValues = new Map<string, number>();
 	let inProgram = false;
 	let inSubprogram = false;
 	let inKamus = false;
@@ -1020,7 +1520,8 @@ export function convertPseudocodeToGo(source: string): string {
 	const charLiteralRegex =
 		/^'(?:\\(?:[abfnrtv\\']|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{3})|[^'\\])'$/u;
 
-	const resolveExprTeluType = (rawExpr: string): string | undefined => {
+	/** Resolves an expression's declared Tel-U type WITHOUT erasing custom type names (e.g. keeps `Bilangan` vs `integer`) */
+	const resolveExprRawTeluType = (rawExpr: string): string | undefined => {
 		const expr = stripOuterParens(rawExpr);
 		if (!expr) {
 			return undefined;
@@ -1040,7 +1541,7 @@ export function convertPseudocodeToGo(source: string): string {
 					const resolvedBase = resolveTypeAlias(baseType).toLowerCase();
 					const fieldType = structFieldTypes.get(resolvedBase)?.get(fieldName);
 					if (fieldType) {
-						return resolveTypeAlias(fieldType);
+						return fieldType.trim();
 					}
 				}
 			}
@@ -1063,7 +1564,7 @@ export function convertPseudocodeToGo(source: string): string {
 							.map((d) => d.trim())
 							.filter(Boolean);
 						if (consumedDims >= dims.length) {
-							return resolveTypeAlias(arrMatch[2].trim());
+							return arrMatch[2].trim();
 						}
 						return `array [${dims.slice(consumedDims).join(', ')}] of ${arrMatch[2].trim()}`;
 					}
@@ -1075,24 +1576,84 @@ export function convertPseudocodeToGo(source: string): string {
 		const calleeName = extractSingleCallName(expr);
 		if (calleeName) {
 			const retType = funcReturnTypes.get(calleeName);
-			return retType ? resolveTypeAlias(retType) : undefined;
+			return retType ? retType.trim() : undefined;
 		}
 
 		// Simple identifier: `c`
 		if (/^[A-Za-z_]\w*$/.test(expr)) {
 			const t = scopeVarTypes.get(expr) ?? globalVarTypes.get(expr);
-			return t ? resolveTypeAlias(t) : undefined;
+			return t ? t.trim() : undefined;
 		}
 
 		return undefined;
 	};
 
-	const wrapFloat64 = (expr: string): string => {
+	const resolveExprTeluType = (rawExpr: string): string | undefined => {
+		const raw = resolveExprRawTeluType(rawExpr);
+		return raw ? resolveTypeAlias(raw) : undefined;
+	};
+
+	const wrapTypeCast = (typeName: string, expr: string): string => {
 		const trimmedExpr = expr.trim();
 		if (trimmedExpr.startsWith('(') && stripOuterParens(trimmedExpr) !== trimmedExpr) {
-			return `float64${trimmedExpr}`;
+			return `${typeName}${trimmedExpr}`;
 		}
-		return `float64(${trimmedExpr})`;
+		return `${typeName}(${trimmedExpr})`;
+	};
+
+	const wrapFloat64 = (expr: string): string => wrapTypeCast('float64', expr);
+
+	/** Finds the first top-level `^` operator (right-associative exponentiation) outside quotes/parens/brackets */
+	const findFirstTopLevelPow = (expr: string): number => {
+		let parenDepth = 0;
+		let bracketDepth = 0;
+		let quote: '"' | "'" | null = null;
+		for (let i = 0; i < expr.length; i++) {
+			const ch = expr[i];
+			if (quote) {
+				if (ch === '\\' && i + 1 < expr.length) {
+					i++;
+					continue;
+				}
+				if (ch === quote) {
+					quote = null;
+				}
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				quote = ch;
+				continue;
+			}
+			if (ch === '(') {
+				parenDepth++;
+				continue;
+			}
+			if (ch === ')') {
+				parenDepth = Math.max(0, parenDepth - 1);
+				continue;
+			}
+			if (ch === '[') {
+				bracketDepth++;
+				continue;
+			}
+			if (ch === ']') {
+				bracketDepth = Math.max(0, bracketDepth - 1);
+				continue;
+			}
+			if (parenDepth === 0 && bracketDepth === 0 && ch === '^') {
+				return i;
+			}
+		}
+		return -1;
+	};
+
+	const hasAnyTopLevelBinaryOp = (expr: string): boolean => {
+		for (const tier of ['or', 'and', 'rel', 'add', 'mul'] as const) {
+			if (findLastTopLevelBinaryOp(expr, tier)) {
+				return true;
+			}
+		}
+		return findFirstTopLevelPow(expr) !== -1;
 	};
 
 	const isIdentCh = (ch: string | undefined): boolean =>
@@ -1240,6 +1801,17 @@ export function convertPseudocodeToGo(source: string): string {
 
 	const FLOAT_LITERAL_REGEX = /^(?:\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)$/;
 
+	const getNamedRealGoType = (rawExpr: string): string | undefined => {
+		const rawT = resolveExprRawTeluType(rawExpr);
+		if (!rawT || rawT.trim().toLowerCase() === 'real') {
+			return undefined;
+		}
+		if (resolveTypeAlias(rawT).trim().toLowerCase() === 'real') {
+			return convertTeluTypeToGo(rawT, identRenameMap, scopeConstIntValues);
+		}
+		return undefined;
+	};
+
 	/**
 	 * Promotes mixed `real` (`float64`) / `integer` (`int`) expressions and real division (`/`)
 	 * in Tel-U syntax so `/` preserves fractional precision (while `div`/`mod` stay integer division)
@@ -1248,19 +1820,38 @@ export function convertPseudocodeToGo(source: string): string {
 	const promoteNumericExpr = (
 		rawExpr: string,
 		expectedType?: string
-	): { expr: string; type: 'real' | 'integer' | 'int-lit' | 'boolean' | undefined; changed: boolean } => {
+	): {
+		expr: string;
+		type: 'real' | 'integer' | 'int-lit' | 'boolean' | undefined;
+		realGoType?: string;
+		changed: boolean;
+	} => {
 		const trimmed = rawExpr.trim();
 		if (!trimmed) {
 			return { expr: rawExpr, type: undefined, changed: false };
 		}
 
-		const expectedLower = expectedType?.toLowerCase();
+		const resolvedExpected = expectedType ? resolveTypeAlias(expectedType) : undefined;
+		const expectedLower = resolvedExpected?.toLowerCase();
 		const wantReal = expectedLower === 'real';
 		const wantInt = expectedLower === 'integer';
-		const childNumericExpected = wantInt ? 'integer' : undefined;
+		const isNamedExpected = Boolean(
+			expectedType &&
+				resolvedExpected &&
+				expectedType.trim().toLowerCase() !== resolvedExpected.trim().toLowerCase()
+		);
+		const intCastName =
+			wantInt && isNamedExpected && expectedType
+				? convertTeluTypeToGo(expectedType, identRenameMap, scopeConstIntValues)
+				: 'int';
+		const realCastName =
+			wantReal && isNamedExpected && expectedType
+				? convertTeluTypeToGo(expectedType, identRenameMap, scopeConstIntValues)
+				: 'float64';
+		const childNumericExpected = wantInt || (wantReal && isNamedExpected) ? expectedType : undefined;
 
-		// Precedence order: or -> and -> rel -> add -> mul
-		for (const tier of ['or', 'and', 'rel', 'add', 'mul'] as const) {
+		// Precedence order per Tel-U Spec 4.4: or (9) -> and (8) -> not (7) -> rel (6) -> add (5) -> mul (4) -> unary +/- (3) -> ^ (2)
+		for (const tier of ['or', 'and'] as const) {
 			const split = findLastTopLevelBinaryOp(trimmed, tier);
 			if (!split) {
 				continue;
@@ -1276,18 +1867,59 @@ export function convertPseudocodeToGo(source: string): string {
 			const trailSpaceRight = rightRaw.slice(rightRaw.trimEnd().length);
 			const opText = trimmed.slice(split.index, split.index + split.len);
 
-			if (tier === 'or' || tier === 'and') {
-				const l = promoteNumericExpr(leftTrimmed);
-				const r = promoteNumericExpr(rightTrimmed);
-				const changed = l.changed || r.changed;
+			const l = promoteNumericExpr(leftTrimmed);
+			const r = promoteNumericExpr(rightTrimmed);
+			const changed = l.changed || r.changed;
+			return {
+				expr: changed
+					? `${leadSpaceLeft}${l.expr}${trailSpaceLeft}${opText}${leadSpaceRight}${r.expr}${trailSpaceRight}`
+					: trimmed,
+				type: 'boolean',
+				changed,
+			};
+		}
+
+		// Unary `not <expr>` (Tier 7: lower precedence than relational ops, higher than `and`/`or`)
+		// In Go, `!` binds tighter than `==`, `!=`, `<`, `<=`, `>`, `>=`, so wrap relational/binary operands as `not (expr)` -> `!(expr)`.
+		const notMatch = /^not\b(\s+|(?=\())(.+)$/i.exec(trimmed);
+		if (notMatch) {
+			const innerRaw = notMatch[2].trim();
+			const inner = promoteNumericExpr(innerRaw);
+			const innerExpr = inner.expr;
+			const isAlreadyParen =
+				innerExpr.startsWith('(') &&
+				innerExpr.endsWith(')') &&
+				stripOuterParens(innerExpr) !== innerExpr;
+			const needsParens = !isAlreadyParen && hasAnyTopLevelBinaryOp(innerExpr);
+			if (needsParens) {
 				return {
-					expr: changed
-						? `${leadSpaceLeft}${l.expr}${trailSpaceLeft}${opText}${leadSpaceRight}${r.expr}${trailSpaceRight}`
-						: trimmed,
+					expr: `${trimmed.slice(0, 3)}${notMatch[1] || ' '}(${innerExpr})`,
 					type: 'boolean',
-					changed,
+					changed: true,
 				};
 			}
+			return {
+				expr: inner.changed ? `${trimmed.slice(0, 3)}${notMatch[1]}${innerExpr}` : trimmed,
+				type: 'boolean',
+				changed: inner.changed,
+			};
+		}
+
+		for (const tier of ['rel', 'add', 'mul'] as const) {
+			const split = findLastTopLevelBinaryOp(trimmed, tier);
+			if (!split) {
+				continue;
+			}
+
+			const leftRaw = trimmed.slice(0, split.index);
+			const rightRaw = trimmed.slice(split.index + split.len);
+			const leftTrimmed = leftRaw.trim();
+			const rightTrimmed = rightRaw.trim();
+			const leadSpaceLeft = leftRaw.slice(0, leftRaw.length - leftRaw.trimStart().length);
+			const trailSpaceLeft = leftRaw.slice(leftRaw.trimEnd().length);
+			const leadSpaceRight = rightRaw.slice(0, rightRaw.length - rightRaw.trimStart().length);
+			const trailSpaceRight = rightRaw.slice(rightRaw.trimEnd().length);
+			const opText = trimmed.slice(split.index, split.index + split.len);
 
 			if (split.op === 'div' || split.op === 'mod' || split.op === '%') {
 				const l = promoteNumericExpr(leftTrimmed, 'integer');
@@ -1300,8 +1932,13 @@ export function convertPseudocodeToGo(source: string): string {
 				const resType: 'integer' | 'int-lit' =
 					!isTypedInt && l.type === 'int-lit' && r.type === 'int-lit' ? 'int-lit' : 'integer';
 				if (wantReal && resType === 'integer') {
-					outExpr = wrapFloat64(outExpr);
-					return { expr: outExpr, type: 'real', changed: true };
+					outExpr = wrapTypeCast(realCastName, outExpr);
+					return {
+						expr: outExpr,
+						type: 'real',
+						realGoType: isNamedExpected ? realCastName : undefined,
+						changed: true,
+					};
 				}
 				return { expr: outExpr, type: resType, changed };
 			}
@@ -1314,13 +1951,38 @@ export function convertPseudocodeToGo(source: string): string {
 			let rExpr = r.expr;
 			let promoted = l.changed || r.changed;
 			let realDivisionPromoted = false;
+			let resultRealGoType: string | undefined = l.realGoType ?? r.realGoType;
 
 			if (l.type === 'real' && r.type === 'integer') {
-				rExpr = wrapFloat64(rExpr);
+				const targetReal = l.realGoType ?? (wantReal && isNamedExpected ? realCastName : 'float64');
+				rExpr = wrapTypeCast(targetReal, rExpr);
+				resultRealGoType = targetReal === 'float64' ? undefined : targetReal;
 				promoted = true;
 			} else if (l.type === 'integer' && r.type === 'real') {
-				lExpr = wrapFloat64(lExpr);
+				const targetReal = r.realGoType ?? (wantReal && isNamedExpected ? realCastName : 'float64');
+				lExpr = wrapTypeCast(targetReal, lExpr);
+				resultRealGoType = targetReal === 'float64' ? undefined : targetReal;
 				promoted = true;
+			} else if (
+				l.type === 'real' &&
+				r.type === 'real' &&
+				l.realGoType !== r.realGoType &&
+				!FLOAT_LITERAL_REGEX.test(lExpr) &&
+				!FLOAT_LITERAL_REGEX.test(rExpr)
+			) {
+				const targetReal =
+					wantReal && isNamedExpected
+						? realCastName
+						: l.realGoType ?? r.realGoType ?? 'float64';
+				if ((l.realGoType ?? 'float64') !== targetReal) {
+					lExpr = wrapTypeCast(targetReal, lExpr);
+					promoted = true;
+				}
+				if ((r.realGoType ?? 'float64') !== targetReal) {
+					rExpr = wrapTypeCast(targetReal, rExpr);
+					promoted = true;
+				}
+				resultRealGoType = targetReal === 'float64' ? undefined : targetReal;
 			} else if (tier === 'mul' && split.op === '/' && !wantInt) {
 				// In Tel-U spec, `/` is real division (unlike integer `div`).
 				// Cast integer / int-lit operands BEFORE dividing so fractional precision is never lost.
@@ -1362,23 +2024,30 @@ export function convertPseudocodeToGo(source: string): string {
 			}
 
 			if (wantReal && combinedType === 'integer') {
-				return { expr: wrapFloat64(outExpr), type: 'real', changed: true };
+				return {
+					expr: wrapTypeCast(realCastName, outExpr),
+					type: 'real',
+					realGoType: isNamedExpected ? realCastName : undefined,
+					changed: true,
+				};
 			}
-			return { expr: outExpr, type: combinedType, changed: promoted };
-		}
-
-		// Unary `not <expr>`
-		const notMatch = /^not\b(\s+)(.+)$/i.exec(trimmed);
-		if (notMatch) {
-			const inner = promoteNumericExpr(notMatch[2]);
+			if (wantReal && isNamedExpected && realDivisionPromoted) {
+				return {
+					expr: wrapTypeCast(realCastName, outExpr),
+					type: 'real',
+					realGoType: realCastName,
+					changed: true,
+				};
+			}
 			return {
-				expr: inner.changed ? `${trimmed.slice(0, 3)}${notMatch[1]}${inner.expr}` : trimmed,
-				type: 'boolean',
-				changed: inner.changed,
+				expr: outExpr,
+				type: combinedType,
+				realGoType: combinedType === 'real' ? resultRealGoType : undefined,
+				changed: promoted,
 			};
 		}
 
-		// Unary `+` / `-`
+		// Unary `+` / `-` (Tier 3: lower precedence than `^`, so `-2 ^ 2` parses as `-(2 ^ 2)`)
 		if ((trimmed.startsWith('-') || trimmed.startsWith('+')) && trimmed.length > 1) {
 			const sign = trimmed[0];
 			const restRaw = trimmed.slice(1);
@@ -1386,9 +2055,66 @@ export function convertPseudocodeToGo(source: string): string {
 			const inner = promoteNumericExpr(restRaw.trim(), childNumericExpected);
 			const outExpr = inner.changed ? `${sign}${leadSpace}${inner.expr}` : trimmed;
 			if (wantReal && inner.type === 'integer') {
-				return { expr: wrapFloat64(outExpr), type: 'real', changed: true };
+				return {
+					expr: wrapTypeCast(realCastName, outExpr),
+					type: 'real',
+					realGoType: isNamedExpected ? realCastName : undefined,
+					changed: true,
+				};
 			}
-			return { expr: outExpr, type: inner.type, changed: inner.changed };
+			return {
+				expr: outExpr,
+				type: inner.type,
+				realGoType: inner.realGoType,
+				changed: inner.changed,
+			};
+		}
+
+		// Exponentiation `a ^ b` (Tier 2: right-associative, converted to `math.Pow` instead of Go XOR)
+		const powIdx = findFirstTopLevelPow(trimmed);
+		if (powIdx !== -1) {
+			const leftRaw = trimmed.slice(0, powIdx).trim();
+			const rightRaw = trimmed.slice(powIdx + 1).trim();
+			if (leftRaw && rightRaw) {
+				usesMath = true;
+				const l = promoteNumericExpr(leftRaw);
+				const r = promoteNumericExpr(rightRaw);
+				const isNativeFloat64 = (
+					side: { expr: string; type: string | undefined; realGoType?: string },
+					rawSide: string
+				): boolean => {
+					if (side.realGoType) {
+						return false;
+					}
+					if (
+						FLOAT_LITERAL_REGEX.test(side.expr) ||
+						side.expr.startsWith(`${MATH_POW_SENTINEL}(`) ||
+						side.expr.startsWith('float64(')
+					) {
+						return true;
+					}
+					if (side.type === 'real') {
+						const rawT = resolveExprRawTeluType(rawSide);
+						return Boolean(rawT && rawT.trim().toLowerCase() === 'real');
+					}
+					return false;
+				};
+				const lArg = isNativeFloat64(l, leftRaw) ? l.expr : wrapFloat64(l.expr);
+				const rArg = isNativeFloat64(r, rightRaw) ? r.expr : wrapFloat64(r.expr);
+				const powCall = `${MATH_POW_SENTINEL}(${lArg}, ${rArg})`;
+				if (wantInt) {
+					return { expr: wrapTypeCast(intCastName, powCall), type: 'integer', changed: true };
+				}
+				if (wantReal && isNamedExpected) {
+					return {
+						expr: wrapTypeCast(realCastName, powCall),
+						type: 'real',
+						realGoType: realCastName,
+						changed: true,
+					};
+				}
+				return { expr: powCall, type: 'real', changed: true };
+			}
 		}
 
 		// Outer matching parentheses `( ... )`
@@ -1400,11 +2126,17 @@ export function convertPseudocodeToGo(source: string): string {
 				const inner = promoteNumericExpr(innerRaw, childNumericExpected);
 				const parenExpr = inner.changed ? `(${inner.expr})` : trimmed;
 				if (wantReal && inner.type === 'integer') {
-					return { expr: wrapFloat64(parenExpr), type: 'real', changed: true };
+					return {
+						expr: wrapTypeCast(realCastName, parenExpr),
+						type: 'real',
+						realGoType: isNamedExpected ? realCastName : undefined,
+						changed: true,
+					};
 				}
 				return {
 					expr: parenExpr,
 					type: inner.type,
+					realGoType: inner.realGoType,
 					changed: inner.changed,
 				};
 			}
@@ -1420,8 +2152,7 @@ export function convertPseudocodeToGo(source: string): string {
 			let anyChanged = false;
 			const newArgs = rawArgs.map((a, idx) => {
 				const rawParamType = calleeParamTypes?.[idx];
-				const resolvedParamType = rawParamType ? resolveTypeAlias(rawParamType) : undefined;
-				const promotedArg = promoteNumericExpr(a, resolvedParamType);
+				const promotedArg = promoteNumericExpr(a, rawParamType);
 				if (promotedArg.changed) {
 					anyChanged = true;
 				}
@@ -1438,9 +2169,103 @@ export function convertPseudocodeToGo(source: string): string {
 							? 'boolean'
 							: undefined;
 			if (wantReal && callType === 'integer') {
-				return { expr: wrapFloat64(rebuilt), type: 'real', changed: true };
+				return {
+					expr: wrapTypeCast(realCastName, rebuilt),
+					type: 'real',
+					realGoType: isNamedExpected ? realCastName : undefined,
+					changed: true,
+				};
 			}
-			return { expr: rebuilt, type: callType, changed: anyChanged };
+			return {
+				expr: rebuilt,
+				type: callType,
+				realGoType: callType === 'real' ? getNamedRealGoType(trimmed) : undefined,
+				changed: anyChanged,
+			};
+		}
+
+		// Field access `base.field` (e.g. `T[2 ^ 3].harga` or `M[1, 2 ^ 2].nama`) -> recurse on `base`
+		const lastDotIdx = findLastTopLevelDot(trimmed);
+		if (lastDotIdx > 0) {
+			const basePart = trimmed.slice(0, lastDotIdx);
+			const fieldPart = trimmed.slice(lastDotIdx + 1);
+			if (/^[A-Za-z_]\w*$/.test(fieldPart.trim())) {
+				const promotedBase = promoteNumericExpr(basePart);
+				const rebuilt = promotedBase.changed
+					? `${promotedBase.expr}.${fieldPart}`
+					: trimmed;
+				const resolved = resolveExprTeluType(trimmed)?.toLowerCase();
+				const fieldType: 'real' | 'integer' | 'boolean' | undefined =
+					resolved === 'real'
+						? 'real'
+						: resolved === 'integer'
+							? 'integer'
+							: resolved === 'boolean'
+								? 'boolean'
+								: undefined;
+				if (wantReal && fieldType === 'integer') {
+					return {
+						expr: wrapTypeCast(realCastName, rebuilt),
+						type: 'real',
+						realGoType: isNamedExpected ? realCastName : undefined,
+						changed: true,
+					};
+				}
+				return {
+					expr: rebuilt,
+					type: fieldType,
+					realGoType: fieldType === 'real' ? getNamedRealGoType(trimmed) : undefined,
+					changed: promotedBase.changed,
+				};
+			}
+		}
+
+		// Array indexing `arr[idx]` or `M[i, j]` -> promote index expressions as integers (e.g. `T[2 ^ 3]`)
+		if (trimmed.endsWith(']')) {
+			const openIdx = findMatchingBracketStart(trimmed);
+			if (openIdx > 0) {
+				const basePart = trimmed.slice(0, openIdx);
+				const idxContent = trimmed.slice(openIdx + 1, -1);
+				const rawIndices = splitTopLevelArgs(idxContent);
+				let anyChanged = false;
+				const newIndices = rawIndices.map((idxExpr) => {
+					const promotedIdx = promoteNumericExpr(idxExpr, 'integer');
+					if (promotedIdx.changed) {
+						anyChanged = true;
+					}
+					return promotedIdx.expr;
+				});
+				const promotedBase = promoteNumericExpr(basePart);
+				if (promotedBase.changed) {
+					anyChanged = true;
+				}
+				const rebuilt = anyChanged
+					? `${promotedBase.expr}[${newIndices.join(', ')}]`
+					: trimmed;
+				const resolved = resolveExprTeluType(trimmed)?.toLowerCase();
+				const elemType: 'real' | 'integer' | 'boolean' | undefined =
+					resolved === 'real'
+						? 'real'
+						: resolved === 'integer'
+							? 'integer'
+							: resolved === 'boolean'
+								? 'boolean'
+								: undefined;
+				if (wantReal && elemType === 'integer') {
+					return {
+						expr: wrapTypeCast(realCastName, rebuilt),
+						type: 'real',
+						realGoType: isNamedExpected ? realCastName : undefined,
+						changed: true,
+					};
+				}
+				return {
+					expr: rebuilt,
+					type: elemType,
+					realGoType: elemType === 'real' ? getNamedRealGoType(trimmed) : undefined,
+					changed: anyChanged,
+				};
+			}
 		}
 
 		// Atomic literal / identifier / field / array element
@@ -1461,14 +2286,41 @@ export function convertPseudocodeToGo(source: string): string {
 						? 'boolean'
 						: undefined;
 		if (wantReal && atomType === 'integer') {
-			return { expr: wrapFloat64(trimmed), type: 'real', changed: true };
+			return {
+				expr: wrapTypeCast(realCastName, trimmed),
+				type: 'real',
+				realGoType: isNamedExpected ? realCastName : undefined,
+				changed: true,
+			};
 		}
-		return { expr: trimmed, type: atomType, changed: false };
+		return {
+			expr: trimmed,
+			type: atomType,
+			realGoType: atomType === 'real' ? getNamedRealGoType(trimmed) : undefined,
+			changed: false,
+		};
 	};
+
+	const restoreMathPowCalls = (code: string): string =>
+		transformOutsideLiterals(code, (span) => span.replace(/__TELU_MATH_POW__\(/g, 'math.Pow('));
 
 	const convertTypedExpressionToGo = (rawExpr: string, expectedType?: string): string => {
 		const promoted = promoteNumericExpr(rawExpr, expectedType).expr;
-		return applyPointerDereference(convertExpressionToGo(promoted), activePointerParams);
+		const converted = applyPointerDereference(
+			convertExpressionToGo(promoted, identRenameMap),
+			activePointerParams
+		);
+		return restoreMathPowCalls(converted);
+	};
+
+	/** Formats an addressable argument for `fmt.Scan` or `out`/`in/out` pointer parameters, converting index expressions such as `T[2 ^ 3]` */
+	const formatAddressableArg = (arg: string): string => {
+		const trimmedArg = arg.trim();
+		if (/^[A-Za-z_]\w*$/.test(trimmedArg)) {
+			const safeId = sanitizeIdent(trimmedArg);
+			return activePointerParams.has(safeId) ? safeId : `&${safeId}`;
+		}
+		return `&${convertTypedExpressionToGo(trimmedArg)}`;
 	};
 
 	const formatOutputArg = (arg: string): string => {
@@ -1485,13 +2337,7 @@ export function convertPseudocodeToGo(source: string): string {
 		const inputMatch = /^(?:input|read|scan)\s*\((.*)\)$/i.exec(stmt);
 		if (inputMatch) {
 			usesFmt = true;
-			const args = splitTopLevelArgs(inputMatch[1]).map((arg) => {
-				const normalized = sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(arg));
-				if (activePointerParams.has(normalized)) {
-					return normalized;
-				}
-				return `&${applyPointerDereference(normalized, activePointerParams)}`;
-			});
+			const args = splitTopLevelArgs(inputMatch[1]).map(formatAddressableArg);
 			emitLine(`${indent()}fmt.Scan(${args.join(', ')})`);
 			return;
 		}
@@ -1517,11 +2363,8 @@ export function convertPseudocodeToGo(source: string): string {
 
 		const assignParts = splitValidAssignment(stmt);
 		if (assignParts) {
-			const lhs = applyPointerDereference(
-				sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(assignParts.lhs)),
-				activePointerParams
-			);
-			const lhsType = resolveExprTeluType(assignParts.lhs);
+			const lhs = convertTypedExpressionToGo(assignParts.lhs);
+			const lhsType = resolveExprRawTeluType(assignParts.lhs);
 			const rhs = convertTypedExpressionToGo(assignParts.rhs, lhsType);
 			emitLine(`${indent()}${lhs} = ${rhs}`);
 			return;
@@ -1533,23 +2376,18 @@ export function convertPseudocodeToGo(source: string): string {
 			const meta = procMetaMap.get(callee);
 			const calleeParamTypes = subprogramParamTypes.get(callee);
 			const args = splitTopLevelArgs(callMatch[2]).map((arg, idx) => {
-				if (meta?.pointerParamIndices.has(idx) && !arg.startsWith('&')) {
-					const normalized = sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(arg));
-					if (activePointerParams.has(normalized)) {
-						return normalized;
-					}
-					return `&${applyPointerDereference(normalized, activePointerParams)}`;
+				if (meta?.pointerParamIndices.has(idx) && !arg.trim().startsWith('&')) {
+					return formatAddressableArg(arg);
 				}
 				const rawParamType = calleeParamTypes?.[idx];
-				const resolvedParamType = rawParamType ? resolveTypeAlias(rawParamType) : undefined;
-				return convertTypedExpressionToGo(arg, resolvedParamType);
+				return convertTypedExpressionToGo(arg, rawParamType);
 			});
-			emitLine(`${indent()}${sanitizeGoIdent(callee)}(${args.join(', ')})`);
+			emitLine(`${indent()}${sanitizeIdent(callee)}(${args.join(', ')})`);
 			return;
 		}
 
 		if (procMetaMap.has(stmt)) {
-			emitLine(`${indent()}${sanitizeGoIdent(stmt)}()`);
+			emitLine(`${indent()}${sanitizeIdent(stmt)}()`);
 			return;
 		}
 
@@ -1649,9 +2487,11 @@ export function convertPseudocodeToGo(source: string): string {
 						recordStructFields(currentStructName, field.names, field.rawType);
 						const fieldNames = field.names
 							.split(',')
-							.map((n) => sanitizeGoIdent(n.trim()))
+							.map((n) => sanitizeIdent(n.trim()))
 							.join(', ');
-						currentStructLines.push(`\t${fieldNames} ${convertTeluTypeToGo(field.rawType)}`);
+						currentStructLines.push(
+							`\t${fieldNames} ${convertTeluTypeToGo(field.rawType, identRenameMap, scopeConstIntValues)}`
+						);
 					}
 				} else if (text.trim()) {
 					currentStructLines.push(`\t// TODO: ${text.trim()}`);
@@ -1678,7 +2518,7 @@ export function convertPseudocodeToGo(source: string): string {
 		const structStartMatch = /^type\s+([A-Za-z_]\w*)\s*:?\s*<\s*(.*)$/i.exec(trimmed);
 		if (structStartMatch) {
 			const typeName = structStartMatch[1];
-			const safeTypeName = sanitizeGoIdent(typeName);
+			const safeTypeName = sanitizeIdent(typeName);
 			const rest = structStartMatch[2].trim();
 			if (rest.includes('>')) {
 				const fieldsPart = rest.slice(0, rest.indexOf('>')).trim();
@@ -1689,9 +2529,11 @@ export function convertPseudocodeToGo(source: string): string {
 						recordStructFields(typeName, field.names, field.rawType);
 						const fieldNames = field.names
 							.split(',')
-							.map((n) => sanitizeGoIdent(n.trim()))
+							.map((n) => sanitizeIdent(n.trim()))
 							.join(', ');
-						linesOut.push(`\t${fieldNames} ${convertTeluTypeToGo(field.rawType)}`);
+						linesOut.push(
+							`\t${fieldNames} ${convertTeluTypeToGo(field.rawType, identRenameMap, scopeConstIntValues)}`
+						);
 					}
 				} else if (fieldsPart) {
 					linesOut.push(`\t// TODO: ${fieldsPart}`);
@@ -1709,9 +2551,11 @@ export function convertPseudocodeToGo(source: string): string {
 							recordStructFields(typeName, field.names, field.rawType);
 							const fieldNames = field.names
 								.split(',')
-								.map((n) => sanitizeGoIdent(n.trim()))
+								.map((n) => sanitizeIdent(n.trim()))
 								.join(', ');
-							currentStructLines.push(`\t${fieldNames} ${convertTeluTypeToGo(field.rawType)}`);
+							currentStructLines.push(
+								`\t${fieldNames} ${convertTeluTypeToGo(field.rawType, identRenameMap, scopeConstIntValues)}`
+							);
 						}
 					}
 				}
@@ -1723,8 +2567,8 @@ export function convertPseudocodeToGo(source: string): string {
 		const typeAliasMatch = /^type\s+([A-Za-z_]\w*)\s*:\s*(.+)$/i.exec(trimmed);
 		if (typeAliasMatch) {
 			typeAliasRawMap.set(typeAliasMatch[1].toLowerCase(), typeAliasMatch[2].trim());
-			const goType = convertTeluTypeToGo(typeAliasMatch[2]);
-			emitLine(`type ${sanitizeGoIdent(typeAliasMatch[1])} ${goType}`, 'package');
+			const goType = convertTeluTypeToGo(typeAliasMatch[2], identRenameMap, scopeConstIntValues);
+			emitLine(`type ${sanitizeIdent(typeAliasMatch[1])} ${goType}`, 'package');
 			attachTrailingComment();
 			continue;
 		}
@@ -1734,22 +2578,91 @@ export function convertPseudocodeToGo(source: string): string {
 			trimmed
 		);
 		if (constMatch) {
+			const constName = constMatch[1];
 			const constTeluType = constMatch[2].trim();
+			const resolvedConstType = resolveTypeAlias(constTeluType);
+			const resolvedLower = resolvedConstType.toLowerCase();
 			if (!inSubprogram) {
-				globalVarTypes.set(constMatch[1], constTeluType);
-			} else {
-				scopeVarTypes.set(constMatch[1], constTeluType);
+				globalVarTypes.set(constName, constTeluType);
 			}
-			const goType = convertTeluTypeToGo(constTeluType);
+			scopeVarTypes.set(constName, constTeluType);
+			const goType = convertTeluTypeToGo(constTeluType, identRenameMap, scopeConstIntValues);
 			const target = !inSubprogram ? 'package' : 'body';
 			const prefix = target === 'body' ? indent() : '';
-			const constExpr = convertExpressionToGo(
-				promoteNumericExpr(constMatch[3], resolveTypeAlias(constTeluType)).expr
-			);
-			emitLine(
-				`${prefix}const ${sanitizeGoIdent(constMatch[1])} ${goType} = ${constExpr}`,
-				target
-			);
+			const rawConstRhs = constMatch[3].trim();
+
+			let foldedExpr: string | undefined;
+			if (resolvedLower === 'integer') {
+				const evaluatedInt = tryEvalConstantIntExpr(rawConstRhs, scopeConstIntValues);
+				scopeConstRealValues.delete(constName);
+				if (!inSubprogram) {
+					globalConstRealValues.delete(constName);
+				}
+				if (evaluatedInt !== undefined) {
+					scopeConstIntValues.set(constName, evaluatedInt);
+					if (!inSubprogram) {
+						globalConstIntValues.set(constName, evaluatedInt);
+					}
+					if (rawConstRhs.includes('^')) {
+						foldedExpr = evaluatedInt.toString();
+					}
+				} else {
+					scopeConstIntValues.delete(constName);
+					if (!inSubprogram) {
+						globalConstIntValues.delete(constName);
+					}
+				}
+			} else if (resolvedLower === 'real') {
+				const evaluatedReal = tryEvalConstantRealExpr(
+					rawConstRhs,
+					scopeConstIntValues,
+					scopeConstRealValues
+				);
+				scopeConstIntValues.delete(constName);
+				if (!inSubprogram) {
+					globalConstIntValues.delete(constName);
+				}
+				if (evaluatedReal !== undefined) {
+					scopeConstRealValues.set(constName, evaluatedReal);
+					if (!inSubprogram) {
+						globalConstRealValues.set(constName, evaluatedReal);
+					}
+					if (rawConstRhs.includes('^')) {
+						foldedExpr = String(evaluatedReal);
+					}
+				} else {
+					scopeConstRealValues.delete(constName);
+					if (!inSubprogram) {
+						globalConstRealValues.delete(constName);
+					}
+				}
+			} else {
+				scopeConstIntValues.delete(constName);
+				scopeConstRealValues.delete(constName);
+				if (!inSubprogram) {
+					globalConstIntValues.delete(constName);
+					globalConstRealValues.delete(constName);
+				}
+			}
+
+			if (foldedExpr !== undefined) {
+				emitLine(`${prefix}const ${sanitizeIdent(constName)} ${goType} = ${foldedExpr}`, target);
+			} else {
+				const constExpr = restoreMathPowCalls(
+					convertExpressionToGo(
+						promoteNumericExpr(rawConstRhs, constTeluType).expr,
+						identRenameMap
+					)
+				);
+				const hasRuntimePow = transformOutsideLiterals(constExpr, (span) =>
+					span.includes('math.Pow(') ? '__HAS_POW__' : ''
+				).includes('__HAS_POW__');
+				const declKw = hasRuntimePow ? 'var' : 'const';
+				emitLine(
+					`${prefix}${declKw} ${sanitizeIdent(constName)} ${goType} = ${constExpr}`,
+					target
+				);
+			}
 			attachTrailingComment();
 			continue;
 		}
@@ -1769,6 +2682,8 @@ export function convertPseudocodeToGo(source: string): string {
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = undefined;
 			scopeVarTypes = new Map<string, string>(globalVarTypes);
+			scopeConstIntValues = new Map<string, bigint>(globalConstIntValues);
+			scopeConstRealValues = new Map<string, number>(globalConstRealValues);
 			emitLine(`// Program ${progMatch[1]}`);
 			emitLine(trailingComment ? `func main() { ${trailingComment}` : 'func main() {');
 			indentLevel = 1;
@@ -1782,20 +2697,24 @@ export function convertPseudocodeToGo(source: string): string {
 			inProgram = false;
 			inKamus = false;
 			inAlgoritma = false;
-			const params = parseSubprogramParams(procMatch[2] ?? '', true);
+			const params = parseSubprogramParams(procMatch[2] ?? '', true, identRenameMap, globalConstIntValues);
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = undefined;
 			scopeVarTypes = new Map<string, string>(globalVarTypes);
+			scopeConstIntValues = new Map<string, bigint>(globalConstIntValues);
+			scopeConstRealValues = new Map<string, number>(globalConstRealValues);
 			for (const p of params) {
 				for (const name of p.names) {
 					if (p.isPointer) {
-						activePointerParams.add(sanitizeGoIdent(name));
+						activePointerParams.add(sanitizeIdent(name));
 					}
 					scopeVarTypes.set(name, p.rawType);
+					scopeConstIntValues.delete(name);
+					scopeConstRealValues.delete(name);
 				}
 			}
 			emitLine('');
-			const declLine = `func ${sanitizeGoIdent(procMatch[1])}(${formatGoParams(params)}) {`;
+			const declLine = `func ${sanitizeIdent(procMatch[1])}(${formatGoParams(params, identRenameMap)}) {`;
 			emitLine(trailingComment ? `${declLine} ${trailingComment}` : declLine);
 			indentLevel = 1;
 			continue;
@@ -1811,17 +2730,55 @@ export function convertPseudocodeToGo(source: string): string {
 			inKamus = false;
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
-			currentFunctionReturnType = resolveTypeAlias(funcMatch[3].trim());
-			const params = parseSubprogramParams(funcMatch[2] ?? '', false);
+			currentFunctionReturnType = funcMatch[3].trim();
+			const params = parseSubprogramParams(funcMatch[2] ?? '', false, identRenameMap, globalConstIntValues);
 			scopeVarTypes = new Map<string, string>(globalVarTypes);
+			scopeConstIntValues = new Map<string, bigint>(globalConstIntValues);
+			scopeConstRealValues = new Map<string, number>(globalConstRealValues);
 			for (const p of params) {
 				for (const name of p.names) {
 					scopeVarTypes.set(name, p.rawType);
+					scopeConstIntValues.delete(name);
+					scopeConstRealValues.delete(name);
 				}
 			}
-			const retType = convertTeluTypeToGo(funcMatch[3]);
+			const retType = convertTeluTypeToGo(funcMatch[3], identRenameMap, globalConstIntValues);
 			emitLine('');
-			const declLine = `func ${sanitizeGoIdent(funcMatch[1])}(${formatGoParams(params)}) ${retType} {`;
+			const declLine = `func ${sanitizeIdent(funcMatch[1])}(${formatGoParams(params, identRenameMap)}) ${retType} {`;
+			emitLine(trailingComment ? `${declLine} ${trailingComment}` : declLine);
+			indentLevel = 1;
+			continue;
+		}
+
+		// Malformed `function` header missing `-> ReturnType`: still open func block so body doesn't spill to top level
+		const incompleteFuncMatch = /^function\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?\s*(?:->|→)?\s*$/i.exec(
+			trimmed
+		);
+		if (incompleteFuncMatch) {
+			inSubprogram = true;
+			inProgram = false;
+			inKamus = false;
+			inAlgoritma = false;
+			activePointerParams = new Set<string>();
+			currentFunctionReturnType = undefined;
+			const params = parseSubprogramParams(
+				incompleteFuncMatch[2] ?? '',
+				false,
+				identRenameMap,
+				globalConstIntValues
+			);
+			scopeVarTypes = new Map<string, string>(globalVarTypes);
+			scopeConstIntValues = new Map<string, bigint>(globalConstIntValues);
+			scopeConstRealValues = new Map<string, number>(globalConstRealValues);
+			for (const p of params) {
+				for (const name of p.names) {
+					scopeVarTypes.set(name, p.rawType);
+					scopeConstIntValues.delete(name);
+					scopeConstRealValues.delete(name);
+				}
+			}
+			emitLine('');
+			const declLine = `func ${sanitizeIdent(incompleteFuncMatch[1])}(${formatGoParams(params, identRenameMap)}) /* TODO: tambahkan tipe kembalian (-> tipe) */ {`;
 			emitLine(trailingComment ? `${declLine} ${trailingComment}` : declLine);
 			indentLevel = 1;
 			continue;
@@ -1856,6 +2813,9 @@ export function convertPseudocodeToGo(source: string): string {
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = undefined;
+			scopeVarTypes = new Map<string, string>(globalVarTypes);
+			scopeConstIntValues = new Map<string, bigint>(globalConstIntValues);
+			scopeConstRealValues = new Map<string, number>(globalConstRealValues);
 			continue;
 		}
 
@@ -1872,9 +2832,11 @@ export function convertPseudocodeToGo(source: string): string {
 					const nameList = varMatch[1].split(',').map((n) => n.trim()).filter(Boolean);
 					for (const name of nameList) {
 						scopeVarTypes.set(name, varMatch[2].trim());
+						scopeConstIntValues.delete(name);
+						scopeConstRealValues.delete(name);
 					}
-					const names = nameList.map(sanitizeGoIdent).join(', ');
-					const goType = convertTeluTypeToGo(varMatch[2]);
+					const names = nameList.map(sanitizeIdent).join(', ');
+					const goType = convertTeluTypeToGo(varMatch[2], identRenameMap, scopeConstIntValues);
 					emitLine(`${indent()}var ${names} ${goType}`);
 					matchedAny = true;
 				}
@@ -1933,8 +2895,8 @@ export function convertPseudocodeToGo(source: string): string {
 				trimmed
 			);
 			if (forMatch) {
-				const loopVar = sanitizeGoIdent(forMatch[1]);
-				const loopVarType = resolveExprTeluType(forMatch[1]);
+				const loopVar = sanitizeIdent(forMatch[1]);
+				const loopVarType = resolveExprRawTeluType(forMatch[1]);
 				const startExpr = convertTypedExpressionToGo(forMatch[2], loopVarType);
 				const endExpr = convertTypedExpressionToGo(forMatch[3], loopVarType);
 				if (activePointerParams.has(loopVar)) {
@@ -1995,8 +2957,12 @@ export function convertPseudocodeToGo(source: string): string {
 	}
 
 	const header: string[] = ['package main', ''];
-	if (usesFmt) {
+	if (usesFmt && usesMath) {
+		header.push('import (', '\t"fmt"', '\t"math"', ')', '');
+	} else if (usesFmt) {
 		header.push('import "fmt"', '');
+	} else if (usesMath) {
+		header.push('import "math"', '');
 	}
 	if (packageDecls.length > 0) {
 		header.push(...packageDecls, '');

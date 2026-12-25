@@ -653,7 +653,7 @@ function checkExpressionSyntax(
 
 		// Multi-character operators
 		const two = s.slice(i, i + 2);
-		if (two === '++' || two === '--') {
+		if (two === '++' || two === '--' || two === '<-' || two === '->' || two === ':=') {
 			tokens.push({ kind: 'INVALID_OP', value: two, start: i, end: i + 2 });
 			i += 2;
 			continue;
@@ -708,13 +708,16 @@ function checkExpressionSyntax(
 
 	for (const tok of tokens) {
 		if (tok.kind === 'INVALID_OP') {
+			const isAssignOp = tok.value === '<-' || tok.value === '←' || tok.value === ':=';
 			issues.push({
 				line: lineIdx,
 				startCol: exprStartCol + tok.start,
 				endCol: exprStartCol + tok.end,
-				message: `Operator atau simbol '${tok.value}' tidak valid dalam ekspresi.`,
+				message: isAssignOp
+					? `Operator penugasan '${tok.value}' tidak boleh digunakan dalam ekspresi atau kondisi; gunakan '==' untuk perbandingan.`
+					: `Operator atau simbol '${tok.value}' tidak valid dalam ekspresi.`,
 				severity: 'error',
-				code: 'invalid-expression',
+				code: isAssignOp ? 'assignment-in-expression' : 'invalid-expression',
 			});
 			return;
 		}
@@ -1231,7 +1234,15 @@ function collectMultilineSubprogramHeader(
 	startLineIdx: number
 ): { joined: string; endLineIdx: number } | undefined {
 	const firstTrimmed = maskedLines[startLineIdx].trim();
-	if (!/^(?:procedure|function)\s+[A-Za-z_]\w*\s*\(/i.test(firstTrimmed)) {
+	const headerStart = /^(procedure|function)\s+[A-Za-z_]\w*\b/i.exec(firstTrimmed);
+	if (!headerStart) {
+		return undefined;
+	}
+	const isFunc = headerStart[1].toLowerCase() === 'function';
+
+	// If a function header already has `-> <type>` on line 0, do not swallow subsequent lines
+	// (e.g. `function f(a : integer -> integer` inside `kamus` followed by `hasil : integer`).
+	if (isFunc && /(?:->|→)\s*\S/.test(firstTrimmed)) {
 		return undefined;
 	}
 
@@ -1247,31 +1258,164 @@ function collectMultilineSubprogramHeader(
 		return bal;
 	};
 
+	const isBoundaryLine = (line: string): boolean =>
+		/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction|constant|const|type)\b/i.test(
+			line
+		);
+
+	const looksLikeParamLine = (line: string): boolean =>
+		/^(?:(?:in\/out|in|out)\s+)?[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*\s*:/i.test(line);
+
+	const hasHeaderTerminatorAhead = (fromIdx: number): boolean => {
+		for (let k = fromIdx + 1; k < maskedLines.length; k++) {
+			const t = maskedLines[k].trim();
+			if (!t) {
+				continue;
+			}
+			if (isBoundaryLine(t)) {
+				return false;
+			}
+			if (/(?:->|→)/.test(t) || t.includes(')')) {
+				return true;
+			}
+			if (!looksLikeParamLine(t) && !t.endsWith(',')) {
+				return false;
+			}
+		}
+		return false;
+	};
+
 	let balance = countParens(firstTrimmed);
-	if (balance <= 0) {
+	let hasArrow = /(?:->|→)/.test(firstTrimmed);
+	let seenOpenParen = firstTrimmed.includes('(');
+	const startsOpen =
+		balance > 0 ||
+		firstTrimmed.endsWith(',') ||
+		(isFunc && !hasArrow && !firstTrimmed.includes('(') && firstTrimmed.includes(':'));
+
+	let peekContinuation = false;
+	if (!startsOpen && isFunc && !hasArrow) {
+		for (let k = startLineIdx + 1; k < maskedLines.length; k++) {
+			const t = maskedLines[k].trim();
+			if (!t) {
+				continue;
+			}
+			if (!isBoundaryLine(t)) {
+				if (/^(?:->|→)/.test(t)) {
+					peekContinuation = true;
+				} else if (
+					!firstTrimmed.includes('(') &&
+					!firstTrimmed.includes(')') &&
+					looksLikeParamLine(t) &&
+					hasHeaderTerminatorAhead(startLineIdx)
+				) {
+					peekContinuation = true;
+				}
+			}
+			break;
+		}
+	}
+
+	if (!startsOpen && !peekContinuation) {
 		return undefined;
 	}
 
 	const parts: string[] = [firstTrimmed];
+	let lastPartIdx = startLineIdx;
 	for (let j = startLineIdx + 1; j < maskedLines.length; j++) {
 		const nextTrimmed = maskedLines[j].trim();
 		if (!nextTrimmed) {
 			continue;
 		}
-		if (
-			/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction)\b/i.test(
-				nextTrimmed
-			)
-		) {
-			return undefined;
+		if (isBoundaryLine(nextTrimmed)) {
+			break;
 		}
 		parts.push(nextTrimmed);
+		lastPartIdx = j;
+		if (nextTrimmed.includes('(')) {
+			seenOpenParen = true;
+		}
 		balance += countParens(nextTrimmed);
-		if (balance <= 0) {
+		if (/(?:->|→)/.test(nextTrimmed)) {
+			hasArrow = true;
+		}
+		if (isFunc && /(?:->|→)\s*\S/.test(nextTrimmed)) {
 			return { joined: parts.join(' '), endLineIdx: j };
 		}
+		if (balance <= 0 && (!isFunc || hasArrow)) {
+			if (!nextTrimmed.endsWith(',')) {
+				return { joined: parts.join(' '), endLineIdx: j };
+			}
+		}
+		if (balance <= 0 && isFunc && !hasArrow) {
+			if (nextTrimmed.endsWith(',')) {
+				continue;
+			}
+			let continueToNext = false;
+			for (let k = j + 1; k < maskedLines.length; k++) {
+				const t = maskedLines[k].trim();
+				if (!t) {
+					continue;
+				}
+				if (!isBoundaryLine(t)) {
+					if (/^(?:->|→)/.test(t)) {
+						continueToNext = true;
+					} else if (!seenOpenParen && looksLikeParamLine(t) && hasHeaderTerminatorAhead(j)) {
+						continueToNext = true;
+					}
+				}
+				break;
+			}
+			if (!continueToNext) {
+				return { joined: parts.join(' '), endLineIdx: j };
+			}
+		}
 	}
-	return undefined;
+	return parts.length > 1 ? { joined: parts.join(' '), endLineIdx: lastPartIdx } : undefined;
+}
+
+/**
+ * Finds the top-level assignment operator (`<-`, `←`, or standalone `=`) on a comment/string-masked line,
+ * prioritizing `<-`/`←` over `=` and ignoring comparison operators (`==`, `!=`, `<=`, `>=`) or operators
+ * nested inside `(...)` or `[...]`.
+ */
+function findAssignmentOperator(
+	maskedLine: string
+): { index: number; len: number; op: '<-' | '←' | '=' } | undefined {
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	let eqMatch: { index: number; len: number; op: '=' } | undefined;
+
+	for (let i = 0; i < maskedLine.length; i++) {
+		const ch = maskedLine[i];
+		const next = maskedLine[i + 1];
+		if (ch === '(') {
+			parenDepth++;
+		} else if (ch === ')') {
+			parenDepth = Math.max(0, parenDepth - 1);
+		} else if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+		} else if (parenDepth === 0 && bracketDepth === 0) {
+			if (ch === '<' && next === '-') {
+				return { index: i, len: 2, op: '<-' };
+			}
+			if (ch === '←') {
+				return { index: i, len: 1, op: '←' };
+			}
+			if (
+				!eqMatch &&
+				ch === '=' &&
+				next !== '=' &&
+				(i === 0 || !/[=!<>]/.test(maskedLine[i - 1]))
+			) {
+				eqMatch = { index: i, len: 1, op: '=' };
+			}
+		}
+	}
+
+	return eqMatch;
 }
 
 /**
@@ -1533,7 +1677,89 @@ export function analyzeTeluDocument(
 			continue;
 		}
 
+		const validateFunctionHeader = (
+			headerText: string,
+			checkReturnTypeValidity: boolean
+		): void => {
+			const nameMatch = /^function\s+([A-Za-z_]\w*)(.*)$/i.exec(headerText);
+			if (!nameMatch) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Deklarasi 'function' tidak valid; gunakan format 'function <Nama>(<parameter>) -> <tipe>'.",
+					severity: 'error',
+					code: 'invalid-function-header',
+				});
+				return;
+			}
+
+			const rest = nameMatch[2].trim();
+			const arrowMatch = /(?:->|→)/.exec(rest);
+			if (arrowMatch) {
+				const paramPart = rest.slice(0, arrowMatch.index).trim();
+				const returnPart = rest.slice(arrowMatch.index + arrowMatch[0].length).trim();
+				const hasValidParams =
+					paramPart === '' ||
+					(paramPart.startsWith('(') &&
+						paramPart.endsWith(')') &&
+						!paramPart.slice(1, -1).includes('(') &&
+						!paramPart.slice(1, -1).includes(')'));
+
+				if (!hasValidParams) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message:
+							"Format daftar parameter pada header 'function' tidak valid (periksa tanda kurung '(...)').",
+						severity: 'error',
+						code: 'invalid-function-header',
+					});
+				}
+				if (!returnPart) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message:
+							"Deklarasi 'function' wajib mencantumkan tipe kembalian dengan '-> <tipe>'.",
+						severity: 'error',
+						code: 'missing-return-type',
+					});
+				} else if (checkReturnTypeValidity) {
+					const retCheck = validateTeluTypeExpr(returnPart, knownTypes);
+					if (!retCheck.ok) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: rawLine.length,
+							message: retCheck.message,
+							severity: mode === 'strict' ? 'error' : 'warning',
+							code: retCheck.code,
+						});
+					}
+				}
+				return;
+			}
+
+			// No `->` / `→` arrow present at all
+			issues.push({
+				line: lineIdx,
+				startCol: firstCol,
+				endCol: rawLine.length,
+				message:
+					"Deklarasi 'function' wajib mencantumkan tipe kembalian dengan '-> <tipe>'.",
+				severity: 'error',
+				code: 'missing-return-type',
+			});
+		};
+
 		if (currentSection === 'kamus' && /^(procedure|function)\s+[A-Za-z_]\w*/i.test(effectiveTrimmed)) {
+			if (/^function\b/i.test(effectiveTrimmed)) {
+				validateFunctionHeader(effectiveTrimmed, false);
+			}
 			if (multilineHeader) {
 				lineIdx = multilineHeader.endLineIdx;
 			}
@@ -1586,6 +1812,9 @@ export function analyzeTeluDocument(
 							code: 'missing-param-mode',
 						});
 					}
+				}
+				if (kw === 'function') {
+					validateFunctionHeader(effectiveTrimmed, true);
 				}
 			}
 			if (multilineHeader) {
@@ -2022,7 +2251,6 @@ export function analyzeTeluDocument(
 				);
 			const lineWithLiterals = commentStrippedLines[lineIdx].trim();
 			const reportedUndeclared = new Set<string>();
-			let flaggedAssignEq = false;
 
 			// `until` without condition (or invalid condition expression)
 			if (/^until\b/i.test(trimmed)) {
@@ -2054,21 +2282,16 @@ export function analyzeTeluDocument(
 				});
 			}
 
-			if (!isConditionHeader && !(isForHeader && mode === 'relaxed')) {
-				const assignEqMatch = /(?:^|[^=!<>+\-*/])(=)(?!=)/.exec(rawLine);
-				if (assignEqMatch && assignEqMatch.index !== undefined) {
-					flaggedAssignEq = true;
-					const eqCol = assignEqMatch.index + assignEqMatch[0].length - 1;
-					issues.push({
-						line: lineIdx,
-						startCol: eqCol,
-						endCol: eqCol + 1,
-						message: "Gunakan operator '<-' untuk penugasan nilai, bukan '='.",
-						severity: mode === 'strict' ? 'error' : 'warning',
-						code: 'assignment-operator',
-					});
-				}
-			}
+			const isReturnStmt = /^return\b/i.test(trimmed);
+			const isIoStmt = /^(?:input|output|read|write|print|scan)\s*\(/i.test(trimmed);
+			const assignOp =
+				!isConditionHeader &&
+				!isForHeader &&
+				!isControlCloserOrKeyword &&
+				!isReturnStmt &&
+				!isIoStmt
+					? findAssignmentOperator(rawLine)
+					: undefined;
 
 			// Check undeclared variables in conditions (`if`/`else if`/`elseif`/`while`/`until`) & `for` headers
 			if (isConditionHeader || isForHeader) {
@@ -2083,16 +2306,45 @@ export function analyzeTeluDocument(
 				);
 			} else if (isControlCloserOrKeyword) {
 				// Pure structural marker (`else`, `endif`, `repeat`, etc.) — nothing further to check
-			} else if (/(?:<-|←)/.test(trimmed)) {
-				const arrowMatch = /(?:<-|←)/.exec(rawLine)!;
-				const arrowIdx = arrowMatch.index;
-				const arrowLen = arrowMatch[0].length;
+			} else if (isReturnStmt) {
+				checkExpressionIdentifiers(
+					rawLine,
+					0,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
+				);
+				const retEndCol = firstCol + 'return'.length;
+				const retExpr = commentStrippedLines[lineIdx].slice(retEndCol);
+				if (retExpr.trim()) {
+					checkExpressionSyntax(retExpr, retEndCol, lineIdx, issues, true);
+				}
+			} else if (isIoStmt) {
+				checkExpressionIdentifiers(
+					rawLine,
+					0,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
+				);
+				checkExpressionSyntax(
+					commentStrippedLines[lineIdx].slice(firstCol),
+					firstCol,
+					lineIdx,
+					issues,
+					true
+				);
+			} else if (assignOp) {
+				const arrowIdx = assignOp.index;
+				const arrowLen = assignOp.len;
 				const lhsMasked = rawLine.slice(0, arrowIdx).trim();
 				const rhsMasked = rawLine.slice(arrowIdx + arrowLen);
-				const litArrowMatch = /(?:<-|←)/.exec(lineWithLiterals);
-				const rhsLit = litArrowMatch
-					? lineWithLiterals.slice(litArrowMatch.index + litArrowMatch[0].length).trim()
-					: rhsMasked.trim();
+				const rhsWithLiterals = commentStrippedLines[lineIdx].slice(arrowIdx + arrowLen);
+				const rhsLit = rhsWithLiterals.trim();
 
 				const validLhsBase = extractValidLhsBase(lhsMasked);
 				if (!validLhsBase) {
@@ -2100,8 +2352,7 @@ export function analyzeTeluDocument(
 						line: lineIdx,
 						startCol: firstCol,
 						endCol: Math.max(firstCol + 1, arrowIdx),
-						message:
-							"Sisi kiri operator '<-' harus berupa nama variabel, elemen array, atau field struct.",
+						message: `Sisi kiri operator '${assignOp.op}' harus berupa nama variabel, elemen array, atau field struct.`,
 						severity: 'error',
 						code: 'invalid-assignment-lhs',
 					});
@@ -2119,7 +2370,7 @@ export function analyzeTeluDocument(
 							code: 'undeclared-variable',
 						});
 					}
-					// Check any index expressions inside LHS like `T[k] <- 1` or `T[i + ] <- 1`
+					// Check any index expressions inside LHS like `T[k] <- 1` or `T[i + ] = 1`
 					const bracketIdx = rawLine.indexOf('[', firstCol);
 					if (bracketIdx !== -1 && bracketIdx < arrowIdx) {
 						checkExpressionIdentifiers(
@@ -2146,7 +2397,7 @@ export function analyzeTeluDocument(
 						line: lineIdx,
 						startCol: arrowIdx,
 						endCol: arrowIdx + arrowLen,
-						message: "Nilai di sebelah kanan operator '<-' belum dituliskan.",
+						message: `Nilai di sebelah kanan operator '${assignOp.op}' belum dituliskan.`,
 						severity: 'error',
 						code: 'incomplete-assignment',
 					});
@@ -2161,7 +2412,7 @@ export function analyzeTeluDocument(
 						reportedUndeclared
 					);
 					checkExpressionSyntax(
-						commentStrippedLines[lineIdx].slice(arrowIdx + arrowLen),
+						rhsWithLiterals,
 						arrowIdx + arrowLen,
 						lineIdx,
 						issues,
@@ -2186,49 +2437,6 @@ export function analyzeTeluDocument(
 					severity: 'error',
 					code: 'invalid-assignment-arrow',
 				});
-			} else if (flaggedAssignEq) {
-				// Already reported `assignment-operator`; also validate variables on both sides
-				checkExpressionIdentifiers(
-					rawLine,
-					0,
-					lineIdx,
-					scopeDeclared,
-					allSubprograms,
-					issues,
-					reportedUndeclared
-				);
-			} else if (/^return\b/i.test(trimmed)) {
-				checkExpressionIdentifiers(
-					rawLine,
-					0,
-					lineIdx,
-					scopeDeclared,
-					allSubprograms,
-					issues,
-					reportedUndeclared
-				);
-				const retEndCol = firstCol + 'return'.length;
-				const retExpr = commentStrippedLines[lineIdx].slice(retEndCol);
-				if (retExpr.trim()) {
-					checkExpressionSyntax(retExpr, retEndCol, lineIdx, issues, true);
-				}
-			} else if (/^(?:input|output|read|write|print|scan)\s*\(/i.test(trimmed)) {
-				checkExpressionIdentifiers(
-					rawLine,
-					0,
-					lineIdx,
-					scopeDeclared,
-					allSubprograms,
-					issues,
-					reportedUndeclared
-				);
-				checkExpressionSyntax(
-					commentStrippedLines[lineIdx].slice(firstCol),
-					firstCol,
-					lineIdx,
-					issues,
-					true
-				);
 			} else {
 				const spacedParenMatch =
 					/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)\s+\(/.exec(lineWithLiterals);
