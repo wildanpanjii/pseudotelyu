@@ -1240,6 +1240,12 @@ function collectMultilineSubprogramHeader(
 	}
 	const isFunc = headerStart[1].toLowerCase() === 'function';
 
+	// If a function header already has `-> <type>` on line 0, do not swallow subsequent lines
+	// (e.g. `function f(a : integer -> integer` inside `kamus` followed by `hasil : integer`).
+	if (isFunc && /(?:->|→)\s*\S/.test(firstTrimmed)) {
+		return undefined;
+	}
+
 	const countParens = (s: string): number => {
 		let bal = 0;
 		for (let i = 0; i < s.length; i++) {
@@ -1257,6 +1263,28 @@ function collectMultilineSubprogramHeader(
 			line
 		);
 
+	const looksLikeParamLine = (line: string): boolean =>
+		/^(?:(?:in\/out|in|out)\s+)?[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*\s*:/i.test(line);
+
+	const hasHeaderTerminatorAhead = (fromIdx: number): boolean => {
+		for (let k = fromIdx + 1; k < maskedLines.length; k++) {
+			const t = maskedLines[k].trim();
+			if (!t) {
+				continue;
+			}
+			if (isBoundaryLine(t)) {
+				return false;
+			}
+			if (/(?:->|→)/.test(t) || t.includes(')')) {
+				return true;
+			}
+			if (!looksLikeParamLine(t) && !t.endsWith(',')) {
+				return false;
+			}
+		}
+		return false;
+	};
+
 	let balance = countParens(firstTrimmed);
 	let hasArrow = /(?:->|→)/.test(firstTrimmed);
 	const startsOpen =
@@ -1271,8 +1299,17 @@ function collectMultilineSubprogramHeader(
 			if (!t) {
 				continue;
 			}
-			if (!isBoundaryLine(t) && /^(?:->|→)/.test(t)) {
-				peekContinuation = true;
+			if (!isBoundaryLine(t)) {
+				if (/^(?:->|→)/.test(t)) {
+					peekContinuation = true;
+				} else if (
+					!firstTrimmed.includes('(') &&
+					!firstTrimmed.includes(')') &&
+					looksLikeParamLine(t) &&
+					hasHeaderTerminatorAhead(startLineIdx)
+				) {
+					peekContinuation = true;
+				}
 			}
 			break;
 		}
@@ -1298,22 +1335,34 @@ function collectMultilineSubprogramHeader(
 		if (/(?:->|→)/.test(nextTrimmed)) {
 			hasArrow = true;
 		}
-		if (balance <= 0 && (!isFunc || hasArrow)) {
+		if (isFunc && /(?:->|→)\s*\S/.test(nextTrimmed)) {
 			return { joined: parts.join(' '), endLineIdx: j };
 		}
+		if (balance <= 0 && (!isFunc || hasArrow)) {
+			if (!nextTrimmed.endsWith(',')) {
+				return { joined: parts.join(' '), endLineIdx: j };
+			}
+		}
 		if (balance <= 0 && isFunc && !hasArrow) {
-			let nextHasArrow = false;
+			if (nextTrimmed.endsWith(',')) {
+				continue;
+			}
+			let continueToNext = false;
 			for (let k = j + 1; k < maskedLines.length; k++) {
 				const t = maskedLines[k].trim();
 				if (!t) {
 					continue;
 				}
-				if (!isBoundaryLine(t) && /^(?:->|→)/.test(t)) {
-					nextHasArrow = true;
+				if (!isBoundaryLine(t)) {
+					if (/^(?:->|→)/.test(t)) {
+						continueToNext = true;
+					} else if (looksLikeParamLine(t) && hasHeaderTerminatorAhead(j)) {
+						continueToNext = true;
+					}
 				}
 				break;
 			}
-			if (!nextHasArrow) {
+			if (!continueToNext) {
 				return { joined: parts.join(' '), endLineIdx: j };
 			}
 		}

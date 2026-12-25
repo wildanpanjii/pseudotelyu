@@ -1039,8 +1039,8 @@ interface JoinedHeaderResult {
 }
 
 /**
- * Joins a multi-line `procedure` or `function` header whose parameter `(...)` spans multiple lines.
- * Returns undefined if the header is already single-line or never closes before the next section/unit.
+ * Joins a multi-line `procedure` or `function` header whose parameter `(...)` spans multiple lines
+ * and/or whose `function` return arrow (`->` / `→`) appears on the immediately following non-empty line.
  */
 function joinMultilineSubprogramHeader(
 	lines: readonly string[],
@@ -1049,17 +1049,85 @@ function joinMultilineSubprogramHeader(
 	firstTrailingComment: string,
 	initialBlockComment: BlockCommentKind | null
 ): JoinedHeaderResult | undefined {
-	if (!/^(?:procedure|function)\s+[A-Za-z_]\w*\s*\(/i.test(firstCode)) {
+	const headerStart = /^(procedure|function)\s+[A-Za-z_]\w*\b/i.exec(firstCode);
+	if (!headerStart) {
 		return undefined;
 	}
-	let balance = countParenBalance(firstCode);
-	if (balance <= 0) {
-		return undefined;
-	}
+	const isFunc = headerStart[1].toLowerCase() === 'function';
+	const isBoundaryCode = (code: string): boolean =>
+		/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction)\b/i.test(
+			code
+		);
 
+	const peekNextArrowLine = (
+		fromIdx: number,
+		startBlockComment: BlockCommentKind | null
+	): {
+		code: string;
+		trailingComment: string;
+		endIdx: number;
+		blockComment: BlockCommentKind | null;
+	} | undefined => {
+		let blk = startBlockComment;
+		for (let k = fromIdx + 1; k < lines.length; k++) {
+			let text = lines[k];
+			if (blk) {
+				const closeToken = blk === '{' ? '}' : '*/';
+				const closeIdx = text.indexOf(closeToken);
+				if (closeIdx === -1) {
+					continue;
+				}
+				blk = null;
+				text = text.slice(closeIdx + closeToken.length);
+			}
+			const split = splitCodeAndComment(text);
+			if (split.opensBlockComment) {
+				blk = split.opensBlockComment;
+			}
+			if (!split.code) {
+				continue;
+			}
+			if (!isBoundaryCode(split.code) && /^(?:->|→)/.test(split.code)) {
+				return {
+					code: split.code,
+					trailingComment: split.trailingComment,
+					endIdx: k,
+					blockComment: blk,
+				};
+			}
+			return undefined;
+		}
+		return undefined;
+	};
+
+	let balance = countParenBalance(firstCode);
 	const parts: string[] = [firstCode];
 	let comment = firstTrailingComment;
 	let blockComment = initialBlockComment;
+
+	if (balance <= 0) {
+		// Single-line parameter list (or no parens), check if `-> <type>` / `→ <type>` sits on the next line
+		if (isFunc && !/(?:->|→)/.test(firstCode)) {
+			const nextArrow = peekNextArrowLine(startIdx, initialBlockComment);
+			if (nextArrow) {
+				parts.push(nextArrow.code);
+				if (nextArrow.trailingComment && !comment) {
+					comment = nextArrow.trailingComment;
+				}
+				return {
+					header: parts.join(' '),
+					endIdx: nextArrow.endIdx,
+					trailingComment: comment,
+					inBlockComment: nextArrow.blockComment,
+				};
+			}
+		}
+		return undefined;
+	}
+
+	if (!/^(?:procedure|function)\s+[A-Za-z_]\w*\s*\(/i.test(firstCode)) {
+		return undefined;
+	}
 
 	for (let j = startIdx + 1; j < lines.length; j++) {
 		let activeText = lines[j];
@@ -1080,7 +1148,7 @@ function joinMultilineSubprogramHeader(
 		if (!code) {
 			continue;
 		}
-		if (/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction)\b/i.test(code)) {
+		if (isBoundaryCode(code)) {
 			return undefined;
 		}
 
@@ -1090,8 +1158,21 @@ function joinMultilineSubprogramHeader(
 		}
 		balance += countParenBalance(code);
 		if (balance <= 0) {
-			const header = parts.join(' ');
-			return { header, endIdx: j, trailingComment: comment, inBlockComment: blockComment };
+			let endIdx = j;
+			let joined = parts.join(' ');
+			if (isFunc && !/(?:->|→)/.test(joined)) {
+				const nextArrow = peekNextArrowLine(j, blockComment);
+				if (nextArrow) {
+					parts.push(nextArrow.code);
+					joined = parts.join(' ');
+					endIdx = nextArrow.endIdx;
+					blockComment = nextArrow.blockComment;
+					if (nextArrow.trailingComment && !comment) {
+						comment = nextArrow.trailingComment;
+					}
+				}
+			}
+			return { header: joined, endIdx, trailingComment: comment, inBlockComment: blockComment };
 		}
 	}
 	return undefined;
@@ -1934,7 +2015,7 @@ export function convertPseudocodeToGo(source: string): string {
 					}
 					if (side.type === 'real') {
 						const rawT = resolveExprRawTeluType(rawSide);
-						return !rawT || rawT.trim().toLowerCase() === 'real';
+						return Boolean(rawT && rawT.trim().toLowerCase() === 'real');
 					}
 					return false;
 				};
@@ -2601,6 +2682,9 @@ export function convertPseudocodeToGo(source: string): string {
 			inAlgoritma = false;
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = undefined;
+			scopeVarTypes = new Map<string, string>(globalVarTypes);
+			scopeConstIntValues = new Map<string, bigint>(globalConstIntValues);
+			scopeConstRealValues = new Map<string, number>(globalConstRealValues);
 			continue;
 		}
 

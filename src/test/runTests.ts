@@ -2731,4 +2731,186 @@ runTest('audit 526db51 fix 6 (O2-12): functions/procedures named main and init a
 	verifyGoProgram('audit-526db51-o2-12-main-init', goCode, '6 6 15');
 });
 
+runTest('audit 08d7daf fix 1 (O2-29): global constant scope is restored after endfunction/endprocedure', () => {
+	const src = [
+		'constant BASE : real = 2',
+		'function A() -> real',
+		'kamus',
+		'    constant BASE : real = 3',
+		'algoritma',
+		'    return BASE',
+		'endfunction',
+		'constant S : real = BASE ^ 2',
+		'program Uji',
+		'kamus',
+		'algoritma',
+		'    output(A(), S)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('const S float64 = 4'), `Expected global BASE ^ 2 = 4 after endfunction:\n${goCode}`);
+	verifyGoProgram('audit-08d7daf-o2-29-real', goCode, '3 4');
+
+	const intSrc = [
+		'constant K : integer = 2',
+		'procedure P()',
+		'kamus',
+		'    constant K : integer = 5',
+		'algoritma',
+		'    output(K)',
+		'endprocedure',
+		'constant N : integer = K ^ 3',
+		'program UjiIntScope',
+		'kamus',
+		'    T : array [1..N] of integer',
+		'algoritma',
+		'    P()',
+		'    T[8] <- N',
+		'    output(T[8])',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(intSrc, 'strict'), []);
+	const intGo = convertPseudocodeToGo(intSrc);
+	assert.ok(intGo.includes('const N int = 8'), `Expected global K ^ 3 = 8 after endprocedure:\n${intGo}`);
+	verifyGoProgram('audit-08d7daf-o2-29-int', intGo, '5\n8');
+});
+
+runTest('audit 08d7daf fix 2 (O2-33): converter joins function return arrow (-> and →) on next line cleanly', () => {
+	const src = [
+		'function jumlah(',
+		'    x : integer,',
+		'    y : integer',
+		')',
+		'-> integer',
+		'algoritma',
+		'    return x + y',
+		'endfunction',
+		'',
+		'function kali(',
+		'    a : real,',
+		'    b : real',
+		')',
+		'→ real',
+		'algoritma',
+		'    return a * b',
+		'endfunction',
+		'',
+		'function tambahSatu(n : integer)',
+		'-> integer',
+		'algoritma',
+		'    return n + 1',
+		'endfunction',
+		'',
+		'program UjiNextLineArrow',
+		'kamus',
+		'algoritma',
+		'    output(jumlah(3, 4), kali(2.5, 4.0), tambahSatu(9))',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(!goCode.includes('TODO:'), `Must not emit TODO for next-line return arrows:\n${goCode}`);
+	assert.ok(goCode.includes('func jumlah(x int, y int) int {'), `Expected joined func jumlah:\n${goCode}`);
+	assert.ok(goCode.includes('func kali(a float64, b float64) float64 {'), `Expected joined func kali:\n${goCode}`);
+	assert.ok(goCode.includes('func tambahSatu(n int) int {'), `Expected joined func tambahSatu:\n${goCode}`);
+	verifyGoProgram('audit-08d7daf-o2-33', goCode, '7 10 10');
+});
+
+runTest('audit 08d7daf fix 3 (O2-32): power on compound real-alias expressions (x + 1) ^ 2 and (-x) ^ 2 compiles & runs in Go', () => {
+	const src = [
+		'type Desimal : real',
+		'program UjiDesimalExprPow',
+		'kamus',
+		'    x, y, z : Desimal',
+		'algoritma',
+		'    x <- 2.5',
+		'    y <- (x + 1) ^ 2',
+		'    z <- (-x) ^ 2',
+		'    output(y, z)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(
+		goCode.includes('y = Desimal(math.Pow(float64(x + 1), float64(2)))'),
+		`Expected float64 cast around (x + 1):\n${goCode}`
+	);
+	assert.ok(
+		goCode.includes('z = Desimal(math.Pow(float64(-x), float64(2)))'),
+		`Expected float64 cast around (-x):\n${goCode}`
+	);
+	verifyGoProgram('audit-08d7daf-o2-32-desimal-expr', goCode, '12.25 6.25');
+});
+
+runTest('audit 08d7daf fix 4 (O2-26): 3-line function headers without opening ( emit invalid-function-header, not missing-return-type', () => {
+	const cases = [
+		'function jumlah x : integer,\n    y : integer,\n    z : integer) -> integer',
+		'function jumlah\n    x : integer,\n    y : integer) -> integer',
+		'function jumlah x : integer\n    y : integer\n    z : integer) -> integer',
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const header of cases) {
+			const doc = [header, 'algoritma', '    return x + y', 'endfunction'].join('\n');
+			const issues = analyzeTeluDocument(doc, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'invalid-function-header'),
+				`[${mode}] 3-line '${header}' must emit invalid-function-header, got: ${JSON.stringify(issues)}`
+			);
+			assert.ok(
+				!issues.some((iss) => iss.code === 'missing-return-type'),
+				`[${mode}] 3-line '${header}' has -> integer so must NOT emit missing-return-type, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+});
+
+runTest('audit 08d7daf fix 5 (O2-34): malformed forward function in kamus with -> integer does not swallow next variable declaration', () => {
+	const cases = [
+		[
+			'program UjiKamusForward',
+			'kamus',
+			'    function f(a : integer -> integer',
+			'    hasil : integer',
+			'algoritma',
+			'    hasil <- 1',
+			'    output(hasil)',
+			'endprogram',
+		].join('\n'),
+		[
+			'program UjiKamusForwardMulti',
+			'kamus',
+			'    function f(a : integer,',
+			'        b : integer -> integer',
+			'    hasil : integer',
+			'algoritma',
+			'    hasil <- 2',
+			'    output(hasil)',
+			'endprogram',
+		].join('\n'),
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const doc of cases) {
+			const issues = analyzeTeluDocument(doc, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'invalid-function-header'),
+				`[${mode}] must flag invalid-function-header, got: ${JSON.stringify(issues)}`
+			);
+			assert.ok(
+				!issues.some((iss) => iss.code === 'undeclared-variable'),
+				`[${mode}] 'hasil' must remain declared in kamus (no undeclared-variable), got: ${JSON.stringify(issues)}`
+			);
+			assert.ok(
+				!issues.some((iss) => iss.code === 'missing-return-type'),
+				`[${mode}] must NOT emit missing-return-type when -> integer is present, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+});
+
 console.log('\nAll Tel-U Pseudocode tests passed!');
