@@ -5,6 +5,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { convertPseudocodeToGo, convertTeluTypeToGo } from '../converter/goConverter';
 import { analyzeTeluDocument } from '../providers/diagnosticsAnalyzer';
+import {
+	InlineSuggestBackup,
+	planInlineSuggestSync,
+	resolveParentNonExamEffective,
+} from '../rules/inlineSuggestPolicy';
 import { loadSnippetDefs } from '../rules/snippetLoader';
 import {
 	ALL_SYNTAX_ENTRIES,
@@ -1451,6 +1456,323 @@ runTest('exam mode snippets: snippets loaded dynamically from snippets/telu-pseu
 	const progSnippet = defs.find((d) => d.prefix === 'prog');
 	assert.ok(progSnippet && progSnippet.body.includes('endprogram'), 'prog snippet body must be preserved');
 	assert.deepEqual(loadSnippetDefs(path.join(snippetsPath, 'nonexistent.json')), []);
+});
+
+runTest('audit 38c9ae5 fix 1: unified assignment validation for =, <-, and ← while preserving comparisons', () => {
+	const invalidTemplates: { tpl: string; expectedCodes: string[] }[] = [
+		{ tpl: '5 OP x', expectedCodes: ['invalid-assignment-lhs'] },
+		{ tpl: 'x + 1 OP 2', expectedCodes: ['invalid-assignment-lhs'] },
+		{ tpl: 'x OP 5 * * 2', expectedCodes: ['invalid-expression'] },
+		{ tpl: 'x OP (5 + )', expectedCodes: ['invalid-expression'] },
+		{ tpl: 'x OP', expectedCodes: ['incomplete-assignment'] },
+		{ tpl: 'x OP (5 div)', expectedCodes: ['invalid-expression'] },
+		{ tpl: 'x OP 5 1', expectedCodes: ['invalid-expression'] },
+		{ tpl: 'y OP 1', expectedCodes: ['undeclared-variable'] },
+		{ tpl: 'T[i + ] OP 5', expectedCodes: ['invalid-expression'] },
+	];
+
+	for (const op of ['=', '<-', '←'] as const) {
+		for (const mode of ['strict', 'relaxed'] as const) {
+			for (const { tpl, expectedCodes } of invalidTemplates) {
+				const stmt = tpl.replace('OP', op);
+				const doc = [
+					'program UjiAssignParity',
+					'kamus',
+					'    x, i : integer',
+					'    T : array [1..5] of integer',
+					'algoritma',
+					'    x <- 1',
+					'    i <- 1',
+					`    ${stmt}`,
+					'    output(x)',
+					'endprogram',
+				].join('\n');
+				const issues = analyzeTeluDocument(doc, mode);
+				assert.ok(
+					issues.some((iss) => expectedCodes.includes(iss.code)),
+					`[${mode}] '${stmt}' expected one of [${expectedCodes.join(', ')}], got: ${JSON.stringify(issues)}`
+				);
+			}
+		}
+	}
+
+	// Valid `=` assignments & comparison operators must have 0 issues in both strict and relaxed modes
+	const validDoc = [
+		'function cek(a, b : integer) -> boolean',
+		'kamus',
+		'algoritma',
+		'    return a == b',
+		'endfunction',
+		'',
+		'function cekRelax(a, b : integer) -> boolean',
+		'kamus',
+		'algoritma',
+		'    return a = b',
+		'endfunction',
+		'',
+		'program UjiValidEqAndCmp',
+		'kamus',
+		'    x, y : integer',
+		'    ok : boolean',
+		'    T : array [1..5] of integer',
+		'algoritma',
+		'    x = 5',
+		'    y <- 2',
+		'    T[1] = x + y',
+		'    ok = (x == y)',
+		'    ok = x != y',
+		'    ok = x <= y',
+		'    ok = x >= y',
+		'    ok = x < -5',
+		'    ok <- x = y',
+		'    if x == 5 and y != 0 then',
+		'        output(ok, x == y, cek(x, y), cekRelax(x, y))',
+		'    else if x = 2 then',
+		'        output(x)',
+		'    endif',
+		'    while x >= 10 do',
+		'        x = x - 1',
+		'    endwhile',
+		'    repeat',
+		'        y = y + 1',
+		'    until y >= 3',
+		'endprogram',
+	].join('\n');
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		assert.deepEqual(
+			analyzeTeluDocument(validDoc, mode),
+			[],
+			`[${mode}] valid = assignments & comparisons must have 0 issues`
+		);
+	}
+
+	// Bare comparison statement on its own line in algoritma must still be flagged
+	const bareCmp = [
+		'program UjiBareCmp',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    x <- 1',
+		'    x == 2',
+		'endprogram',
+	].join('\n');
+	assert.ok(
+		analyzeTeluDocument(bareCmp, 'strict').length > 0,
+		'Bare comparison statement `x == 2` in algoritma must be flagged'
+	);
+});
+
+runTest('audit 38c9ae5 fix 2: inlineSuggest policy multi-root toggle recovery, manual false/true, and global backup', () => {
+	// Simulator mirroring VS Code's Global / Workspace / WorkspaceFolder config & backup stores
+	interface SimState {
+		globalLang: boolean | undefined;
+		wsLang: boolean | undefined;
+		folderALang: boolean | undefined;
+		globalBackup: InlineSuggestBackup | undefined;
+		wsBackup: InlineSuggestBackup | undefined;
+		folderABackup: InlineSuggestBackup | undefined;
+		globalMode: 'practice' | 'exam' | undefined;
+		wsMode: 'practice' | 'exam' | undefined;
+		folderAMode: 'practice' | 'exam' | undefined;
+	}
+
+	const effectiveA = (s: SimState): boolean =>
+		s.folderALang ?? s.wsLang ?? s.globalLang ?? true;
+	const effectiveB = (s: SimState): boolean => s.wsLang ?? s.globalLang ?? true;
+
+	const syncAll = (s: SimState): void => {
+		// 1. Global
+		const gMode: 'practice' | 'exam' = s.globalMode === 'exam' ? 'exam' : 'practice';
+		if (gMode === 'exam' || s.globalBackup !== undefined) {
+			const p = planInlineSuggestSync({
+				mode: gMode,
+				target: 'global',
+				currentAtTarget: s.globalLang,
+				backup: s.globalBackup,
+				parentIsExam: false,
+				parentNonExamEffective: true,
+			});
+			if (p.writeBackup) {
+				s.globalBackup = p.nextBackup;
+			}
+			if (p.writeConfig) {
+				s.globalLang = p.nextConfigValue;
+			}
+		}
+		// 2. Workspace
+		const wMode: 'practice' | 'exam' = s.wsMode === 'exam' ? 'exam' : 'practice';
+		if (wMode === 'exam' || s.wsBackup !== undefined) {
+			const p = planInlineSuggestSync({
+				mode: wMode,
+				target: 'workspace',
+				currentAtTarget: s.wsLang,
+				backup: s.wsBackup,
+				parentIsExam: s.globalMode === 'exam',
+				parentNonExamEffective: resolveParentNonExamEffective({
+					globalBackup: s.globalBackup,
+					globalLanguageValue: s.globalLang,
+					defaultValue: true,
+				}),
+			});
+			if (p.writeBackup) {
+				s.wsBackup = p.nextBackup;
+			}
+			if (p.writeConfig) {
+				s.wsLang = p.nextConfigValue;
+			}
+		}
+		// 3. Folder A (explicit override)
+		if (s.folderAMode !== undefined || s.folderABackup !== undefined) {
+			const parentMode = s.wsMode ?? s.globalMode;
+			const p = planInlineSuggestSync({
+				mode: s.folderAMode ?? (parentMode === 'exam' ? 'exam' : 'practice'),
+				target: 'workspaceFolder',
+				currentAtTarget: s.folderALang,
+				backup: s.folderABackup,
+				parentIsExam: parentMode === 'exam',
+				parentNonExamEffective: resolveParentNonExamEffective({
+					wsBackup: s.wsBackup,
+					wsLanguageValue: s.wsLang,
+					globalBackup: s.globalBackup,
+					globalLanguageValue: s.globalLang,
+					defaultValue: true,
+				}),
+			});
+			if (p.writeBackup) {
+				s.folderABackup = p.nextBackup;
+			}
+			if (p.writeConfig) {
+				s.folderALang = p.nextConfigValue;
+			}
+		}
+	};
+
+	// Scenario 1: Workspace = Exam, Folder A = Practice (default undefined), 2x toggle Practice->Exam->Practice + 4x tab switches
+	const s1: SimState = {
+		globalLang: true,
+		wsLang: undefined,
+		folderALang: undefined,
+		globalBackup: undefined,
+		wsBackup: undefined,
+		folderABackup: undefined,
+		globalMode: undefined,
+		wsMode: 'exam',
+		folderAMode: 'practice',
+	};
+	syncAll(s1);
+	assert.equal(effectiveA(s1), true, 'Folder A Practice must be true while Workspace is Exam');
+	assert.equal(effectiveB(s1), false, 'Folder B inheriting Workspace Exam must be false');
+	// 4x repeated tab switches without changing mode
+	for (let k = 0; k < 4; k++) {
+		syncAll(s1);
+		assert.equal(effectiveA(s1), true, `Visit ${k + 1} to Folder A must remain true`);
+		assert.equal(effectiveB(s1), false, `Visit ${k + 1} to Folder B must remain false`);
+	}
+	// 2 cycles of toggle Practice -> Exam -> Practice on Folder A
+	for (let cycle = 1; cycle <= 2; cycle++) {
+		s1.folderAMode = 'exam';
+		syncAll(s1);
+		assert.equal(effectiveA(s1), false, `Cycle ${cycle}: Folder A Exam must be false`);
+		assert.equal(effectiveB(s1), false, `Cycle ${cycle}: Folder B must remain false`);
+
+		s1.folderAMode = 'practice';
+		syncAll(s1);
+		assert.equal(effectiveA(s1), true, `Cycle ${cycle}: Folder A back to Practice must recover to true`);
+		assert.equal(effectiveB(s1), false, `Cycle ${cycle}: Folder B must still follow Workspace Exam (false)`);
+	}
+	// Parent Workspace returns to Practice -> Folder A override cleanly restored to undefined
+	s1.wsMode = 'practice';
+	syncAll(s1);
+	assert.equal(s1.folderALang, undefined, 'Folder A override must be cleaned up when parent leaves Exam');
+	assert.equal(s1.folderABackup, undefined, 'Folder A backup must be cleared when parent leaves Exam');
+	assert.equal(effectiveA(s1), true);
+	assert.equal(effectiveB(s1), true);
+
+	// Scenario 2: Global = Exam, Folder A = Practice with manual `true` at Folder A, toggle Practice->Exam->Practice
+	const s2: SimState = {
+		globalLang: true,
+		wsLang: undefined,
+		folderALang: true,
+		globalBackup: undefined,
+		wsBackup: undefined,
+		folderABackup: undefined,
+		globalMode: 'exam',
+		wsMode: undefined,
+		folderAMode: 'practice',
+	};
+	syncAll(s2);
+	assert.equal(effectiveA(s2), true);
+	assert.equal(effectiveB(s2), false);
+	s2.folderAMode = 'exam';
+	syncAll(s2);
+	assert.equal(effectiveA(s2), false);
+	s2.folderAMode = 'practice';
+	syncAll(s2);
+	assert.equal(effectiveA(s2), true, 'Manual true at Folder A must recover after Exam -> Practice under Global Exam');
+	assert.equal(s2.folderALang, true);
+	assert.equal(s2.folderABackup, undefined);
+
+	// Scenario 3: Manual `false` at Folder A stays `false` across Practice -> Exam -> Practice
+	const s3: SimState = {
+		globalLang: true,
+		wsLang: undefined,
+		folderALang: false,
+		globalBackup: undefined,
+		wsBackup: undefined,
+		folderABackup: undefined,
+		globalMode: undefined,
+		wsMode: 'exam',
+		folderAMode: 'practice',
+	};
+	syncAll(s3);
+	assert.equal(effectiveA(s3), false);
+	s3.folderAMode = 'exam';
+	syncAll(s3);
+	assert.equal(effectiveA(s3), false);
+	s3.folderAMode = 'practice';
+	syncAll(s3);
+	assert.equal(effectiveA(s3), false, 'Manual false at Folder A must stay false');
+
+	// Scenario 4: Both Practice, user manually set Workspace inlineSuggest = false -> Folder A stays false
+	const s4: SimState = {
+		globalLang: true,
+		wsLang: false,
+		folderALang: undefined,
+		globalBackup: undefined,
+		wsBackup: undefined,
+		folderABackup: undefined,
+		globalMode: undefined,
+		wsMode: 'practice',
+		folderAMode: 'practice',
+	};
+	syncAll(s4);
+	assert.equal(effectiveA(s4), false, 'User-disabled Workspace inlineSuggest must NOT be overridden when parent is Practice');
+	assert.equal(s4.folderALang, undefined);
+
+	// Scenario 5: Global backup restores true, false, and undefined across workspaces
+	for (const orig of [true, false, undefined] as const) {
+		const sg: SimState = {
+			globalLang: orig,
+			wsLang: undefined,
+			folderALang: undefined,
+			globalBackup: undefined,
+			wsBackup: undefined,
+			folderABackup: undefined,
+			globalMode: 'exam',
+			wsMode: undefined,
+			folderAMode: undefined,
+		};
+		syncAll(sg);
+		assert.equal(sg.globalLang, false);
+		// Simulate closing Workspace A & opening Workspace B (workspaceState wiped, globalState preserved)
+		sg.wsBackup = undefined;
+		sg.folderABackup = undefined;
+		sg.globalMode = 'practice';
+		syncAll(sg);
+		assert.equal(sg.globalLang, orig, `Global inlineSuggest must restore exact original value: ${String(orig)}`);
+		assert.equal(sg.globalBackup, undefined);
+	}
 });
 
 console.log('\nAll Tel-U Pseudocode tests passed!');

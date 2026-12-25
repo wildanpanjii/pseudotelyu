@@ -1275,6 +1275,50 @@ function collectMultilineSubprogramHeader(
 }
 
 /**
+ * Finds the top-level assignment operator (`<-`, `←`, or standalone `=`) on a comment/string-masked line,
+ * prioritizing `<-`/`←` over `=` and ignoring comparison operators (`==`, `!=`, `<=`, `>=`) or operators
+ * nested inside `(...)` or `[...]`.
+ */
+function findAssignmentOperator(
+	maskedLine: string
+): { index: number; len: number; op: '<-' | '←' | '=' } | undefined {
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	let eqMatch: { index: number; len: number; op: '=' } | undefined;
+
+	for (let i = 0; i < maskedLine.length; i++) {
+		const ch = maskedLine[i];
+		const next = maskedLine[i + 1];
+		if (ch === '(') {
+			parenDepth++;
+		} else if (ch === ')') {
+			parenDepth = Math.max(0, parenDepth - 1);
+		} else if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+		} else if (parenDepth === 0 && bracketDepth === 0) {
+			if (ch === '<' && next === '-') {
+				return { index: i, len: 2, op: '<-' };
+			}
+			if (ch === '←') {
+				return { index: i, len: 1, op: '←' };
+			}
+			if (
+				!eqMatch &&
+				ch === '=' &&
+				next !== '=' &&
+				(i === 0 || !/[=!<>]/.test(maskedLine[i - 1]))
+			) {
+				eqMatch = { index: i, len: 1, op: '=' };
+			}
+		}
+	}
+
+	return eqMatch;
+}
+
+/**
  * Pure linter analyzer for Tel-U pseudocode documents (no VS Code host dependency).
  */
 export function analyzeTeluDocument(
@@ -2022,7 +2066,6 @@ export function analyzeTeluDocument(
 				);
 			const lineWithLiterals = commentStrippedLines[lineIdx].trim();
 			const reportedUndeclared = new Set<string>();
-			let flaggedAssignEq = false;
 
 			// `until` without condition (or invalid condition expression)
 			if (/^until\b/i.test(trimmed)) {
@@ -2054,12 +2097,16 @@ export function analyzeTeluDocument(
 				});
 			}
 
-			if (!isConditionHeader) {
-				const assignEqMatch = /(?:^|[^=!<>+\-*/])(=)(?!=)/.exec(rawLine);
-				if (assignEqMatch && assignEqMatch.index !== undefined) {
-					flaggedAssignEq = true;
-				}
-			}
+			const isReturnStmt = /^return\b/i.test(trimmed);
+			const isIoStmt = /^(?:input|output|read|write|print|scan)\s*\(/i.test(trimmed);
+			const assignOp =
+				!isConditionHeader &&
+				!isForHeader &&
+				!isControlCloserOrKeyword &&
+				!isReturnStmt &&
+				!isIoStmt
+					? findAssignmentOperator(rawLine)
+					: undefined;
 
 			// Check undeclared variables in conditions (`if`/`else if`/`elseif`/`while`/`until`) & `for` headers
 			if (isConditionHeader || isForHeader) {
@@ -2074,16 +2121,45 @@ export function analyzeTeluDocument(
 				);
 			} else if (isControlCloserOrKeyword) {
 				// Pure structural marker (`else`, `endif`, `repeat`, etc.) — nothing further to check
-			} else if (/(?:<-|←)/.test(trimmed)) {
-				const arrowMatch = /(?:<-|←)/.exec(rawLine)!;
-				const arrowIdx = arrowMatch.index;
-				const arrowLen = arrowMatch[0].length;
+			} else if (isReturnStmt) {
+				checkExpressionIdentifiers(
+					rawLine,
+					0,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
+				);
+				const retEndCol = firstCol + 'return'.length;
+				const retExpr = commentStrippedLines[lineIdx].slice(retEndCol);
+				if (retExpr.trim()) {
+					checkExpressionSyntax(retExpr, retEndCol, lineIdx, issues, true);
+				}
+			} else if (isIoStmt) {
+				checkExpressionIdentifiers(
+					rawLine,
+					0,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
+				);
+				checkExpressionSyntax(
+					commentStrippedLines[lineIdx].slice(firstCol),
+					firstCol,
+					lineIdx,
+					issues,
+					true
+				);
+			} else if (assignOp) {
+				const arrowIdx = assignOp.index;
+				const arrowLen = assignOp.len;
 				const lhsMasked = rawLine.slice(0, arrowIdx).trim();
 				const rhsMasked = rawLine.slice(arrowIdx + arrowLen);
-				const litArrowMatch = /(?:<-|←)/.exec(lineWithLiterals);
-				const rhsLit = litArrowMatch
-					? lineWithLiterals.slice(litArrowMatch.index + litArrowMatch[0].length).trim()
-					: rhsMasked.trim();
+				const rhsWithLiterals = commentStrippedLines[lineIdx].slice(arrowIdx + arrowLen);
+				const rhsLit = rhsWithLiterals.trim();
 
 				const validLhsBase = extractValidLhsBase(lhsMasked);
 				if (!validLhsBase) {
@@ -2091,8 +2167,7 @@ export function analyzeTeluDocument(
 						line: lineIdx,
 						startCol: firstCol,
 						endCol: Math.max(firstCol + 1, arrowIdx),
-						message:
-							"Sisi kiri operator '<-' harus berupa nama variabel, elemen array, atau field struct.",
+						message: `Sisi kiri operator '${assignOp.op}' harus berupa nama variabel, elemen array, atau field struct.`,
 						severity: 'error',
 						code: 'invalid-assignment-lhs',
 					});
@@ -2110,7 +2185,7 @@ export function analyzeTeluDocument(
 							code: 'undeclared-variable',
 						});
 					}
-					// Check any index expressions inside LHS like `T[k] <- 1` or `T[i + ] <- 1`
+					// Check any index expressions inside LHS like `T[k] <- 1` or `T[i + ] = 1`
 					const bracketIdx = rawLine.indexOf('[', firstCol);
 					if (bracketIdx !== -1 && bracketIdx < arrowIdx) {
 						checkExpressionIdentifiers(
@@ -2137,7 +2212,7 @@ export function analyzeTeluDocument(
 						line: lineIdx,
 						startCol: arrowIdx,
 						endCol: arrowIdx + arrowLen,
-						message: "Nilai di sebelah kanan operator '<-' belum dituliskan.",
+						message: `Nilai di sebelah kanan operator '${assignOp.op}' belum dituliskan.`,
 						severity: 'error',
 						code: 'incomplete-assignment',
 					});
@@ -2152,7 +2227,7 @@ export function analyzeTeluDocument(
 						reportedUndeclared
 					);
 					checkExpressionSyntax(
-						commentStrippedLines[lineIdx].slice(arrowIdx + arrowLen),
+						rhsWithLiterals,
 						arrowIdx + arrowLen,
 						lineIdx,
 						issues,
@@ -2177,49 +2252,6 @@ export function analyzeTeluDocument(
 					severity: 'error',
 					code: 'invalid-assignment-arrow',
 				});
-			} else if (flaggedAssignEq) {
-				// Already reported `assignment-operator`; also validate variables on both sides
-				checkExpressionIdentifiers(
-					rawLine,
-					0,
-					lineIdx,
-					scopeDeclared,
-					allSubprograms,
-					issues,
-					reportedUndeclared
-				);
-			} else if (/^return\b/i.test(trimmed)) {
-				checkExpressionIdentifiers(
-					rawLine,
-					0,
-					lineIdx,
-					scopeDeclared,
-					allSubprograms,
-					issues,
-					reportedUndeclared
-				);
-				const retEndCol = firstCol + 'return'.length;
-				const retExpr = commentStrippedLines[lineIdx].slice(retEndCol);
-				if (retExpr.trim()) {
-					checkExpressionSyntax(retExpr, retEndCol, lineIdx, issues, true);
-				}
-			} else if (/^(?:input|output|read|write|print|scan)\s*\(/i.test(trimmed)) {
-				checkExpressionIdentifiers(
-					rawLine,
-					0,
-					lineIdx,
-					scopeDeclared,
-					allSubprograms,
-					issues,
-					reportedUndeclared
-				);
-				checkExpressionSyntax(
-					commentStrippedLines[lineIdx].slice(firstCol),
-					firstCol,
-					lineIdx,
-					issues,
-					true
-				);
 			} else {
 				const spacedParenMatch =
 					/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)\s+\(/.exec(lineWithLiterals);
