@@ -2516,4 +2516,219 @@ runTest('audit 36f120e notes: malformed function parens do not emit missing-retu
 	verifyGoProgram('audit-36f120e-sentinel-literal', goCode, '__TELU_MATH_POW__(2, 3) 8');
 });
 
+runTest('audit 526db51 fix 1 (O2-29): local constant scope does not leak between functions', () => {
+	const src = [
+		'program Cek',
+		'kamus',
+		'algoritma',
+		'    output(A(), B())',
+		'endprogram',
+		'',
+		'function A() -> integer',
+		'kamus',
+		'    constant BASE : integer = 3',
+		'algoritma',
+		'    return BASE',
+		'endfunction',
+		'',
+		'function B() -> real',
+		'kamus',
+		'    constant BASE : real = 1.5',
+		'    constant S : real = BASE ^ 2',
+		'algoritma',
+		'    return S',
+		'endfunction',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Valid scoped-constant program must have 0 strict issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('const S float64 = 2.25'), `Expected local real BASE ^ 2 = 2.25:\n${goCode}`);
+	verifyGoProgram('audit-526db51-o2-29', goCode, '3 2.25');
+
+	// Also verify local constant shadows a global constant of the same name
+	const shadowSrc = [
+		'constant BASE : integer = 10',
+		'program CekShadow',
+		'kamus',
+		'algoritma',
+		'    output(BASE, C())',
+		'endprogram',
+		'',
+		'function C() -> real',
+		'kamus',
+		'    constant BASE : real = 1.5',
+		'    constant S : real = BASE ^ 2',
+		'algoritma',
+		'    return S',
+		'endfunction',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(shadowSrc, 'strict'), []);
+	verifyGoProgram('audit-526db51-o2-29-shadow', convertPseudocodeToGo(shadowSrc), '10 2.25');
+});
+
+runTest('audit 526db51 fix 2 (O2-26): multiline malformed function headers with -> integer do not emit missing-return-type', () => {
+	const malformedMultilineHeaders = [
+		'function jumlah(x : integer,\n    y : integer -> integer',
+		'function jumlah(x : integer,\n    y : integer)) -> integer',
+		'function jumlah((x : integer,\n    y : integer) -> integer',
+		'function jumlah x : integer,\n    y : integer) -> integer',
+		'function jumlah(\n    x : integer,\n    y : integer -> integer',
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const header of malformedMultilineHeaders) {
+			const doc = [header, 'algoritma', '    return x + y', 'endfunction'].join('\n');
+			const issues = analyzeTeluDocument(doc, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'invalid-function-header'),
+				`[${mode}] multiline '${header}' must flag invalid-function-header, got: ${JSON.stringify(issues)}`
+			);
+			assert.ok(
+				!issues.some((iss) => iss.code === 'missing-return-type'),
+				`[${mode}] multiline '${header}' has -> integer so must NOT flag missing-return-type, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+
+	// Valid multiline header where `-> integer` is on the line after `)` must pass with 0 issues
+	const validNextLineArrow = [
+		'function jumlah(',
+		'    x : integer,',
+		'    y : integer',
+		')',
+		'-> integer',
+		'algoritma',
+		'    return x + y',
+		'endfunction',
+	].join('\n');
+	for (const mode of ['strict', 'relaxed'] as const) {
+		assert.deepEqual(analyzeTeluDocument(validNextLineArrow, mode), []);
+	}
+});
+
+runTest('audit 526db51 fix 3 (O2-30): array [0..N] allocates [N + 1] slots so T[N] compiles and runs in Go', () => {
+	const src = [
+		'constant N : integer = 5',
+		'type tabZero : array [0..N] of integer',
+		'',
+		'program UjiZeroToN',
+		'kamus',
+		'    T : tabZero',
+		'    U : array [0..N] of integer',
+		'    V : array [0..N-1] of integer',
+		'algoritma',
+		'    T[0] <- 10',
+		'    T[N] <- 50',
+		'    U[N] <- 60',
+		'    V[N - 1] <- 40',
+		'    output(T[0], T[N], U[N], V[N - 1])',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('type tabZero [N + 1]int'), `Expected [N + 1]int for 0..N:\n${goCode}`);
+	assert.ok(goCode.includes('var U [N + 1]int'), `Expected var U [N + 1]int for 0..N:\n${goCode}`);
+	assert.ok(goCode.includes('var V [N]int'), `Expected var V [N]int preserved for 0..N-1:\n${goCode}`);
+	verifyGoProgram('audit-526db51-o2-30', goCode, '10 50 60 40');
+});
+
+runTest('audit 526db51 fix 4 (O2-31): chained real constants R = 1.5, S = R ^ 2, Z = S + 1 all remain Go const', () => {
+	const src = [
+		'constant R : real = 1.5',
+		'constant S : real = R ^ 2',
+		'constant Z : real = S + 1',
+		'',
+		'program UjiChainedRealConst',
+		'kamus',
+		'algoritma',
+		'    output(R, S, Z)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('const R float64 = 1.5'), `Expected const R:\n${goCode}`);
+	assert.ok(goCode.includes('const S float64 = 2.25'), `Expected folded const S:\n${goCode}`);
+	assert.ok(goCode.includes('const Z float64 = S + 1'), `Expected const Z:\n${goCode}`);
+	assert.ok(!goCode.includes('var S float64'), 'S must stay const, not var');
+	assert.ok(!goCode.includes('"math"'), 'Folded real constants must not emit unused "math" import');
+	verifyGoProgram('audit-526db51-o2-31', goCode, '1.5 2.25 3.25');
+});
+
+runTest('audit 526db51 fix 5 (O2-32): power assignment/return/param on named type alias (Bilangan : integer, Desimal : real) builds & runs in Go', () => {
+	const src = [
+		'type Bilangan : integer',
+		'type Desimal : real',
+		'',
+		'function pangkatBil(n : Bilangan) -> Bilangan',
+		'algoritma',
+		'    return n ^ 3',
+		'endfunction',
+		'',
+		'procedure cetakBil(in b : Bilangan)',
+		'algoritma',
+		'    output(b)',
+		'endprocedure',
+		'',
+		'program UjiTypeAliasPow',
+		'kamus',
+		'    x, y : Bilangan',
+		'    a, b : Desimal',
+		'    T : array [1..5] of Bilangan',
+		'algoritma',
+		'    x <- 2 ^ 3',
+		'    y <- x + 2 ^ 2',
+		'    T[1] <- 3 ^ 2',
+		'    a <- 2.5 ^ 2',
+		'    b <- a ^ 2',
+		'    cetakBil(2 ^ 4)',
+		'    output(x, y, T[1], pangkatBil(2), a, b)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('x = Bilangan(math.Pow(float64(2), float64(3)))'), `Expected Bilangan cast on pow:\n${goCode}`);
+	assert.ok(goCode.includes('a = Desimal(math.Pow(2.5, float64(2)))'), `Expected Desimal cast on pow:\n${goCode}`);
+	verifyGoProgram('audit-526db51-o2-32', goCode, '16\n8 12 9 8 6.25 39.0625');
+});
+
+runTest('audit 526db51 fix 6 (O2-12): functions/procedures named main and init are sanitized cleanly and compile/run in Go', () => {
+	const src = [
+		'function main(x : integer) -> integer',
+		'algoritma',
+		'    return x + 1',
+		'endfunction',
+		'',
+		'function init(x : integer) -> integer',
+		'algoritma',
+		'    return x * 2',
+		'endfunction',
+		'',
+		'function main_(x : integer) -> integer',
+		'algoritma',
+		'    return x + 10',
+		'endfunction',
+		'',
+		'program UjiMainInit',
+		'kamus',
+		'    a, b, c : integer',
+		'algoritma',
+		'    a <- main(5)',
+		'    b <- init(3)',
+		'    c <- main_(5)',
+		'    output(a, b, c)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('func main__(x int) int {'), `Expected collision-free func main__:\n${goCode}`);
+	assert.ok(goCode.includes('func init_(x int) int {'), `Expected sanitized func init_:\n${goCode}`);
+	assert.ok(goCode.includes('func main_(x int) int {'), `Expected user func main_ preserved:\n${goCode}`);
+	assert.ok(goCode.includes('func main() {'), 'Program entrypoint func main() must remain intact');
+	verifyGoProgram('audit-526db51-o2-12-main-init', goCode, '6 6 15');
+});
+
 console.log('\nAll Tel-U Pseudocode tests passed!');

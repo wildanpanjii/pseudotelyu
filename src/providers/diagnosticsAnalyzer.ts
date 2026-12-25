@@ -1234,9 +1234,11 @@ function collectMultilineSubprogramHeader(
 	startLineIdx: number
 ): { joined: string; endLineIdx: number } | undefined {
 	const firstTrimmed = maskedLines[startLineIdx].trim();
-	if (!/^(?:procedure|function)\s+[A-Za-z_]\w*\s*\(/i.test(firstTrimmed)) {
+	const headerStart = /^(procedure|function)\s+[A-Za-z_]\w*\b/i.exec(firstTrimmed);
+	if (!headerStart) {
 		return undefined;
 	}
+	const isFunc = headerStart[1].toLowerCase() === 'function';
 
 	const countParens = (s: string): number => {
 		let bal = 0;
@@ -1250,31 +1252,73 @@ function collectMultilineSubprogramHeader(
 		return bal;
 	};
 
+	const isBoundaryLine = (line: string): boolean =>
+		/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction)\b/i.test(
+			line
+		);
+
 	let balance = countParens(firstTrimmed);
-	if (balance <= 0) {
+	let hasArrow = /(?:->|→)/.test(firstTrimmed);
+	const startsOpen =
+		balance > 0 ||
+		firstTrimmed.endsWith(',') ||
+		(isFunc && !hasArrow && !firstTrimmed.includes('(') && firstTrimmed.includes(':'));
+
+	let peekContinuation = false;
+	if (!startsOpen && isFunc && !hasArrow) {
+		for (let k = startLineIdx + 1; k < maskedLines.length; k++) {
+			const t = maskedLines[k].trim();
+			if (!t) {
+				continue;
+			}
+			if (!isBoundaryLine(t) && /^(?:->|→)/.test(t)) {
+				peekContinuation = true;
+			}
+			break;
+		}
+	}
+
+	if (!startsOpen && !peekContinuation) {
 		return undefined;
 	}
 
 	const parts: string[] = [firstTrimmed];
+	let lastPartIdx = startLineIdx;
 	for (let j = startLineIdx + 1; j < maskedLines.length; j++) {
 		const nextTrimmed = maskedLines[j].trim();
 		if (!nextTrimmed) {
 			continue;
 		}
-		if (
-			/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction)\b/i.test(
-				nextTrimmed
-			)
-		) {
-			return undefined;
+		if (isBoundaryLine(nextTrimmed)) {
+			break;
 		}
 		parts.push(nextTrimmed);
+		lastPartIdx = j;
 		balance += countParens(nextTrimmed);
-		if (balance <= 0) {
+		if (/(?:->|→)/.test(nextTrimmed)) {
+			hasArrow = true;
+		}
+		if (balance <= 0 && (!isFunc || hasArrow)) {
 			return { joined: parts.join(' '), endLineIdx: j };
 		}
+		if (balance <= 0 && isFunc && !hasArrow) {
+			let nextHasArrow = false;
+			for (let k = j + 1; k < maskedLines.length; k++) {
+				const t = maskedLines[k].trim();
+				if (!t) {
+					continue;
+				}
+				if (!isBoundaryLine(t) && /^(?:->|→)/.test(t)) {
+					nextHasArrow = true;
+				}
+				break;
+			}
+			if (!nextHasArrow) {
+				return { joined: parts.join(' '), endLineIdx: j };
+			}
+		}
 	}
-	return undefined;
+	return parts.length > 1 ? { joined: parts.join(' '), endLineIdx: lastPartIdx } : undefined;
 }
 
 /**
