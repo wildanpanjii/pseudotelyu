@@ -2015,6 +2015,357 @@ runTest('audit 39b99c6 fix: inherited Exam suppresses child manual inlineSuggest
 	assert.equal(wsManualTrue.wsLang, true, 'Workspace manual true must be restored when Global returns to Practice');
 	assert.equal(wsManualTrue.wsBackup, undefined);
 	assert.equal(wsManualTrue.folderALang, undefined);
+
+	// 6. Cross-workspace: Folder B suppressed via multi-root Exam, then opened standalone (workspaceState wiped, folder backup preserved in globalState)
+	const crossGlobalStore = new Map<string, InlineSuggestBackup>();
+	const folderBKey = 'inlineSuggestBackup:folder:/tmp/folderb';
+	// Multi-root Exam suppresses Folder B manual true -> persists backup under global folder key
+	let folderBDiskLang: boolean | undefined = true;
+	const multiPlan = planInlineSuggestSync({
+		mode: 'exam',
+		target: 'workspaceFolder',
+		currentAtTarget: folderBDiskLang,
+		backup: crossGlobalStore.get(folderBKey),
+		parentIsExam: true,
+		parentNonExamEffective: true,
+	});
+	if (multiPlan.writeBackup && multiPlan.nextBackup) {
+		crossGlobalStore.set(folderBKey, multiPlan.nextBackup);
+	}
+	if (multiPlan.writeConfig) {
+		folderBDiskLang = multiPlan.nextConfigValue;
+	}
+	assert.equal(folderBDiskLang, false);
+	assert.deepEqual(crossGlobalStore.get(folderBKey), { value: true });
+
+	// Standalone Folder B opens in Practice (no workspace Exam) -> looks up same global folder key and restores true
+	const standaloneDecision = decideChildScopeAction({
+		explicitStudyMode: undefined,
+		inheritedMode: 'practice',
+		langValue: folderBDiskLang,
+		nonLangValue: undefined,
+		hasBackup: crossGlobalStore.has(folderBKey),
+	});
+	assert.deepEqual(standaloneDecision, { action: 'restore' });
+	const restoredVal = crossGlobalStore.get(folderBKey)!.value;
+	folderBDiskLang = restoredVal;
+	crossGlobalStore.delete(folderBKey);
+	assert.equal(folderBDiskLang, true, 'Standalone Folder B must restore manual true from global folder backup');
+	assert.equal(crossGlobalStore.has(folderBKey), false);
+});
+
+runTest('audit 79bdee6 fix 1: exponentiation ^ converts to math.Pow (int & real) with right-associativity and builds/runs in Go', () => {
+	const src = [
+		'procedure kuadrat(in/out v : integer)',
+		'algoritma',
+		'    v <- v ^ 2',
+		'endprocedure',
+		'',
+		'function pangkatTiga(n : integer) -> integer',
+		'algoritma',
+		'    return n ^ 3',
+		'endfunction',
+		'',
+		'program UjiPangkat',
+		'kamus',
+		'    x, y, i, math : integer',
+		'    a, b, r1, r2, r3, r4, r5 : real',
+		'    T : array [1..10] of integer',
+		'algoritma',
+		'    x <- 2 ^ 3',
+		'    y <- 2 ^ 3 ^ 2',
+		'    math <- (1 + 2) ^ 2',
+		'    a <- 2.5',
+		'    b <- 3.0',
+		'    r1 <- a ^ b',
+		'    r2 <- 2 ^ -3',
+		'    r3 <- -2 ^ 2',
+		'    r4 <- (-2) ^ 2',
+		'    r5 <- x ^ 2',
+		'    T[2 ^ 2 + 1] <- 42',
+		'    kuadrat(math)',
+		'    for i <- 1 to 2 ^ 2 do',
+		'        T[i] <- i',
+		'    endfor',
+		'    output(x, y, math, pangkatTiga(3), r1, r2, r3, r4, r5, T[2 ^ 2], T[5])',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Valid ^ program must have 0 strict lint issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('"math"'), 'Generated Go must import "math"');
+	assert.ok(goCode.includes('"fmt"'), 'Generated Go must import "fmt"');
+	assert.ok(goCode.includes('math.Pow('), 'Generated Go must use math.Pow');
+	assert.ok(!goCode.includes('2 ^ 3'), 'Generated Go must not emit Go XOR ^ for exponentiation');
+	assert.ok(goCode.includes('var x, y, i, math_ int'), 'User variable named math must be sanitized when math package is imported');
+	verifyGoProgram('audit-79bdee6-pow', goCode, '8 512 81 27 15.625 0.125 -4 4 64 4 42');
+
+	// Math-only program without fmt must only import "math" (no unused "fmt")
+	const mathOnly = [
+		'function f(x : real) -> real',
+		'algoritma',
+		'    return x ^ 2',
+		'endfunction',
+		'program OnlyMath',
+		'kamus',
+		'    r : real',
+		'algoritma',
+		'    r <- f(3.0)',
+		'    if r == 9.0 then',
+		'        r <- r ^ 0.5',
+		'    endif',
+		'endprogram',
+	].join('\n');
+	const mathOnlyGo = convertPseudocodeToGo(mathOnly);
+	assert.ok(mathOnlyGo.includes('import "math"'), 'Math-only Go must emit import "math"');
+	assert.ok(!mathOnlyGo.includes('"fmt"'), 'Math-only Go must not emit unused fmt import');
+	verifyGoProgram('audit-79bdee6-pow-math-only', mathOnlyGo);
+});
+
+runTest('audit 79bdee6 fix 2: not precedence wraps comparisons as !(x == y) per Spec 4.4 and compiles in Go', () => {
+	const src = [
+		'function beda(a, b : integer) -> boolean',
+		'algoritma',
+		'    return not a == b',
+		'endfunction',
+		'',
+		'program UjiNotPrecedence',
+		'kamus',
+		'    x, y, z : integer',
+		'    ok, found : boolean',
+		'algoritma',
+		'    x <- 3',
+		'    y <- 5',
+		'    z <- 1',
+		'    found <- false',
+		'    ok <- not x == y',
+		'    if not x == y then',
+		'        output("A")',
+		'    else if not x != y then',
+		'        output("B")',
+		'    endif',
+		'    if not x == y and z > 0 then',
+		'        output("C")',
+		'    endif',
+		'    if not (x == y) and not(x > y) and not found then',
+		'        output("D")',
+		'    endif',
+		'    if not x + 2 == y then',
+		'        output("E")',
+		'    endif',
+		'    if not 2 ^ 3 == 9 then',
+		'        output("F")',
+		'    endif',
+		'    while not x == y do',
+		'        x <- x + 1',
+		'    endwhile',
+		'    repeat',
+		'        z <- z + 1',
+		'    until not z < 3',
+		'    output(ok, beda(1, 2), x, z)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Valid not-comparison program must have 0 strict lint issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('if !(x == y) {'), `Expected 'if !(x == y) {' in Go:\n${goCode}`);
+	assert.ok(goCode.includes('} else if !(x != y) {'), `Expected '} else if !(x != y) {' in Go:\n${goCode}`);
+	assert.ok(goCode.includes('if !(x == y) && z > 0 {'), `Expected 'if !(x == y) && z > 0 {' in Go:\n${goCode}`);
+	assert.ok(goCode.includes('if !(x == y) && !(x > y) && !found {'), `Expected clean parens and !found in Go:\n${goCode}`);
+	assert.ok(goCode.includes('for !(x == y) {'), `Expected 'for !(x == y) {' in Go:\n${goCode}`);
+	assert.ok(goCode.includes('if !(z < 3) {'), `Expected 'if !(z < 3) {' in Go:\n${goCode}`);
+	assert.ok(goCode.includes('return !(a == b)'), `Expected 'return !(a == b)' in Go:\n${goCode}`);
+	assert.ok(!goCode.includes('!x == y'), 'Must never emit invalid !x == y');
+	verifyGoProgram(
+		'audit-79bdee6-not-precedence',
+		goCode,
+		['A', 'C', 'D', 'F', 'true true 5 3'].join('\n')
+	);
+});
+
+runTest('audit 79bdee6 fix 3: assignment operator <- / ← / := inside conditions or expressions is flagged in strict & relaxed', () => {
+	const invalidCases: { name: string; body: string }[] = [
+		{ name: 'if <-', body: 'if x <- 1 then\n    output(x)\nendif' },
+		{ name: 'if ←', body: 'if x ← 1 then\n    output(x)\nendif' },
+		{ name: 'if :=', body: 'if x := 1 then\n    output(x)\nendif' },
+		{ name: 'else if <-', body: 'if x == 0 then\n    output(x)\nelse if x <- 1 then\n    output(x)\nendif' },
+		{ name: 'elseif <-', body: 'if x == 0 then\n    output(x)\nelseif x <- 1 then\n    output(x)\nendif' },
+		{ name: 'while <-', body: 'while x <- 1 do\n    output(x)\nendwhile' },
+		{ name: 'until <-', body: 'repeat\n    output(x)\nuntil x <- 1' },
+		{ name: 'output <-', body: 'output(x <- 1)' },
+		{ name: 'chained <-', body: 'y <- x <- 1' },
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const tc of invalidCases) {
+			const doc = [
+				'program UjiAssignInCond',
+				'kamus',
+				'    x, y : integer',
+				'algoritma',
+				'    x <- 0',
+				'    y <- 0',
+				...tc.body.split('\n').map((l) => `    ${l}`),
+				'endprogram',
+			].join('\n');
+			const issues = analyzeTeluDocument(doc, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'assignment-in-expression' && iss.severity === 'error'),
+				`[${mode}] ${tc.name} must flag assignment-in-expression error, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+
+	// Valid negative comparisons (with space `< -1`, `<= -1`, `< (-1)`) and string literal `"<-"` must remain 0 issues
+	const validDoc = [
+		'program UjiValidNegCmp',
+		'kamus',
+		'    x : integer',
+		'    s : string',
+		'algoritma',
+		'    x <- 0',
+		'    s <- "<-"',
+		'    if x < -1 or x <= -5 or x < (-1) or s == "<-" then',
+		'        output(x)',
+		'    endif',
+		'endprogram',
+	].join('\n');
+	for (const mode of ['strict', 'relaxed'] as const) {
+		assert.deepEqual(analyzeTeluDocument(validDoc, mode), [], `[${mode}] valid < -1 and "<-" must pass`);
+	}
+});
+
+runTest('audit 79bdee6 fix 4: function missing -> return type is flagged in strict & relaxed and Go converter keeps body scoped', () => {
+	const invalidFunctions: { name: string; src: string }[] = [
+		{
+			name: 'missing -> type',
+			src: [
+				'function f(a : integer)',
+				'algoritma',
+				'    return a + 1',
+				'endfunction',
+			].join('\n'),
+		},
+		{
+			name: 'empty after ->',
+			src: [
+				'function f(a : integer) ->',
+				'algoritma',
+				'    return a + 1',
+				'endfunction',
+			].join('\n'),
+		},
+		{
+			name: 'colon instead of ->',
+			src: [
+				'function f(a : integer) : integer',
+				'algoritma',
+				'    return a + 1',
+				'endfunction',
+			].join('\n'),
+		},
+		{
+			name: 'zero-param missing ->',
+			src: [
+				'function f()',
+				'algoritma',
+				'    return 1',
+				'endfunction',
+			].join('\n'),
+		},
+		{
+			name: 'multiline header missing ->',
+			src: [
+				'function f(',
+				'    a : integer,',
+				'    b : integer',
+				')',
+				'algoritma',
+				'    return a + b',
+				'endfunction',
+			].join('\n'),
+		},
+		{
+			name: 'forward function in kamus missing ->',
+			src: [
+				'program P',
+				'kamus',
+				'    function f(a : integer)',
+				'    x : integer',
+				'algoritma',
+				'    x <- 1',
+				'endprogram',
+			].join('\n'),
+		},
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const tc of invalidFunctions) {
+			const issues = analyzeTeluDocument(tc.src, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'missing-return-type' && iss.severity === 'error'),
+				`[${mode}] ${tc.name} must flag missing-return-type error, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+
+	// Valid functions (ASCII ->, Unicode →, custom type, array return, multiline header) must pass with 0 issues
+	const validFuncs = [
+		'type tabInt : array [1..5] of integer',
+		'',
+		'function f1(a : integer) -> integer',
+		'algoritma',
+		'    return a',
+		'endfunction',
+		'',
+		'function f2(a : real) → real',
+		'algoritma',
+		'    return a',
+		'endfunction',
+		'',
+		'function f3(',
+		'    a : integer,',
+		'    b : integer',
+		') -> tabInt',
+		'kamus',
+		'    T : tabInt',
+		'algoritma',
+		'    T[1] <- a + b',
+		'    return T',
+		'endfunction',
+		'',
+		'program UjiValidFuncs',
+		'kamus',
+		'    function f1(a : integer) -> integer',
+		'    x : integer',
+		'algoritma',
+		'    x <- f1(1)',
+		'    output(x)',
+		'endprogram',
+	].join('\n');
+	for (const mode of ['strict', 'relaxed'] as const) {
+		assert.deepEqual(analyzeTeluDocument(validFuncs, mode), [], `[${mode}] valid functions must have 0 issues`);
+	}
+
+	// Go converter must not spill body of malformed `function f(a : integer)` to top-level
+	const malformedGo = convertPseudocodeToGo(
+		[
+			'function f(a : integer)',
+			'kamus',
+			'    x : integer',
+			'algoritma',
+			'    x <- a + 1',
+			'    return x',
+			'endfunction',
+		].join('\n')
+	);
+	assert.ok(
+		malformedGo.includes('func f(a int) /* TODO: tambahkan tipe kembalian (-> tipe) */ {'),
+		`Expected scoped func fallback header in Go:\n${malformedGo}`
+	);
+	assert.ok(malformedGo.includes('\tvar x int'), 'Local kamus must remain indented inside func body');
+	assert.ok(malformedGo.includes('\tx = a + 1'), 'Local statements must remain indented inside func body');
+	assert.ok(malformedGo.includes('\treturn x'), 'Return statement must remain indented inside func body');
 });
 
 console.log('\nAll Tel-U Pseudocode tests passed!');

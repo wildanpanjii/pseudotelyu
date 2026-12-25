@@ -1,3 +1,5 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { convertPseudocodeToGo } from './converter/goConverter';
 import { TeluCompletionProvider } from './providers/completionProvider';
@@ -101,18 +103,52 @@ export function activate(context: vscode.ExtensionContext): void {
 		return vscode.ConfigurationTarget.Global;
 	};
 
-	const getInlineSuggestBackupKey = (
+	const normalizeFolderKeyId = (uri: vscode.Uri): string => {
+		if (uri.scheme === 'file') {
+			let canonical = path.resolve(uri.fsPath);
+			try {
+				canonical = fs.realpathSync.native(canonical);
+			} catch {
+				// Keep resolved fsPath if folder no longer exists on disk
+			}
+			return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+		}
+		return uri.toString();
+	};
+
+	const resolveBackupStorage = (
 		target: vscode.ConfigurationTarget,
 		resource?: vscode.Uri
-	): string => {
+	): { store: vscode.Memento; key: string; legacyWorkspaceKey?: string } => {
+		const isMultiRoot = Boolean(vscode.workspace.workspaceFile);
+		if (target === vscode.ConfigurationTarget.Global) {
+			return { store: context.globalState, key: 'inlineSuggestBackup:global' };
+		}
 		if (target === vscode.ConfigurationTarget.WorkspaceFolder && resource) {
 			const folder = vscode.workspace.getWorkspaceFolder(resource);
-			return `inlineSuggestBackup:folder:${folder?.uri.toString() ?? resource.toString()}`;
+			const folderUri = folder?.uri ?? resource;
+			return {
+				store: context.globalState,
+				key: `inlineSuggestBackup:folder:${normalizeFolderKeyId(folderUri)}`,
+				legacyWorkspaceKey: `inlineSuggestBackup:folder:${folderUri.toString()}`,
+			};
 		}
 		if (target === vscode.ConfigurationTarget.Workspace) {
-			return 'inlineSuggestBackup:workspace';
+			if (!isMultiRoot) {
+				const folder =
+					(resource ? vscode.workspace.getWorkspaceFolder(resource) : undefined) ??
+					vscode.workspace.workspaceFolders?.[0];
+				if (folder) {
+					return {
+						store: context.globalState,
+						key: `inlineSuggestBackup:folder:${normalizeFolderKeyId(folder.uri)}`,
+						legacyWorkspaceKey: 'inlineSuggestBackup:workspace',
+					};
+				}
+			}
+			return { store: context.workspaceState, key: 'inlineSuggestBackup:workspace' };
 		}
-		return 'inlineSuggestBackup:global';
+		return { store: context.globalState, key: 'inlineSuggestBackup:global' };
 	};
 
 	const toConfigScope = (target: vscode.ConfigurationTarget): ConfigScope => {
@@ -137,16 +173,16 @@ export function activate(context: vscode.ExtensionContext): void {
 		target: vscode.ConfigurationTarget,
 		resource?: vscode.Uri
 	): InlineSuggestBackup | undefined => {
-		const key = getInlineSuggestBackupKey(target, resource);
-		if (backupCache.has(key)) {
-			return backupCache.get(key);
+		const { store, key, legacyWorkspaceKey } = resolveBackupStorage(target, resource);
+		const cacheKey = `${store === context.globalState ? 'G' : 'W'}:${key}`;
+		if (backupCache.has(cacheKey)) {
+			return backupCache.get(cacheKey);
 		}
-		const stateStore =
-			target === vscode.ConfigurationTarget.Global
-				? context.globalState
-				: context.workspaceState;
-		const persisted = stateStore.get<InlineSuggestBackup>(key);
-		backupCache.set(key, persisted);
+		let persisted = store.get<InlineSuggestBackup>(key);
+		if (persisted === undefined && legacyWorkspaceKey) {
+			persisted = context.workspaceState.get<InlineSuggestBackup>(legacyWorkspaceKey);
+		}
+		backupCache.set(cacheKey, persisted);
 		return persisted;
 	};
 
@@ -155,13 +191,15 @@ export function activate(context: vscode.ExtensionContext): void {
 		value: InlineSuggestBackup | undefined,
 		resource?: vscode.Uri
 	): Promise<void> => {
-		const key = getInlineSuggestBackupKey(target, resource);
-		backupCache.set(key, value);
-		const stateStore =
-			target === vscode.ConfigurationTarget.Global
-				? context.globalState
-				: context.workspaceState;
-		await stateStore.update(key, value);
+		const { store, key, legacyWorkspaceKey } = resolveBackupStorage(target, resource);
+		const cacheKey = `${store === context.globalState ? 'G' : 'W'}:${key}`;
+		backupCache.set(cacheKey, value);
+		await store.update(key, value);
+		if (value === undefined && legacyWorkspaceKey) {
+			if (context.workspaceState.get<InlineSuggestBackup>(legacyWorkspaceKey) !== undefined) {
+				await context.workspaceState.update(legacyWorkspaceKey, undefined);
+			}
+		}
 	};
 
 	const syncInlineSuggestForTarget = async (

@@ -653,7 +653,7 @@ function checkExpressionSyntax(
 
 		// Multi-character operators
 		const two = s.slice(i, i + 2);
-		if (two === '++' || two === '--') {
+		if (two === '++' || two === '--' || two === '<-' || two === '->' || two === ':=') {
 			tokens.push({ kind: 'INVALID_OP', value: two, start: i, end: i + 2 });
 			i += 2;
 			continue;
@@ -708,13 +708,16 @@ function checkExpressionSyntax(
 
 	for (const tok of tokens) {
 		if (tok.kind === 'INVALID_OP') {
+			const isAssignOp = tok.value === '<-' || tok.value === '←' || tok.value === ':=';
 			issues.push({
 				line: lineIdx,
 				startCol: exprStartCol + tok.start,
 				endCol: exprStartCol + tok.end,
-				message: `Operator atau simbol '${tok.value}' tidak valid dalam ekspresi.`,
+				message: isAssignOp
+					? `Operator penugasan '${tok.value}' tidak boleh digunakan dalam ekspresi atau kondisi; gunakan '==' untuk perbandingan.`
+					: `Operator atau simbol '${tok.value}' tidak valid dalam ekspresi.`,
 				severity: 'error',
-				code: 'invalid-expression',
+				code: isAssignOp ? 'assignment-in-expression' : 'invalid-expression',
 			});
 			return;
 		}
@@ -1578,6 +1581,23 @@ export function analyzeTeluDocument(
 		}
 
 		if (currentSection === 'kamus' && /^(procedure|function)\s+[A-Za-z_]\w*/i.test(effectiveTrimmed)) {
+			if (/^function\b/i.test(effectiveTrimmed)) {
+				const fwdMatch =
+					/^function\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?\s*(.*)$/i.exec(effectiveTrimmed);
+				const tail = fwdMatch ? fwdMatch[3].trim() : '';
+				const arrowMatch = /^(?:->|→)\s*(.*)$/.exec(tail);
+				if (!arrowMatch || !arrowMatch[1].trim()) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message:
+							"Deklarasi 'function' wajib mencantumkan tipe kembalian dengan '-> <tipe>'.",
+						severity: 'error',
+						code: 'missing-return-type',
+					});
+				}
+			}
 			if (multilineHeader) {
 				lineIdx = multilineHeader.endLineIdx;
 			}
@@ -1629,6 +1649,49 @@ export function analyzeTeluDocument(
 							severity: 'warning',
 							code: 'missing-param-mode',
 						});
+					}
+				}
+				if (kw === 'function') {
+					const funcHeaderMatch =
+						/^function\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?\s*(.*)$/i.exec(
+							effectiveTrimmed
+						);
+					if (!funcHeaderMatch) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: rawLine.length,
+							message:
+								"Deklarasi 'function' tidak valid; gunakan format 'function <Nama>(<parameter>) -> <tipe>'.",
+							severity: 'error',
+							code: 'invalid-function-header',
+						});
+					} else {
+						const tail = funcHeaderMatch[3].trim();
+						const arrowMatch = /^(?:->|→)\s*(.*)$/.exec(tail);
+						if (!arrowMatch || !arrowMatch[1].trim()) {
+							issues.push({
+								line: lineIdx,
+								startCol: firstCol,
+								endCol: rawLine.length,
+								message:
+									"Deklarasi 'function' wajib mencantumkan tipe kembalian dengan '-> <tipe>'.",
+								severity: 'error',
+								code: 'missing-return-type',
+							});
+						} else {
+							const retCheck = validateTeluTypeExpr(arrowMatch[1].trim(), knownTypes);
+							if (!retCheck.ok) {
+								issues.push({
+									line: lineIdx,
+									startCol: firstCol,
+									endCol: rawLine.length,
+									message: retCheck.message,
+									severity: mode === 'strict' ? 'error' : 'warning',
+									code: retCheck.code,
+								});
+							}
+						}
 					}
 				}
 			}

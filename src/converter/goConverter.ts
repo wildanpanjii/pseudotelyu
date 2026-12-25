@@ -28,6 +28,7 @@ const GO_RESERVED_IDENTS = new Set<string>([
 	'type',
 	'var',
 	'fmt',
+	'math',
 ]);
 
 /** Renames Go reserved keywords / `fmt` (e.g. `range` -> `range_`) so exported Go compiles cleanly */
@@ -971,6 +972,8 @@ export function convertPseudocodeToGo(source: string): string {
 	const bodyLines: string[] = [];
 
 	let usesFmt = false;
+	let usesMath = false;
+	const MATH_POW_SENTINEL = '__TELU_MATH_POW__';
 	let inProgram = false;
 	let inSubprogram = false;
 	let inKamus = false;
@@ -1093,6 +1096,67 @@ export function convertPseudocodeToGo(source: string): string {
 			return `float64${trimmedExpr}`;
 		}
 		return `float64(${trimmedExpr})`;
+	};
+
+	const wrapInt = (expr: string): string => {
+		const trimmedExpr = expr.trim();
+		if (trimmedExpr.startsWith('(') && stripOuterParens(trimmedExpr) !== trimmedExpr) {
+			return `int${trimmedExpr}`;
+		}
+		return `int(${trimmedExpr})`;
+	};
+
+	/** Finds the first top-level `^` operator (right-associative exponentiation) outside quotes/parens/brackets */
+	const findFirstTopLevelPow = (expr: string): number => {
+		let parenDepth = 0;
+		let bracketDepth = 0;
+		let quote: '"' | "'" | null = null;
+		for (let i = 0; i < expr.length; i++) {
+			const ch = expr[i];
+			if (quote) {
+				if (ch === '\\' && i + 1 < expr.length) {
+					i++;
+					continue;
+				}
+				if (ch === quote) {
+					quote = null;
+				}
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				quote = ch;
+				continue;
+			}
+			if (ch === '(') {
+				parenDepth++;
+				continue;
+			}
+			if (ch === ')') {
+				parenDepth = Math.max(0, parenDepth - 1);
+				continue;
+			}
+			if (ch === '[') {
+				bracketDepth++;
+				continue;
+			}
+			if (ch === ']') {
+				bracketDepth = Math.max(0, bracketDepth - 1);
+				continue;
+			}
+			if (parenDepth === 0 && bracketDepth === 0 && ch === '^') {
+				return i;
+			}
+		}
+		return -1;
+	};
+
+	const hasAnyTopLevelBinaryOp = (expr: string): boolean => {
+		for (const tier of ['or', 'and', 'rel', 'add', 'mul'] as const) {
+			if (findLastTopLevelBinaryOp(expr, tier)) {
+				return true;
+			}
+		}
+		return findFirstTopLevelPow(expr) !== -1;
 	};
 
 	const isIdentCh = (ch: string | undefined): boolean =>
@@ -1259,8 +1323,8 @@ export function convertPseudocodeToGo(source: string): string {
 		const wantInt = expectedLower === 'integer';
 		const childNumericExpected = wantInt ? 'integer' : undefined;
 
-		// Precedence order: or -> and -> rel -> add -> mul
-		for (const tier of ['or', 'and', 'rel', 'add', 'mul'] as const) {
+		// Precedence order per Tel-U Spec 4.4: or (9) -> and (8) -> not (7) -> rel (6) -> add (5) -> mul (4) -> unary +/- (3) -> ^ (2)
+		for (const tier of ['or', 'and'] as const) {
 			const split = findLastTopLevelBinaryOp(trimmed, tier);
 			if (!split) {
 				continue;
@@ -1276,18 +1340,59 @@ export function convertPseudocodeToGo(source: string): string {
 			const trailSpaceRight = rightRaw.slice(rightRaw.trimEnd().length);
 			const opText = trimmed.slice(split.index, split.index + split.len);
 
-			if (tier === 'or' || tier === 'and') {
-				const l = promoteNumericExpr(leftTrimmed);
-				const r = promoteNumericExpr(rightTrimmed);
-				const changed = l.changed || r.changed;
+			const l = promoteNumericExpr(leftTrimmed);
+			const r = promoteNumericExpr(rightTrimmed);
+			const changed = l.changed || r.changed;
+			return {
+				expr: changed
+					? `${leadSpaceLeft}${l.expr}${trailSpaceLeft}${opText}${leadSpaceRight}${r.expr}${trailSpaceRight}`
+					: trimmed,
+				type: 'boolean',
+				changed,
+			};
+		}
+
+		// Unary `not <expr>` (Tier 7: lower precedence than relational ops, higher than `and`/`or`)
+		// In Go, `!` binds tighter than `==`, `!=`, `<`, `<=`, `>`, `>=`, so wrap relational/binary operands as `not (expr)` -> `!(expr)`.
+		const notMatch = /^not\b(\s+|(?=\())(.+)$/i.exec(trimmed);
+		if (notMatch) {
+			const innerRaw = notMatch[2].trim();
+			const inner = promoteNumericExpr(innerRaw);
+			const innerExpr = inner.expr;
+			const isAlreadyParen =
+				innerExpr.startsWith('(') &&
+				innerExpr.endsWith(')') &&
+				stripOuterParens(innerExpr) !== innerExpr;
+			const needsParens = !isAlreadyParen && hasAnyTopLevelBinaryOp(innerExpr);
+			if (needsParens) {
 				return {
-					expr: changed
-						? `${leadSpaceLeft}${l.expr}${trailSpaceLeft}${opText}${leadSpaceRight}${r.expr}${trailSpaceRight}`
-						: trimmed,
+					expr: `${trimmed.slice(0, 3)}${notMatch[1] || ' '}(${innerExpr})`,
 					type: 'boolean',
-					changed,
+					changed: true,
 				};
 			}
+			return {
+				expr: inner.changed ? `${trimmed.slice(0, 3)}${notMatch[1]}${innerExpr}` : trimmed,
+				type: 'boolean',
+				changed: inner.changed,
+			};
+		}
+
+		for (const tier of ['rel', 'add', 'mul'] as const) {
+			const split = findLastTopLevelBinaryOp(trimmed, tier);
+			if (!split) {
+				continue;
+			}
+
+			const leftRaw = trimmed.slice(0, split.index);
+			const rightRaw = trimmed.slice(split.index + split.len);
+			const leftTrimmed = leftRaw.trim();
+			const rightTrimmed = rightRaw.trim();
+			const leadSpaceLeft = leftRaw.slice(0, leftRaw.length - leftRaw.trimStart().length);
+			const trailSpaceLeft = leftRaw.slice(leftRaw.trimEnd().length);
+			const leadSpaceRight = rightRaw.slice(0, rightRaw.length - rightRaw.trimStart().length);
+			const trailSpaceRight = rightRaw.slice(rightRaw.trimEnd().length);
+			const opText = trimmed.slice(split.index, split.index + split.len);
 
 			if (split.op === 'div' || split.op === 'mod' || split.op === '%') {
 				const l = promoteNumericExpr(leftTrimmed, 'integer');
@@ -1367,18 +1472,7 @@ export function convertPseudocodeToGo(source: string): string {
 			return { expr: outExpr, type: combinedType, changed: promoted };
 		}
 
-		// Unary `not <expr>`
-		const notMatch = /^not\b(\s+)(.+)$/i.exec(trimmed);
-		if (notMatch) {
-			const inner = promoteNumericExpr(notMatch[2]);
-			return {
-				expr: inner.changed ? `${trimmed.slice(0, 3)}${notMatch[1]}${inner.expr}` : trimmed,
-				type: 'boolean',
-				changed: inner.changed,
-			};
-		}
-
-		// Unary `+` / `-`
+		// Unary `+` / `-` (Tier 3: lower precedence than `^`, so `-2 ^ 2` parses as `-(2 ^ 2)`)
 		if ((trimmed.startsWith('-') || trimmed.startsWith('+')) && trimmed.length > 1) {
 			const sign = trimmed[0];
 			const restRaw = trimmed.slice(1);
@@ -1389,6 +1483,25 @@ export function convertPseudocodeToGo(source: string): string {
 				return { expr: wrapFloat64(outExpr), type: 'real', changed: true };
 			}
 			return { expr: outExpr, type: inner.type, changed: inner.changed };
+		}
+
+		// Exponentiation `a ^ b` (Tier 2: right-associative, converted to `math.Pow` instead of Go XOR)
+		const powIdx = findFirstTopLevelPow(trimmed);
+		if (powIdx !== -1) {
+			const leftRaw = trimmed.slice(0, powIdx).trim();
+			const rightRaw = trimmed.slice(powIdx + 1).trim();
+			if (leftRaw && rightRaw) {
+				usesMath = true;
+				const l = promoteNumericExpr(leftRaw);
+				const r = promoteNumericExpr(rightRaw);
+				const lArg = l.type === 'real' ? l.expr : wrapFloat64(l.expr);
+				const rArg = r.type === 'real' ? r.expr : wrapFloat64(r.expr);
+				const powCall = `${MATH_POW_SENTINEL}(${lArg}, ${rArg})`;
+				if (wantInt) {
+					return { expr: wrapInt(powCall), type: 'integer', changed: true };
+				}
+				return { expr: powCall, type: 'real', changed: true };
+			}
 		}
 
 		// Outer matching parentheses `( ... )`
@@ -1443,6 +1556,44 @@ export function convertPseudocodeToGo(source: string): string {
 			return { expr: rebuilt, type: callType, changed: anyChanged };
 		}
 
+		// Array indexing `arr[idx]` or `M[i, j]` -> promote index expressions as integers (e.g. `T[2 ^ 3]`)
+		if (trimmed.endsWith(']')) {
+			const openIdx = findMatchingBracketStart(trimmed);
+			if (openIdx > 0) {
+				const basePart = trimmed.slice(0, openIdx);
+				const idxContent = trimmed.slice(openIdx + 1, -1);
+				const rawIndices = splitTopLevelArgs(idxContent);
+				let anyChanged = false;
+				const newIndices = rawIndices.map((idxExpr) => {
+					const promotedIdx = promoteNumericExpr(idxExpr, 'integer');
+					if (promotedIdx.changed) {
+						anyChanged = true;
+					}
+					return promotedIdx.expr;
+				});
+				const promotedBase = promoteNumericExpr(basePart);
+				if (promotedBase.changed) {
+					anyChanged = true;
+				}
+				const rebuilt = anyChanged
+					? `${promotedBase.expr}[${newIndices.join(', ')}]`
+					: trimmed;
+				const resolved = resolveExprTeluType(trimmed)?.toLowerCase();
+				const elemType: 'real' | 'integer' | 'boolean' | undefined =
+					resolved === 'real'
+						? 'real'
+						: resolved === 'integer'
+							? 'integer'
+							: resolved === 'boolean'
+								? 'boolean'
+								: undefined;
+				if (wantReal && elemType === 'integer') {
+					return { expr: wrapFloat64(rebuilt), type: 'real', changed: true };
+				}
+				return { expr: rebuilt, type: elemType, changed: anyChanged };
+			}
+		}
+
 		// Atomic literal / identifier / field / array element
 		if (FLOAT_LITERAL_REGEX.test(trimmed)) {
 			return { expr: trimmed, type: 'real', changed: false };
@@ -1468,7 +1619,11 @@ export function convertPseudocodeToGo(source: string): string {
 
 	const convertTypedExpressionToGo = (rawExpr: string, expectedType?: string): string => {
 		const promoted = promoteNumericExpr(rawExpr, expectedType).expr;
-		return applyPointerDereference(convertExpressionToGo(promoted), activePointerParams);
+		const converted = applyPointerDereference(
+			convertExpressionToGo(promoted),
+			activePointerParams
+		);
+		return converted.replace(/__TELU_MATH_POW__\(/g, 'math.Pow(');
 	};
 
 	const formatOutputArg = (arg: string): string => {
@@ -1517,10 +1672,7 @@ export function convertPseudocodeToGo(source: string): string {
 
 		const assignParts = splitValidAssignment(stmt);
 		if (assignParts) {
-			const lhs = applyPointerDereference(
-				sanitizeGoIdentifiersInExpr(convertMultiDimIndexing(assignParts.lhs)),
-				activePointerParams
-			);
+			const lhs = convertTypedExpressionToGo(assignParts.lhs);
 			const lhsType = resolveExprTeluType(assignParts.lhs);
 			const rhs = convertTypedExpressionToGo(assignParts.rhs, lhsType);
 			emitLine(`${indent()}${lhs} = ${rhs}`);
@@ -1745,9 +1897,10 @@ export function convertPseudocodeToGo(source: string): string {
 			const prefix = target === 'body' ? indent() : '';
 			const constExpr = convertExpressionToGo(
 				promoteNumericExpr(constMatch[3], resolveTypeAlias(constTeluType)).expr
-			);
+			).replace(/__TELU_MATH_POW__\(/g, 'math.Pow(');
+			const declKw = constExpr.includes('math.Pow(') ? 'var' : 'const';
 			emitLine(
-				`${prefix}const ${sanitizeGoIdent(constMatch[1])} ${goType} = ${constExpr}`,
+				`${prefix}${declKw} ${sanitizeGoIdent(constMatch[1])} ${goType} = ${constExpr}`,
 				target
 			);
 			attachTrailingComment();
@@ -1822,6 +1975,31 @@ export function convertPseudocodeToGo(source: string): string {
 			const retType = convertTeluTypeToGo(funcMatch[3]);
 			emitLine('');
 			const declLine = `func ${sanitizeGoIdent(funcMatch[1])}(${formatGoParams(params)}) ${retType} {`;
+			emitLine(trailingComment ? `${declLine} ${trailingComment}` : declLine);
+			indentLevel = 1;
+			continue;
+		}
+
+		// Malformed `function` header missing `-> ReturnType`: still open func block so body doesn't spill to top level
+		const incompleteFuncMatch = /^function\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?\s*(?:->|→)?\s*$/i.exec(
+			trimmed
+		);
+		if (incompleteFuncMatch) {
+			inSubprogram = true;
+			inProgram = false;
+			inKamus = false;
+			inAlgoritma = false;
+			activePointerParams = new Set<string>();
+			currentFunctionReturnType = undefined;
+			const params = parseSubprogramParams(incompleteFuncMatch[2] ?? '', false);
+			scopeVarTypes = new Map<string, string>(globalVarTypes);
+			for (const p of params) {
+				for (const name of p.names) {
+					scopeVarTypes.set(name, p.rawType);
+				}
+			}
+			emitLine('');
+			const declLine = `func ${sanitizeGoIdent(incompleteFuncMatch[1])}(${formatGoParams(params)}) /* TODO: tambahkan tipe kembalian (-> tipe) */ {`;
 			emitLine(trailingComment ? `${declLine} ${trailingComment}` : declLine);
 			indentLevel = 1;
 			continue;
@@ -1995,8 +2173,12 @@ export function convertPseudocodeToGo(source: string): string {
 	}
 
 	const header: string[] = ['package main', ''];
-	if (usesFmt) {
+	if (usesFmt && usesMath) {
+		header.push('import (', '\t"fmt"', '\t"math"', ')', '');
+	} else if (usesFmt) {
 		header.push('import "fmt"', '');
+	} else if (usesMath) {
+		header.push('import "math"', '');
 	}
 	if (packageDecls.length > 0) {
 		header.push(...packageDecls, '');
