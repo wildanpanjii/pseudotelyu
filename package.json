@@ -42,6 +42,10 @@
         "extensions": [
           ".alg"
         ],
+        "icon": {
+          "light": "./images/icon.svg",
+          "dark": "./images/icon.svg"
+        },
         "configuration": "./language-configuration.json"
       }
     ],
@@ -104,7 +108,7 @@
             "exam"
           ],
           "default": "practice",
-          "description": "Mode belajar: 'practice' mengaktifkan autocomplete, hover padanan Go, linter, dan Convert to Go; 'exam' menonaktifkan bantuan otomatis untuk latihan mandiri/ujian."
+          "description": "Mode belajar: 'practice' mengaktifkan autocomplete, hover padanan Go, linter, dan Convert to Go; 'exam' menonaktifkan bantuan otomatis saat mengetik (linter, autocomplete, snippet, hover, inline suggest) namun Convert to Go tetap tersedia."
         }
       }
     }

@@ -508,7 +508,7 @@ export function mapExpressionOperatorsToGo(expr: string): string {
 		.replace(/\bmod\b/gi, '%')
 		.replace(/\band\b/gi, '&&')
 		.replace(/\bor\b/gi, '||')
-		.replace(/\bnot\b\s+/gi, '!')
+		.replace(/\bnot\b(?:\s+|(?=\())/gi, '!')
 		.replace(/<>/g, '!=')
 		.replace(/\bTRUE\b/g, 'true')
 		.replace(/\bFALSE\b/g, 'false');
