@@ -1801,6 +1801,17 @@ export function convertPseudocodeToGo(source: string): string {
 
 	const FLOAT_LITERAL_REGEX = /^(?:\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)$/;
 
+	const getNamedRealGoType = (rawExpr: string): string | undefined => {
+		const rawT = resolveExprRawTeluType(rawExpr);
+		if (!rawT || rawT.trim().toLowerCase() === 'real') {
+			return undefined;
+		}
+		if (resolveTypeAlias(rawT).trim().toLowerCase() === 'real') {
+			return convertTeluTypeToGo(rawT, identRenameMap, scopeConstIntValues);
+		}
+		return undefined;
+	};
+
 	/**
 	 * Promotes mixed `real` (`float64`) / `integer` (`int`) expressions and real division (`/`)
 	 * in Tel-U syntax so `/` preserves fractional precision (while `div`/`mod` stay integer division)
@@ -1809,7 +1820,12 @@ export function convertPseudocodeToGo(source: string): string {
 	const promoteNumericExpr = (
 		rawExpr: string,
 		expectedType?: string
-	): { expr: string; type: 'real' | 'integer' | 'int-lit' | 'boolean' | undefined; changed: boolean } => {
+	): {
+		expr: string;
+		type: 'real' | 'integer' | 'int-lit' | 'boolean' | undefined;
+		realGoType?: string;
+		changed: boolean;
+	} => {
 		const trimmed = rawExpr.trim();
 		if (!trimmed) {
 			return { expr: rawExpr, type: undefined, changed: false };
@@ -1916,8 +1932,13 @@ export function convertPseudocodeToGo(source: string): string {
 				const resType: 'integer' | 'int-lit' =
 					!isTypedInt && l.type === 'int-lit' && r.type === 'int-lit' ? 'int-lit' : 'integer';
 				if (wantReal && resType === 'integer') {
-					outExpr = wrapFloat64(outExpr);
-					return { expr: outExpr, type: 'real', changed: true };
+					outExpr = wrapTypeCast(realCastName, outExpr);
+					return {
+						expr: outExpr,
+						type: 'real',
+						realGoType: isNamedExpected ? realCastName : undefined,
+						changed: true,
+					};
 				}
 				return { expr: outExpr, type: resType, changed };
 			}
@@ -1930,13 +1951,38 @@ export function convertPseudocodeToGo(source: string): string {
 			let rExpr = r.expr;
 			let promoted = l.changed || r.changed;
 			let realDivisionPromoted = false;
+			let resultRealGoType: string | undefined = l.realGoType ?? r.realGoType;
 
 			if (l.type === 'real' && r.type === 'integer') {
-				rExpr = wrapFloat64(rExpr);
+				const targetReal = l.realGoType ?? (wantReal && isNamedExpected ? realCastName : 'float64');
+				rExpr = wrapTypeCast(targetReal, rExpr);
+				resultRealGoType = targetReal === 'float64' ? undefined : targetReal;
 				promoted = true;
 			} else if (l.type === 'integer' && r.type === 'real') {
-				lExpr = wrapFloat64(lExpr);
+				const targetReal = r.realGoType ?? (wantReal && isNamedExpected ? realCastName : 'float64');
+				lExpr = wrapTypeCast(targetReal, lExpr);
+				resultRealGoType = targetReal === 'float64' ? undefined : targetReal;
 				promoted = true;
+			} else if (
+				l.type === 'real' &&
+				r.type === 'real' &&
+				l.realGoType !== r.realGoType &&
+				!FLOAT_LITERAL_REGEX.test(lExpr) &&
+				!FLOAT_LITERAL_REGEX.test(rExpr)
+			) {
+				const targetReal =
+					wantReal && isNamedExpected
+						? realCastName
+						: l.realGoType ?? r.realGoType ?? 'float64';
+				if ((l.realGoType ?? 'float64') !== targetReal) {
+					lExpr = wrapTypeCast(targetReal, lExpr);
+					promoted = true;
+				}
+				if ((r.realGoType ?? 'float64') !== targetReal) {
+					rExpr = wrapTypeCast(targetReal, rExpr);
+					promoted = true;
+				}
+				resultRealGoType = targetReal === 'float64' ? undefined : targetReal;
 			} else if (tier === 'mul' && split.op === '/' && !wantInt) {
 				// In Tel-U spec, `/` is real division (unlike integer `div`).
 				// Cast integer / int-lit operands BEFORE dividing so fractional precision is never lost.
@@ -1978,9 +2024,27 @@ export function convertPseudocodeToGo(source: string): string {
 			}
 
 			if (wantReal && combinedType === 'integer') {
-				return { expr: wrapFloat64(outExpr), type: 'real', changed: true };
+				return {
+					expr: wrapTypeCast(realCastName, outExpr),
+					type: 'real',
+					realGoType: isNamedExpected ? realCastName : undefined,
+					changed: true,
+				};
 			}
-			return { expr: outExpr, type: combinedType, changed: promoted };
+			if (wantReal && isNamedExpected && realDivisionPromoted) {
+				return {
+					expr: wrapTypeCast(realCastName, outExpr),
+					type: 'real',
+					realGoType: realCastName,
+					changed: true,
+				};
+			}
+			return {
+				expr: outExpr,
+				type: combinedType,
+				realGoType: combinedType === 'real' ? resultRealGoType : undefined,
+				changed: promoted,
+			};
 		}
 
 		// Unary `+` / `-` (Tier 3: lower precedence than `^`, so `-2 ^ 2` parses as `-(2 ^ 2)`)
@@ -1991,9 +2055,19 @@ export function convertPseudocodeToGo(source: string): string {
 			const inner = promoteNumericExpr(restRaw.trim(), childNumericExpected);
 			const outExpr = inner.changed ? `${sign}${leadSpace}${inner.expr}` : trimmed;
 			if (wantReal && inner.type === 'integer') {
-				return { expr: wrapFloat64(outExpr), type: 'real', changed: true };
+				return {
+					expr: wrapTypeCast(realCastName, outExpr),
+					type: 'real',
+					realGoType: isNamedExpected ? realCastName : undefined,
+					changed: true,
+				};
 			}
-			return { expr: outExpr, type: inner.type, changed: inner.changed };
+			return {
+				expr: outExpr,
+				type: inner.type,
+				realGoType: inner.realGoType,
+				changed: inner.changed,
+			};
 		}
 
 		// Exponentiation `a ^ b` (Tier 2: right-associative, converted to `math.Pow` instead of Go XOR)
@@ -2005,7 +2079,13 @@ export function convertPseudocodeToGo(source: string): string {
 				usesMath = true;
 				const l = promoteNumericExpr(leftRaw);
 				const r = promoteNumericExpr(rightRaw);
-				const isNativeFloat64 = (side: { expr: string; type: string | undefined }, rawSide: string): boolean => {
+				const isNativeFloat64 = (
+					side: { expr: string; type: string | undefined; realGoType?: string },
+					rawSide: string
+				): boolean => {
+					if (side.realGoType) {
+						return false;
+					}
 					if (
 						FLOAT_LITERAL_REGEX.test(side.expr) ||
 						side.expr.startsWith(`${MATH_POW_SENTINEL}(`) ||
@@ -2026,7 +2106,12 @@ export function convertPseudocodeToGo(source: string): string {
 					return { expr: wrapTypeCast(intCastName, powCall), type: 'integer', changed: true };
 				}
 				if (wantReal && isNamedExpected) {
-					return { expr: wrapTypeCast(realCastName, powCall), type: 'real', changed: true };
+					return {
+						expr: wrapTypeCast(realCastName, powCall),
+						type: 'real',
+						realGoType: realCastName,
+						changed: true,
+					};
 				}
 				return { expr: powCall, type: 'real', changed: true };
 			}
@@ -2041,11 +2126,17 @@ export function convertPseudocodeToGo(source: string): string {
 				const inner = promoteNumericExpr(innerRaw, childNumericExpected);
 				const parenExpr = inner.changed ? `(${inner.expr})` : trimmed;
 				if (wantReal && inner.type === 'integer') {
-					return { expr: wrapFloat64(parenExpr), type: 'real', changed: true };
+					return {
+						expr: wrapTypeCast(realCastName, parenExpr),
+						type: 'real',
+						realGoType: isNamedExpected ? realCastName : undefined,
+						changed: true,
+					};
 				}
 				return {
 					expr: parenExpr,
 					type: inner.type,
+					realGoType: inner.realGoType,
 					changed: inner.changed,
 				};
 			}
@@ -2078,9 +2169,19 @@ export function convertPseudocodeToGo(source: string): string {
 							? 'boolean'
 							: undefined;
 			if (wantReal && callType === 'integer') {
-				return { expr: wrapFloat64(rebuilt), type: 'real', changed: true };
+				return {
+					expr: wrapTypeCast(realCastName, rebuilt),
+					type: 'real',
+					realGoType: isNamedExpected ? realCastName : undefined,
+					changed: true,
+				};
 			}
-			return { expr: rebuilt, type: callType, changed: anyChanged };
+			return {
+				expr: rebuilt,
+				type: callType,
+				realGoType: callType === 'real' ? getNamedRealGoType(trimmed) : undefined,
+				changed: anyChanged,
+			};
 		}
 
 		// Field access `base.field` (e.g. `T[2 ^ 3].harga` or `M[1, 2 ^ 2].nama`) -> recurse on `base`
@@ -2103,9 +2204,19 @@ export function convertPseudocodeToGo(source: string): string {
 								? 'boolean'
 								: undefined;
 				if (wantReal && fieldType === 'integer') {
-					return { expr: wrapFloat64(rebuilt), type: 'real', changed: true };
+					return {
+						expr: wrapTypeCast(realCastName, rebuilt),
+						type: 'real',
+						realGoType: isNamedExpected ? realCastName : undefined,
+						changed: true,
+					};
 				}
-				return { expr: rebuilt, type: fieldType, changed: promotedBase.changed };
+				return {
+					expr: rebuilt,
+					type: fieldType,
+					realGoType: fieldType === 'real' ? getNamedRealGoType(trimmed) : undefined,
+					changed: promotedBase.changed,
+				};
 			}
 		}
 
@@ -2141,9 +2252,19 @@ export function convertPseudocodeToGo(source: string): string {
 								? 'boolean'
 								: undefined;
 				if (wantReal && elemType === 'integer') {
-					return { expr: wrapFloat64(rebuilt), type: 'real', changed: true };
+					return {
+						expr: wrapTypeCast(realCastName, rebuilt),
+						type: 'real',
+						realGoType: isNamedExpected ? realCastName : undefined,
+						changed: true,
+					};
 				}
-				return { expr: rebuilt, type: elemType, changed: anyChanged };
+				return {
+					expr: rebuilt,
+					type: elemType,
+					realGoType: elemType === 'real' ? getNamedRealGoType(trimmed) : undefined,
+					changed: anyChanged,
+				};
 			}
 		}
 
@@ -2165,9 +2286,19 @@ export function convertPseudocodeToGo(source: string): string {
 						? 'boolean'
 						: undefined;
 		if (wantReal && atomType === 'integer') {
-			return { expr: wrapFloat64(trimmed), type: 'real', changed: true };
+			return {
+				expr: wrapTypeCast(realCastName, trimmed),
+				type: 'real',
+				realGoType: isNamedExpected ? realCastName : undefined,
+				changed: true,
+			};
 		}
-		return { expr: trimmed, type: atomType, changed: false };
+		return {
+			expr: trimmed,
+			type: atomType,
+			realGoType: atomType === 'real' ? getNamedRealGoType(trimmed) : undefined,
+			changed: false,
+		};
 	};
 
 	const restoreMathPowCalls = (code: string): string =>

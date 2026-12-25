@@ -2913,4 +2913,65 @@ runTest('audit 08d7daf fix 5 (O2-34): malformed forward function in kamus with -
 	}
 });
 
+runTest('audit 1a31c8d fix 1 (O2-35): mixed real-alias (Desimal) and integer operations cast to Desimal with & without ^', () => {
+	const src = [
+		'type Desimal : real',
+		'program UjiDesimalMixedInt',
+		'kamus',
+		'    x, y1, y2, y3, y4, y5 : Desimal',
+		'    n : integer',
+		'algoritma',
+		'    x <- 2.5',
+		'    n <- 1',
+		'    y1 <- x + n',
+		'    y2 <- n + x',
+		'    y3 <- (x + n) ^ 2',
+		'    y4 <- (n + x) ^ 2',
+		'    y5 <- n',
+		'    if x > n then',
+		'        output(y1, y2, y3, y4, y5, x + n)',
+		'    endif',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('y1 = x + Desimal(n)'), `Expected Desimal(n) in y1 = x + n:\n${goCode}`);
+	assert.ok(goCode.includes('y2 = Desimal(n) + x'), `Expected Desimal(n) in y2 = n + x:\n${goCode}`);
+	assert.ok(
+		goCode.includes('y3 = Desimal(math.Pow(float64(x + Desimal(n)), float64(2)))'),
+		`Expected Desimal(n) inside (x + n) ^ 2:\n${goCode}`
+	);
+	assert.ok(!goCode.includes('x + float64(n)'), `Must not emit mismatched x + float64(n):\n${goCode}`);
+	verifyGoProgram('audit-1a31c8d-o2-35', goCode, '3.5 3.5 12.25 12.25 1 3.5');
+});
+
+runTest('audit 1a31c8d fix 2 (O2-34): multiline kamus forward function missing -> does not swallow subsequent var/const declarations', () => {
+	const doc = [
+		'program UjiKamusMultiMissingArrow',
+		'kamus',
+		'    function f(',
+		'        a : integer',
+		'    )',
+		'    hasil : integer',
+		'    constant K : integer = (2 + 3)',
+		'algoritma',
+		'    hasil <- K',
+		'    output(hasil)',
+		'endprogram',
+	].join('\n');
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		const issues = analyzeTeluDocument(doc, mode);
+		assert.ok(
+			issues.some((iss) => iss.code === 'missing-return-type'),
+			`[${mode}] must flag missing-return-type on f, got: ${JSON.stringify(issues)}`
+		);
+		assert.ok(
+			!issues.some((iss) => iss.code === 'undeclared-variable'),
+			`[${mode}] 'hasil' and 'K' must remain declared (no undeclared-variable), got: ${JSON.stringify(issues)}`
+		);
+	}
+});
+
 console.log('\nAll Tel-U Pseudocode tests passed!');

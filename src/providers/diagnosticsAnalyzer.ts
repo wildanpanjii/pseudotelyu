@@ -1259,7 +1259,7 @@ function collectMultilineSubprogramHeader(
 	};
 
 	const isBoundaryLine = (line: string): boolean =>
-		/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction)\b/i.test(
+		/^(?:kamus|algoritma|program|procedure|function|endprogram|endprocedure|endfunction|constant|const|type)\b/i.test(
 			line
 		);
 
@@ -1287,6 +1287,7 @@ function collectMultilineSubprogramHeader(
 
 	let balance = countParens(firstTrimmed);
 	let hasArrow = /(?:->|→)/.test(firstTrimmed);
+	let seenOpenParen = firstTrimmed.includes('(');
 	const startsOpen =
 		balance > 0 ||
 		firstTrimmed.endsWith(',') ||
@@ -1331,6 +1332,9 @@ function collectMultilineSubprogramHeader(
 		}
 		parts.push(nextTrimmed);
 		lastPartIdx = j;
+		if (nextTrimmed.includes('(')) {
+			seenOpenParen = true;
+		}
 		balance += countParens(nextTrimmed);
 		if (/(?:->|→)/.test(nextTrimmed)) {
 			hasArrow = true;
@@ -1356,7 +1360,7 @@ function collectMultilineSubprogramHeader(
 				if (!isBoundaryLine(t)) {
 					if (/^(?:->|→)/.test(t)) {
 						continueToNext = true;
-					} else if (looksLikeParamLine(t) && hasHeaderTerminatorAhead(j)) {
+					} else if (!seenOpenParen && looksLikeParamLine(t) && hasHeaderTerminatorAhead(j)) {
 						continueToNext = true;
 					}
 				}
