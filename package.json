@@ -28,6 +28,10 @@
         "extensions": [
           ".alg"
         ],
+        "icon": {
+          "light": "./images/icon.svg",
+          "dark": "./images/icon.svg"
+        },
         "configuration": "./language-configuration.json"
       }
     ],
