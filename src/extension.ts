@@ -270,11 +270,14 @@ export function activate(context: vscode.ExtensionContext): void {
 			parentNonExamEffective,
 		});
 
-		if (plan.writeBackup) {
+		if (plan.writeBackup && plan.nextBackup !== undefined) {
 			await writeBackup(target, plan.nextBackup, resource);
 		}
 		if (plan.writeConfig) {
 			await langConfig.update('inlineSuggest.enabled', plan.nextConfigValue, target, true);
+		}
+		if (plan.writeBackup && plan.nextBackup === undefined) {
+			await writeBackup(target, undefined, resource);
 		}
 	};
 

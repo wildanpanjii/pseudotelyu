@@ -26,7 +26,12 @@ let loggedGoSkip = false;
  * Compiles generated Go source with `go build` (when Go is available on PATH)
  * and optionally executes the binary to verify exact stdout.
  */
-function verifyGoProgram(label: string, goCode: string, expectedStdout?: string): void {
+function verifyGoProgram(
+	label: string,
+	goCode: string,
+	expectedStdout?: string,
+	stdinInput?: string
+): void {
 	if (!HAS_GO) {
 		if (!loggedGoSkip) {
 			console.log('SKIP: go tidak ditemukan di PATH — melewati verifikasi go build');
@@ -52,7 +57,11 @@ function verifyGoProgram(label: string, goCode: string, expectedStdout?: string)
 		);
 
 		if (expectedStdout !== undefined) {
-			const run = spawnSync(binFile, [], { cwd: tmpDir, encoding: 'utf8' });
+			const run = spawnSync(binFile, [], {
+				cwd: tmpDir,
+				input: stdinInput,
+				encoding: 'utf8',
+			});
 			assert.equal(run.status, 0, `[${label}] binary exited with ${run.status}: ${run.stderr}`);
 			const actual = run.stdout.replace(/\r\n/g, '\n').trimEnd();
 			assert.equal(actual, expectedStdout, `[${label}] unexpected stdout`);
@@ -2366,6 +2375,145 @@ runTest('audit 79bdee6 fix 4: function missing -> return type is flagged in stri
 	assert.ok(malformedGo.includes('\tvar x int'), 'Local kamus must remain indented inside func body');
 	assert.ok(malformedGo.includes('\tx = a + 1'), 'Local statements must remain indented inside func body');
 	assert.ok(malformedGo.includes('\treturn x'), 'Return statement must remain indented inside func body');
+});
+
+runTest('audit 36f120e fix 1 (O2-24): ^ in input(...) and out/in/out pointer argument indices builds & runs in Go', () => {
+	const src = [
+		'type barang <',
+		'    harga : integer',
+		'>',
+		'',
+		'procedure tambahSatu(in/out v : integer)',
+		'algoritma',
+		'    v <- v + 1',
+		'endprocedure',
+		'',
+		'program UjiInputPtrPow',
+		'kamus',
+		'    T : array [1..8] of integer',
+		'    M : array [1..4, 1..4] of integer',
+		'    B : array [1..8] of barang',
+		'algoritma',
+		'    input(T[2 ^ 3])',
+		'    tambahSatu(T[2 ^ 3])',
+		'    input(M[2 ^ 2, 2 ^ 1])',
+		'    input(B[2 ^ 3].harga)',
+		'    output(T[8], T[1], M[4, 2], B[8].harga)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Valid input/pointer ^ index program must have 0 strict issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('fmt.Scan(&T[int(math.Pow(float64(2), float64(3)))])'), `Expected math.Pow in fmt.Scan:\n${goCode}`);
+	assert.ok(goCode.includes('tambahSatu(&T[int(math.Pow(float64(2), float64(3)))])'), `Expected math.Pow in pointer arg:\n${goCode}`);
+	assert.ok(!goCode.includes('2 ^ 3'), 'Must not leave Go XOR ^ in input/pointer indices');
+	verifyGoProgram('audit-36f120e-o2-24', goCode, '100 0 55 777', '99 55 777\n');
+});
+
+runTest('audit 36f120e fix 2 (O2-25): constant integer power folds to Go const usable as array size without unused math import', () => {
+	const src = [
+		'constant BASE : integer = 2',
+		'constant N : integer = BASE ^ 3',
+		'constant K : integer = 2 ^ 3',
+		'constant R : real = 2 ^ -3',
+		'type tabN : array [1..N] of integer',
+		'',
+		'program UjiConstPowArray',
+		'kamus',
+		'    A : tabN',
+		'    B : array [1..K] of integer',
+		'    C : array [0..N-1] of integer',
+		'    D : array [1..2 ^ 2] of integer',
+		'algoritma',
+		'    A[8] <- 88',
+		'    B[8] <- 77',
+		'    C[7] <- 66',
+		'    D[4] <- 44',
+		'    output(N, K, R, A[8], B[8], C[7], D[4])',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Valid constant ^ array size program must have 0 strict issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('const N int = 8'), `Expected folded const N int = 8:\n${goCode}`);
+	assert.ok(goCode.includes('const K int = 8'), `Expected folded const K int = 8:\n${goCode}`);
+	assert.ok(goCode.includes('const R float64 = 0.125'), `Expected folded const R float64 = 0.125:\n${goCode}`);
+	assert.ok(!goCode.includes('var N int'), 'Constant integer power must stay const, not var');
+	assert.ok(!goCode.includes('"math"'), 'Fully folded constant powers must not emit unused "math" import');
+	verifyGoProgram('audit-36f120e-o2-25', goCode, '8 8 0.125 88 77 66 44');
+});
+
+runTest('audit 36f120e fix 3 (O2-12): math + math_ and range + range_ + range__ avoid duplicate Go declarations', () => {
+	const src = [
+		'procedure tambah(in/out math : integer, in math_ : integer)',
+		'algoritma',
+		'    math <- math + math_',
+		'endprocedure',
+		'',
+		'program UjiCollision',
+		'kamus',
+		'    math, math_ : integer',
+		'    range, range_, range__ : integer',
+		'algoritma',
+		'    math <- 2 ^ 3',
+		'    math_ <- 10',
+		'    tambah(math, math_)',
+		'    range <- 1',
+		'    range_ <- 2',
+		'    range__ <- 3',
+		'    output(math, math_, range, range_, range__)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), [], 'Reserved + underscore identifier program must have 0 strict issues');
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('var math__, math_ int'), `Expected collision-free math__, math_:\n${goCode}`);
+	assert.ok(goCode.includes('var range___, range_, range__ int'), `Expected collision-free range___:\n${goCode}`);
+	assert.ok(goCode.includes('math.Pow('), 'Imported math.Pow must remain intact');
+	verifyGoProgram('audit-36f120e-o2-12', goCode, '18 10 1 2 3');
+});
+
+runTest('audit 36f120e notes: malformed function parens do not emit missing-return-type & string literal __TELU_MATH_POW__ stays intact', () => {
+	const malformedParenHeaders = [
+		'function f(a : integer -> integer',
+		'function f(a : integer)) -> integer',
+		'function f((a : integer)) -> integer',
+		'function f a : integer) -> integer',
+	];
+
+	for (const mode of ['strict', 'relaxed'] as const) {
+		for (const header of malformedParenHeaders) {
+			const doc = [header, 'algoritma', '    return a', 'endfunction'].join('\n');
+			const issues = analyzeTeluDocument(doc, mode);
+			assert.ok(
+				issues.some((iss) => iss.code === 'invalid-function-header'),
+				`[${mode}] '${header}' must flag invalid-function-header, got: ${JSON.stringify(issues)}`
+			);
+			assert.ok(
+				!issues.some((iss) => iss.code === 'missing-return-type'),
+				`[${mode}] '${header}' has -> integer so must NOT flag missing-return-type, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+
+	const sentinelLiteralSrc = [
+		'program UjiSentinelLiteral',
+		'kamus',
+		'    s : string',
+		'    x : integer',
+		'algoritma',
+		'    s <- "__TELU_MATH_POW__(2, 3)"',
+		'    x <- 2 ^ 3',
+		'    output(s, x)',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(sentinelLiteralSrc, 'strict'), []);
+	const goCode = convertPseudocodeToGo(sentinelLiteralSrc);
+	assert.ok(
+		goCode.includes('"__TELU_MATH_POW__(2, 3)"'),
+		`String literal containing sentinel must not be altered:\n${goCode}`
+	);
+	verifyGoProgram('audit-36f120e-sentinel-literal', goCode, '__TELU_MATH_POW__(2, 3) 8');
 });
 
 console.log('\nAll Tel-U Pseudocode tests passed!');

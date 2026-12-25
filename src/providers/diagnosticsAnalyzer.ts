@@ -1580,13 +1580,48 @@ export function analyzeTeluDocument(
 			continue;
 		}
 
-		if (currentSection === 'kamus' && /^(procedure|function)\s+[A-Za-z_]\w*/i.test(effectiveTrimmed)) {
-			if (/^function\b/i.test(effectiveTrimmed)) {
-				const fwdMatch =
-					/^function\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?\s*(.*)$/i.exec(effectiveTrimmed);
-				const tail = fwdMatch ? fwdMatch[3].trim() : '';
-				const arrowMatch = /^(?:->|→)\s*(.*)$/.exec(tail);
-				if (!arrowMatch || !arrowMatch[1].trim()) {
+		const validateFunctionHeader = (
+			headerText: string,
+			checkReturnTypeValidity: boolean
+		): void => {
+			const nameMatch = /^function\s+([A-Za-z_]\w*)(.*)$/i.exec(headerText);
+			if (!nameMatch) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Deklarasi 'function' tidak valid; gunakan format 'function <Nama>(<parameter>) -> <tipe>'.",
+					severity: 'error',
+					code: 'invalid-function-header',
+				});
+				return;
+			}
+
+			const rest = nameMatch[2].trim();
+			const arrowMatch = /(?:->|→)/.exec(rest);
+			if (arrowMatch) {
+				const paramPart = rest.slice(0, arrowMatch.index).trim();
+				const returnPart = rest.slice(arrowMatch.index + arrowMatch[0].length).trim();
+				const hasValidParams =
+					paramPart === '' ||
+					(paramPart.startsWith('(') &&
+						paramPart.endsWith(')') &&
+						!paramPart.slice(1, -1).includes('(') &&
+						!paramPart.slice(1, -1).includes(')'));
+
+				if (!hasValidParams) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message:
+							"Format daftar parameter pada header 'function' tidak valid (periksa tanda kurung '(...)').",
+						severity: 'error',
+						code: 'invalid-function-header',
+					});
+				}
+				if (!returnPart) {
 					issues.push({
 						line: lineIdx,
 						startCol: firstCol,
@@ -1596,7 +1631,37 @@ export function analyzeTeluDocument(
 						severity: 'error',
 						code: 'missing-return-type',
 					});
+				} else if (checkReturnTypeValidity) {
+					const retCheck = validateTeluTypeExpr(returnPart, knownTypes);
+					if (!retCheck.ok) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: rawLine.length,
+							message: retCheck.message,
+							severity: mode === 'strict' ? 'error' : 'warning',
+							code: retCheck.code,
+						});
+					}
 				}
+				return;
+			}
+
+			// No `->` / `→` arrow present at all
+			issues.push({
+				line: lineIdx,
+				startCol: firstCol,
+				endCol: rawLine.length,
+				message:
+					"Deklarasi 'function' wajib mencantumkan tipe kembalian dengan '-> <tipe>'.",
+				severity: 'error',
+				code: 'missing-return-type',
+			});
+		};
+
+		if (currentSection === 'kamus' && /^(procedure|function)\s+[A-Za-z_]\w*/i.test(effectiveTrimmed)) {
+			if (/^function\b/i.test(effectiveTrimmed)) {
+				validateFunctionHeader(effectiveTrimmed, false);
 			}
 			if (multilineHeader) {
 				lineIdx = multilineHeader.endLineIdx;
@@ -1652,47 +1717,7 @@ export function analyzeTeluDocument(
 					}
 				}
 				if (kw === 'function') {
-					const funcHeaderMatch =
-						/^function\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?\s*(.*)$/i.exec(
-							effectiveTrimmed
-						);
-					if (!funcHeaderMatch) {
-						issues.push({
-							line: lineIdx,
-							startCol: firstCol,
-							endCol: rawLine.length,
-							message:
-								"Deklarasi 'function' tidak valid; gunakan format 'function <Nama>(<parameter>) -> <tipe>'.",
-							severity: 'error',
-							code: 'invalid-function-header',
-						});
-					} else {
-						const tail = funcHeaderMatch[3].trim();
-						const arrowMatch = /^(?:->|→)\s*(.*)$/.exec(tail);
-						if (!arrowMatch || !arrowMatch[1].trim()) {
-							issues.push({
-								line: lineIdx,
-								startCol: firstCol,
-								endCol: rawLine.length,
-								message:
-									"Deklarasi 'function' wajib mencantumkan tipe kembalian dengan '-> <tipe>'.",
-								severity: 'error',
-								code: 'missing-return-type',
-							});
-						} else {
-							const retCheck = validateTeluTypeExpr(arrowMatch[1].trim(), knownTypes);
-							if (!retCheck.ok) {
-								issues.push({
-									line: lineIdx,
-									startCol: firstCol,
-									endCol: rawLine.length,
-									message: retCheck.message,
-									severity: mode === 'strict' ? 'error' : 'warning',
-									code: retCheck.code,
-								});
-							}
-						}
-					}
+					validateFunctionHeader(effectiveTrimmed, true);
 				}
 			}
 			if (multilineHeader) {
