@@ -1,96 +1,119 @@
 # Tel-U Pseudocode (Go Edition)
 
-Ekstensi VS Code untuk menulis **Notasi Algoritmik gaya Telkom University** dengan rapi, dan mempermudah penerjemahannya ke **Go (Golang)**. Nama ekstensi di VS Code Marketplace: **Tel-U Pseudocode**.
+Tulis notasi algoritmik Telkom University di berkas `.alg`. Saat latihan, VS Code dapat menandai kesalahan, melengkapi kode, dan membuat kerangka program Go. Untuk mengerjakan soal tanpa bantuan otomatis saat mengetik, gunakan mode **Exam**.
 
-> **Status:** tahap pengembangan. Fitur yang belum selesai ditandai di bagian *Rencana berikutnya*.
+## Pasang dari VSIX
 
-## Latar Belakang
+Gunakan VS Code versi 1.85.0 atau lebih baru. Untuk menulis pseudocode dan membuat kode Go, cukup pasang ekstensi ini. Untuk menjalankan kode hasil konversi, pasang [Go](https://go.dev/doc/install) juga.
 
-Mahasiswa bidang Computing di Telkom University menuliskan rancangan algoritma dalam notasi `program` → `kamus` → `algoritma` sebelum mengimplementasikannya ke Go. Editor teks biasa tidak menyediakan pewarnaan sintaks, pelengkapan otomatis, pemeriksaan struktur blok, maupun pemetaan ke Go. Ekstensi ini dibuat untuk mengisi kekurangan tersebut.
+1. Siapkan berkas `telu-pseudocode-go-1.0.0.vsix` dari tim atau buat sendiri dengan [langkah pengemasan](#pengembangan-dan-pengemasan).
+2. Di VS Code, buka **Extensions**, klik menu **...**, lalu pilih **Install from VSIX...**.
+3. Pilih berkas VSIX. Jika VS Code meminta, klik **Reload**.
+4. Buat dan simpan `latihan.alg`. Pastikan bahasa di bilah status menunjukkan **Tel-U Pseudocode**.
 
-**Target pengguna**
+Jika perintah `code` tersedia di terminal, jalankan perintah ini dari folder tempat VSIX disimpan.
 
-- Mahasiswa semester 1–3 mata kuliah Algoritma & Pemrograman atau Struktur Data.
-- Asisten praktikum yang mendemonstrasikan materi dan memeriksa tugas.
-
-**Berkas yang didukung:** `.alg`
-
-## Fitur
-
-### Rilis v1.0.0 (MVP)
-
-| Fitur | Keterangan |
-|---|---|
-| Syntax highlighting | Pewarnaan struktur program, kontrol alur, tipe data, operator, dan komentar. |
-| Code snippets | Template program utama, `type`, `procedure`, `function`, percabangan, dan perulangan. |
-| Konfigurasi bahasa | Penutupan otomatis kurung dan kutip, toggle komentar (`Ctrl+/`), dan code folding. |
-| Hover reference | Penjelasan notasi saat kursor diarahkan ke keyword, beserta padanannya di Go. |
-
-### Rencana berikutnya
-
-| Versi | Fitur |
-|---|---|
-| v1.1 | Linter dasar: blok belum ditutup, `=` dipakai sebagai assignment, variabel belum dideklarasikan. |
-| v1.1 | Perintah `Tel-U Pseudo: Convert to Go` untuk membuat kerangka berkas `.go`. |
-| v1.2+ | Dukungan C++, auto-formatter (`Shift+Alt+F`), dan ekspor ke HTML/PDF. |
-
-Ekstensi ini tidak menjalankan pseudocode secara langsung. Eksekusi dilakukan setelah kode dikonversi ke Go, dengan `go run`.
-
-## Contoh Penulisan
-
+```sh
+code --install-extension telu-pseudocode-go-1.0.0.vsix
 ```
-program HitungJumlahGenap
+
+## Coba program pertama
+
+Salin program ini ke `latihan.alg`. Program menjumlahkan bilangan genap dari 1 sampai batas yang kamu masukkan.
+
+```alg
+program JumlahGenap
 kamus
-    n : integer
-    i : integer
-    jumlah : integer
+    n, i, jumlah : integer
 algoritma
-    { jumlahkan semua bilangan genap dari 1 sampai n }
     input(n)
-    i <- 1
     jumlah <- 0
-    while i <= n do
-        if i mod 2 = 0 then
+    for i <- 1 to n do
+        if i mod 2 == 0 then
             jumlah <- jumlah + i
         endif
-        i <- i + 1
-    endwhile
+    endfor
     output(jumlah)
 endprogram
 ```
 
-## Aturan Notasi
+1. Simpan berkas dalam mode **Practice**. Buka panel **Problems** untuk melihat hasil pemeriksaan.
+2. Coba hapus `<-` pada baris `jumlah <- 0` lalu simpan. Linter akan menandai baris `jumlah 0`. Kembalikan tanda `<-` sebelum melanjutkan.
+3. Klik **Convert to Go** di bilah status atau jalankan `Tel-U Pseudo: Convert to Go` lewat Command Palette.
+4. Kode Go terbuka di editor sebelah. Simpan sebagai `main.go`, buka terminal di folder yang sama, lalu jalankan `go run main.go`.
+5. Masukkan `6` dan tekan Enter. Hasilnya `12`, yaitu 2 + 4 + 6.
 
-1. **Struktur program:** `program <NamaProgram>`, lalu `kamus`, lalu `algoritma`. `endprogram` dipakai pada Strict Mode.
-2. **Deklarasi:** variabel, `constant`, dan `type` ditulis di `kamus` dengan format `nama : tipe`.
-3. **Operator:** `<-` untuk assignment. `=` hanya untuk perbandingan.
-4. **Penutup blok:** `if` … `endif`, `while` … `endwhile`, `for` … `endfor`, `repeat` … `until <kondisi>`.
-5. **Parameter:** parameter `procedure` wajib diberi arah `in`, `out`, atau `in/out`. `function` memakai parameter `in` dan mengembalikan nilai lewat `return` atau `->`.
-6. **Komentar:** `{ ... }` untuk komentar blok, `// ...` untuk komentar satu baris.
+Konversi menghasilkan kerangka kode. Periksa baris `// TODO:` untuk instruksi yang perlu ditulis sendiri. Linter memeriksa notasi dan beberapa kesalahan umum. Tetap uji logika program dengan masukan yang hasilnya sudah diketahui.
 
-## Pemetaan Notasi ke Go
+## Mode belajar
 
-| Elemen | Pseudocode Tel-U | Bahasa Go |
-|---|---|---|
-| Assignment | `x <- 10` | `x = 10` |
-| Tipe dasar | `integer`, `real`, `char`, `string`, `boolean` | `int`, `float64`, `rune`/`byte`, `string`, `bool` |
-| Tipe bentukan | `type Mhs < nama: string, nim: integer >` | `type Mhs struct { nama string; nim int }` |
-| Array | `arr : array [1..10] of integer` | `var arr [10]int` (indeks mulai dari 0) |
-| Input / output | `input(x)` / `output(x)` | `fmt.Scan(&x)` / `fmt.Println(x)` |
-| Operator | `div`, `mod`, `and`, `or`, `not`, `!=` | `/`, `%`, `&&`, `\|\|`, `!`, `!=` |
-| Percabangan | `if <kondisi> then ... else ... endif` | `if <kondisi> { ... } else { ... }` |
-| Perulangan | `while <kondisi> do ... endwhile` | `for <kondisi> { ... }` |
-| Subprogram | `procedure Foo(in x: integer, in/out y: integer)` | `func Foo(x int, y *int)` |
+Klik **Tel-U: Practice** atau **Tel-U: Exam** di bilah status saat berkas `.alg` aktif. Kamu juga bisa menjalankan `Tel-U Pseudo: Toggle Practice / Exam Mode` dari Command Palette.
 
-## Target Kualitas
+| Fitur | Practice | Exam |
+| --- | --- | --- |
+| Pewarnaan sintaks dan pasangan kurung | Aktif | Aktif |
+| Snippet dan pelengkapan kode Tel-U | Aktif | Nonaktif |
+| Pemeriksaan kesalahan dan penjelasan saat kursor diarahkan ke kata kunci | Aktif | Nonaktif |
+| Saran inline di berkas `.alg`, termasuk dari ekstensi AI | Mengikuti pengaturanmu | Nonaktif |
+| Convert to Go | Aktif | Aktif |
 
-- Seluruh keyword utama terwarnai akurat tanpa bentrok token.
-- Snippets memangkas waktu penulisan kerangka dasar minimal 40%.
-- Minimal 80% struktur kontrol dasar berhasil dikonversi menjadi kerangka Go yang valid.
-- Aktivasi hanya saat berkas `.alg` dibuka, di bawah 200 ms.
-- Berjalan di VS Code `^1.85.0` pada Windows, macOS, dan Linux.
-- Alias keyword umum didukung (misalnya `output` dan `write`), dengan pilihan Strict Mode dan Relaxed Mode.
-- Pada konversi, baris yang tidak dikenali dibungkus sebagai komentar `// TODO:`.
+Untuk mematikan saran inline, mode Exam mengubah `editor.inlineSuggest.enabled` khusus bahasa Tel-U Pseudocode di pengaturan VS Code. Nilai semula dikembalikan saat kamu kembali ke Practice, jadi kembalilah ke Practice sebelum mencopot ekstensi.
+
+Daftar saran kata bawaan VS Code dan ekstensi lain masih bisa muncul dalam mode Exam. Untuk mematikan saran kata bawaan khusus pseudocode, atur `editor.wordBasedSuggestions` ke `off` di bagian `[telu-pseudo]` pada pengaturan VS Code.
+
+## Pengaturan
+
+Cari `teluPseudo` di Settings. Nilai pertama pada setiap baris adalah bawaan. Ketiga pengaturan ini bisa dibedakan per folder dalam satu workspace.
+
+| Pengaturan | Pilihan | Fungsi |
+| --- | --- | --- |
+| `teluPseudo.studyMode` | `practice`, `exam` | Mengatur bantuan belajar. |
+| `teluPseudo.mode` | `strict`, `relaxed` | Strict mewajibkan `endprogram`. Relaxed mengizinkan program tanpa penutup tersebut. |
+| `teluPseudo.lintOnType` | `smart`, `onSave`, `always` | Mengatur waktu pemeriksaan saat Practice aktif. |
+
+Dalam mode `smart`, pemeriksaan berjalan 350 ms setelah kamu berhenti mengetik. Peringatan penutup program, prosedur, atau fungsi ditunda selama bagian `algoritma` belum ditulis. Pilih `always` untuk pemeriksaan penuh setelah jeda atau `onSave` untuk memeriksa saat membuka dan menyimpan berkas.
+
+## Snippet dan Markdown
+
+Dalam mode Practice, ketik awalan seperti `prog` pada baris kosong, tekan **Ctrl+Space**, pilih snippet, lalu tekan **Tab** untuk berpindah antarbagian.
+
+| Kerangka | Awalan |
+| --- | --- |
+| Program utama | `prog`, `program` |
+| Tipe bentukan | `struct`, `type` |
+| Prosedur dan fungsi | `proc`, `procedure`, `func`, `function` |
+| Percabangan | `if`, `ifelse`, `ifelseif`, `elif`, `elseif` |
+| Perulangan | `for`, `while`, `repeat` |
+| Komentar spesifikasi | `isfs` |
+
+Di editor Markdown, beri label `alg`, `pseudo`, atau `telu-pseudo` pada blok kode agar sintaks pseudocode diberi warna.
+
+## Acuan notasi
+
+- Gunakan `<-` untuk penugasan dan `==` untuk membandingkan nilai.
+- Deklarasikan variabel di `kamus`, misalnya `nilai : real`. Tulis langkah program di `algoritma`.
+- Gunakan `/` untuk pembagian riil, `div` untuk pembagian bulat, `mod` untuk sisa pembagian, dan `^` untuk pangkat.
+- Gunakan `not` untuk membalik kondisi dan `!=` untuk memeriksa dua nilai yang berbeda.
+- Tutup percabangan dan perulangan dengan `endif`, `endwhile`, `endfor`, atau `until` diikuti kondisi.
+- Gunakan `//` untuk komentar satu baris atau `{ ... }` untuk komentar blok.
+
+| Notasi Tel-U | Padanan Go |
+| --- | --- |
+| `integer`, `real`, `char`, `string`, `boolean` | `int`, `float64`, `rune`, `string`, `bool` |
+| `and`, `or`, `not`, `!=` | `&&`, `\|\|`, `!`, `!=` |
+| `x ^ 2` | `math.Pow(x, 2)`, dengan konversi tipe bila perlu |
+| `input(x)`, `output(x)` | `fmt.Scan(&x)`, `fmt.Println(x)` |
+| `arr : array [1..10] of integer` | `var arr [11]int` agar indeks 1 sampai 10 tetap bisa dipakai |
+| `procedure tukar(in/out a, b : integer)` | Parameter pointer Go memungkinkan prosedur mengubah nilai pemanggil. |
+
+Lihat [spesifikasi notasi](docs/telu-syntax-spec.md), [contoh program](https://github.com/wildanpanjii/pseudotelyu/tree/dev/examples) dan [catatan perubahan](CHANGELOG.md).
+
+## Kendala umum
+
+- **Tombol konversi hilang.** Aktifkan tab `.alg`, lalu pastikan mode bahasanya **Tel-U Pseudocode**.
+- **Kesalahan belum ditandai.** Simpan berkas dan periksa `teluPseudo.lintOnType` serta mode belajar.
+- **Go menampilkan `declared and not used`.** Ada variabel di `kamus` yang tidak pernah dipakai. Pakai atau hapus deklarasinya, lalu konversi ulang.
+- **Indentasi komentar.** Setelah penutup `F.S.` yang memuat URL atau kutipan, Enter bisa menyisakan satu spasi ekstra. Hapus spasi tersebut sebelum melanjutkan.
 
 ## Struktur Folder Tim
 
@@ -100,12 +123,22 @@ Untuk meminimalkan *merge conflict*, modul kerja dibagi sebagai berikut:
 - `syntaxes/`, `snippets/`, `language-configuration.json` — **Orang 1 (Grammar & Declarative)**: TextMate Grammar, konfigurasi bahasa, dan code snippets.
 - `examples/`, `README.md`, `CHANGELOG.md` — **Orang 3 (QA, Dokumentasi & Rilis)**: Berkas uji `.alg`, dokumentasi, dan packaging `.vsix`.
 
-## Menjalankan Secara Lokal
+## Pengembangan dan pengemasan
 
-1. Jalankan `npm install`.
-2. Jalankan `npm run compile`.
-3. Buka folder ini di VS Code lalu tekan **`F5`** untuk menjalankan **Extension Development Host**.
-4. Buat atau buka berkas `.alg` di jendela baru tersebut.
+Dari root repositori, gunakan Node.js beserta npm. Pasang Go untuk menyertakan pemeriksaan kompilasi dan eksekusi dalam pengujian.
+
+```sh
+npm ci
+npm test
+```
+
+Untuk mencoba perubahan di VS Code, tekan **F5** dan buka salah satu berkas di `examples/` dalam jendela Extension Development Host.
+
+Buat paket lokal dengan perintah berikut. Tahap pengemasan menjalankan kompilasi TypeScript secara otomatis.
+
+```sh
+npx @vscode/vsce@3.9.2 package --no-dependencies
+```
 
 ## Aturan Kolaborasi
 

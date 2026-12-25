@@ -1,9 +1,23 @@
 {
   "name": "telu-pseudocode-go",
   "displayName": "Tel-U Pseudocode (Go Edition)",
-  "description": "Ekstensi VS Code untuk Notasi Algoritmik gaya Telkom University dengan dukungan Go (Golang).",
-  "version": "0.1.0",
+  "description": "Tulis pseudocode Tel-U di berkas .alg, periksa sintaks, dan ubah ke Go. Tersedia mode Practice dan Exam.",
+  "version": "1.0.0",
   "publisher": "telu-pseudocode",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wildanpanjii/pseudotelyu.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wildanpanjii/pseudotelyu/issues"
+  },
+  "homepage": "https://github.com/wildanpanjii/pseudotelyu#readme",
+  "keywords": [
+    "pseudocode",
+    "algoritma",
+    "Telkom University",
+    "golang"
+  ],
   "icon": "images/icon.png",
   "engines": {
     "vscode": "^1.85.0"
@@ -67,6 +81,7 @@
       "properties": {
         "teluPseudo.mode": {
           "type": "string",
+          "scope": "resource",
           "enum": [
             "strict",
             "relaxed"
@@ -76,6 +91,7 @@
         },
         "teluPseudo.lintOnType": {
           "type": "string",
+          "scope": "resource",
           "enum": [
             "smart",
             "onSave",

@@ -1,5 +1,9 @@
 .vscode/**
 .vscode-test/**
+.claude/**
+AUDIT.md
+dist/**
+out/test/**
 src/**
 examples/**
 references/**
