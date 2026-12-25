@@ -1,6 +1,6 @@
 # Tel-U Pseudocode (Go Edition)
 
-Tulis notasi algoritmik Telkom University di berkas `.alg`. Saat latihan, VS Code dapat menandai kesalahan, melengkapi kode, dan membuat kerangka program Go. Untuk mengerjakan soal tanpa bantuan ekstensi, gunakan mode **Exam**.
+Tulis notasi algoritmik Telkom University di berkas `.alg`. Saat latihan, VS Code dapat menandai kesalahan, melengkapi kode, dan membuat kerangka program Go. Untuk mengerjakan soal tanpa bantuan otomatis saat mengetik, gunakan mode **Exam**.
 
 ## Pasang dari VSIX
 
@@ -54,9 +54,12 @@ Klik **Tel-U: Practice** atau **Tel-U: Exam** di bilah status saat berkas `.alg`
 | Pewarnaan sintaks dan pasangan kurung | Aktif | Aktif |
 | Snippet dan pelengkapan kode Tel-U | Aktif | Nonaktif |
 | Pemeriksaan kesalahan dan penjelasan saat kursor diarahkan ke kata kunci | Aktif | Nonaktif |
-| Convert to Go | Aktif | Nonaktif |
+| Saran inline di berkas `.alg`, termasuk dari ekstensi AI | Mengikuti pengaturanmu | Nonaktif |
+| Convert to Go | Aktif | Aktif |
 
-Mode Exam hanya mengatur bantuan dari ekstensi ini. VS Code dan ekstensi lain masih bisa menyarankan kata. Untuk mematikan saran kata bawaan khusus pseudocode, atur `editor.wordBasedSuggestions` ke `off` di bagian `[telu-pseudo]` pada pengaturan VS Code.
+Untuk mematikan saran inline, mode Exam mengubah `editor.inlineSuggest.enabled` khusus bahasa Tel-U Pseudocode di pengaturan VS Code. Nilai semula dikembalikan saat kamu kembali ke Practice, jadi kembalilah ke Practice sebelum mencopot ekstensi.
+
+Daftar saran kata bawaan VS Code dan ekstensi lain masih bisa muncul dalam mode Exam. Untuk mematikan saran kata bawaan khusus pseudocode, atur `editor.wordBasedSuggestions` ke `off` di bagian `[telu-pseudo]` pada pengaturan VS Code.
 
 ## Pengaturan
 
@@ -89,13 +92,16 @@ Di editor Markdown, beri label `alg`, `pseudo`, atau `telu-pseudo` pada blok kod
 
 - Gunakan `<-` untuk penugasan dan `==` untuk membandingkan nilai.
 - Deklarasikan variabel di `kamus`, misalnya `nilai : real`. Tulis langkah program di `algoritma`.
-- Gunakan `/` untuk pembagian riil, `div` untuk pembagian bulat, dan `mod` untuk sisa pembagian.
+- Gunakan `/` untuk pembagian riil, `div` untuk pembagian bulat, `mod` untuk sisa pembagian, dan `^` untuk pangkat.
+- Gunakan `not` untuk membalik kondisi dan `!=` untuk memeriksa dua nilai yang berbeda.
 - Tutup percabangan dan perulangan dengan `endif`, `endwhile`, `endfor`, atau `until` diikuti kondisi.
 - Gunakan `//` untuk komentar satu baris atau `{ ... }` untuk komentar blok.
 
 | Notasi Tel-U | Padanan Go |
 | --- | --- |
 | `integer`, `real`, `char`, `string`, `boolean` | `int`, `float64`, `rune`, `string`, `bool` |
+| `and`, `or`, `not`, `!=` | `&&`, `\|\|`, `!`, `!=` |
+| `x ^ 2` | `math.Pow(x, 2)`, dengan konversi tipe bila perlu |
 | `input(x)`, `output(x)` | `fmt.Scan(&x)`, `fmt.Println(x)` |
 | `arr : array [1..10] of integer` | `var arr [11]int` agar indeks 1 sampai 10 tetap bisa dipakai |
 | `procedure tukar(in/out a, b : integer)` | Parameter pointer Go memungkinkan prosedur mengubah nilai pemanggil. |
@@ -104,8 +110,9 @@ Lihat [spesifikasi notasi](docs/telu-syntax-spec.md), [contoh program](https://g
 
 ## Kendala umum
 
-- **Tombol konversi hilang.** Aktifkan tab `.alg`, pastikan mode bahasa **Tel-U Pseudocode**, lalu pilih **Practice**.
+- **Tombol konversi hilang.** Aktifkan tab `.alg`, lalu pastikan mode bahasanya **Tel-U Pseudocode**.
 - **Kesalahan belum ditandai.** Simpan berkas dan periksa `teluPseudo.lintOnType` serta mode belajar.
+- **Go menampilkan `declared and not used`.** Ada variabel di `kamus` yang tidak pernah dipakai. Pakai atau hapus deklarasinya, lalu konversi ulang.
 - **Indentasi komentar.** Setelah penutup `F.S.` yang memuat URL atau kutipan, Enter bisa menyisakan satu spasi ekstra. Hapus spasi tersebut sebelum melanjutkan.
 
 ## Struktur Folder Tim
