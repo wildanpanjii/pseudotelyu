@@ -9,12 +9,55 @@ export interface InlineSuggestSyncInput {
 	readonly target: ConfigScope;
 	/** Value currently written at `target` for `[telu-pseudo].editor.inlineSuggest.enabled` */
 	readonly currentAtTarget: boolean | undefined;
+	/** Optional non-language `editor.inlineSuggest.enabled` value at `target` */
+	readonly scopeNonLangValue?: boolean | undefined;
 	/** Previously saved backup for THIS `target` (globalState for 'global', workspaceState for 'workspace'/'workspaceFolder') */
 	readonly backup: InlineSuggestBackup | undefined;
-	/** Only relevant when `target === 'workspaceFolder'`: whether parent scope (Workspace or Global) is in 'exam' mode */
+	/** Only relevant when `target !== 'global'`: whether parent scope (Workspace or Global) is in 'exam' mode */
 	readonly parentIsExam: boolean;
-	/** Only relevant when `target === 'workspaceFolder'`: effective value Folder would inherit if parent were NOT in 'exam' mode */
+	/** Only relevant when `target !== 'global'`: effective value child would inherit if parent were NOT in 'exam' mode */
 	readonly parentNonExamEffective: boolean;
+}
+
+export interface InheritedScopeSyncDecision {
+	readonly action: 'sync' | 'restore' | 'noop';
+	readonly mode?: 'practice' | 'exam';
+}
+
+/**
+ * Decides how to handle a child scope (Workspace or WorkspaceFolder) during scope sync:
+ * - Explicit `teluPseudo.studyMode` at this scope -> always sync with that mode.
+ * - Inherited `'exam'` from parent -> if this scope overrides parent Exam with `true`
+ *   (via `[telu-pseudo].editor.inlineSuggest.enabled: true` or non-language `editor.inlineSuggest.enabled: true`
+ *   while language setting is unset) OR already holds a backup, sync it as `'exam'` so higher-precedence
+ *   settings cannot leak `inlineSuggest = true`. Otherwise no-op to avoid touching clean settings.
+ * - Inherited `'practice'` -> restore backup if present, otherwise no-op.
+ */
+export function decideChildScopeAction(params: {
+	explicitStudyMode: string | undefined;
+	inheritedMode: 'practice' | 'exam';
+	langValue: boolean | undefined;
+	nonLangValue: boolean | undefined;
+	hasBackup: boolean;
+}): InheritedScopeSyncDecision {
+	if (params.explicitStudyMode !== undefined) {
+		return {
+			action: 'sync',
+			mode: params.explicitStudyMode === 'exam' ? 'exam' : 'practice',
+		};
+	}
+
+	if (params.inheritedMode === 'exam') {
+		const overridesParentExam =
+			params.langValue === true ||
+			(params.langValue === undefined && params.nonLangValue === true);
+		if (overridesParentExam || params.hasBackup) {
+			return { action: 'sync', mode: 'exam' };
+		}
+		return { action: 'noop' };
+	}
+
+	return params.hasBackup ? { action: 'restore' } : { action: 'noop' };
 }
 
 export interface InlineSuggestSyncPlan {
@@ -58,7 +101,15 @@ export function resolveParentNonExamEffective(params: {
  * across Global, Workspace, and multi-root WorkspaceFolder scopes.
  */
 export function planInlineSuggestSync(input: InlineSuggestSyncInput): InlineSuggestSyncPlan {
-	const { mode, target, currentAtTarget, backup, parentIsExam, parentNonExamEffective } = input;
+	const {
+		mode,
+		target,
+		currentAtTarget,
+		scopeNonLangValue,
+		backup,
+		parentIsExam,
+		parentNonExamEffective,
+	} = input;
 
 	if (mode === 'exam') {
 		const needBackup = backup === undefined;
@@ -75,7 +126,11 @@ export function planInlineSuggestSync(input: InlineSuggestSyncInput): InlineSugg
 	if (target !== 'global' && parentIsExam) {
 		const scopeOriginal = backup !== undefined ? backup.value : currentAtTarget;
 		const desiredEffective =
-			scopeOriginal !== undefined ? scopeOriginal : parentNonExamEffective;
+			scopeOriginal !== undefined
+				? scopeOriginal
+				: scopeNonLangValue !== undefined
+					? scopeNonLangValue
+					: parentNonExamEffective;
 
 		if (desiredEffective) {
 			if (scopeOriginal === true) {

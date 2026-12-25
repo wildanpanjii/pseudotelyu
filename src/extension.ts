@@ -5,6 +5,7 @@ import { getStudyMode, updateDiagnostics } from './providers/diagnosticsProvider
 import { TeluHoverProvider } from './providers/hoverProvider';
 import {
 	ConfigScope,
+	decideChildScopeAction,
 	InlineSuggestBackup,
 	planInlineSuggestSync,
 	resolveParentNonExamEffective,
@@ -130,17 +131,45 @@ export function activate(context: vscode.ExtensionContext): void {
 		return inlineSuggestSyncChain;
 	};
 
+	const backupCache = new Map<string, InlineSuggestBackup | undefined>();
+
+	const readBackup = (
+		target: vscode.ConfigurationTarget,
+		resource?: vscode.Uri
+	): InlineSuggestBackup | undefined => {
+		const key = getInlineSuggestBackupKey(target, resource);
+		if (backupCache.has(key)) {
+			return backupCache.get(key);
+		}
+		const stateStore =
+			target === vscode.ConfigurationTarget.Global
+				? context.globalState
+				: context.workspaceState;
+		const persisted = stateStore.get<InlineSuggestBackup>(key);
+		backupCache.set(key, persisted);
+		return persisted;
+	};
+
+	const writeBackup = async (
+		target: vscode.ConfigurationTarget,
+		value: InlineSuggestBackup | undefined,
+		resource?: vscode.Uri
+	): Promise<void> => {
+		const key = getInlineSuggestBackupKey(target, resource);
+		backupCache.set(key, value);
+		const stateStore =
+			target === vscode.ConfigurationTarget.Global
+				? context.globalState
+				: context.workspaceState;
+		await stateStore.update(key, value);
+	};
+
 	const syncInlineSuggestForTarget = async (
 		mode: 'practice' | 'exam',
 		target: vscode.ConfigurationTarget,
 		resource?: vscode.Uri
 	): Promise<void> => {
 		const scope = toConfigScope(target);
-		const stateStore =
-			target === vscode.ConfigurationTarget.Global
-				? context.globalState
-				: context.workspaceState;
-		const backupKey = getInlineSuggestBackupKey(target, resource);
 		const langConfig = vscode.workspace.getConfiguration('editor', {
 			uri: resource,
 			languageId: LANGUAGE_ID,
@@ -152,7 +181,13 @@ export function activate(context: vscode.ExtensionContext): void {
 				: target === vscode.ConfigurationTarget.Workspace
 					? inspected?.workspaceLanguageValue
 					: inspected?.globalLanguageValue;
-		const backup = stateStore.get<InlineSuggestBackup>(backupKey);
+		const scopeNonLangValue =
+			target === vscode.ConfigurationTarget.WorkspaceFolder
+				? inspected?.workspaceFolderValue
+				: target === vscode.ConfigurationTarget.Workspace
+					? inspected?.workspaceValue
+					: inspected?.globalValue;
+		const backup = readBackup(target, resource);
 
 		let parentIsExam = false;
 		let parentNonExamEffective = true;
@@ -166,14 +201,10 @@ export function activate(context: vscode.ExtensionContext): void {
 					: studyInspected?.globalValue;
 			parentIsExam = parentMode === 'exam';
 			parentNonExamEffective = resolveParentNonExamEffective({
-				wsBackup: context.workspaceState.get<InlineSuggestBackup>(
-					getInlineSuggestBackupKey(vscode.ConfigurationTarget.Workspace)
-				),
+				wsBackup: readBackup(vscode.ConfigurationTarget.Workspace),
 				wsLanguageValue: inspected?.workspaceLanguageValue,
 				wsValue: inspected?.workspaceValue,
-				globalBackup: context.globalState.get<InlineSuggestBackup>(
-					getInlineSuggestBackupKey(vscode.ConfigurationTarget.Global)
-				),
+				globalBackup: readBackup(vscode.ConfigurationTarget.Global),
 				globalLanguageValue: inspected?.globalLanguageValue,
 				globalValue: inspected?.globalValue,
 				defaultValue: inspected?.defaultLanguageValue ?? inspected?.defaultValue ?? true,
@@ -184,9 +215,7 @@ export function activate(context: vscode.ExtensionContext): void {
 				.inspect<string>('studyMode');
 			parentIsExam = studyInspected?.globalValue === 'exam';
 			parentNonExamEffective = resolveParentNonExamEffective({
-				globalBackup: context.globalState.get<InlineSuggestBackup>(
-					getInlineSuggestBackupKey(vscode.ConfigurationTarget.Global)
-				),
+				globalBackup: readBackup(vscode.ConfigurationTarget.Global),
 				globalLanguageValue: inspected?.globalLanguageValue,
 				globalValue: inspected?.globalValue,
 				defaultValue: inspected?.defaultLanguageValue ?? inspected?.defaultValue ?? true,
@@ -197,13 +226,14 @@ export function activate(context: vscode.ExtensionContext): void {
 			mode,
 			target: scope,
 			currentAtTarget,
+			scopeNonLangValue,
 			backup,
 			parentIsExam,
 			parentNonExamEffective,
 		});
 
 		if (plan.writeBackup) {
-			await stateStore.update(backupKey, plan.nextBackup);
+			await writeBackup(target, plan.nextBackup, resource);
 		}
 		if (plan.writeConfig) {
 			await langConfig.update('inlineSuggest.enabled', plan.nextConfigValue, target, true);
@@ -214,12 +244,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		target: vscode.ConfigurationTarget,
 		resource?: vscode.Uri
 	): Promise<void> => {
-		const stateStore =
-			target === vscode.ConfigurationTarget.Global
-				? context.globalState
-				: context.workspaceState;
-		const backupKey = getInlineSuggestBackupKey(target, resource);
-		const backup = stateStore.get<InlineSuggestBackup>(backupKey);
+		const backup = readBackup(target, resource);
 		if (backup === undefined) {
 			return;
 		}
@@ -234,10 +259,10 @@ export function activate(context: vscode.ExtensionContext): void {
 				: target === vscode.ConfigurationTarget.Workspace
 					? inspected?.workspaceLanguageValue
 					: inspected?.globalLanguageValue;
-		await stateStore.update(backupKey, undefined);
 		if (currentAtTarget !== backup.value) {
 			await langConfig.update('inlineSuggest.enabled', backup.value, target, true);
 		}
+		await writeBackup(target, undefined, resource);
 	};
 
 	const syncAllInlineSuggestScopes = (activeUri?: vscode.Uri): Promise<void> =>
@@ -247,38 +272,71 @@ export function activate(context: vscode.ExtensionContext): void {
 			const rootStudy = vscode.workspace
 				.getConfiguration('teluPseudo')
 				.inspect<string>('studyMode');
+			const globalEffective: 'practice' | 'exam' =
+				rootStudy?.globalValue === 'exam' ? 'exam' : 'practice';
 
 			// 1. Always sync/restore Global scope first so Global backup is up to date before child scopes read it.
-			if (rootStudy?.globalValue === 'exam') {
+			if (globalEffective === 'exam') {
 				await syncInlineSuggestForTarget('exam', vscode.ConfigurationTarget.Global);
 			} else {
 				await restoreInlineSuggestBackup(vscode.ConfigurationTarget.Global);
 			}
 
 			if (isMultiRoot && folders.length > 0) {
-				// 2. Sync/restore Workspace scope before WorkspaceFolder overrides.
-				if (rootStudy?.workspaceValue !== undefined) {
-					const wsMode: 'practice' | 'exam' =
-						rootStudy.workspaceValue === 'exam' ? 'exam' : 'practice';
-					await syncInlineSuggestForTarget(wsMode, vscode.ConfigurationTarget.Workspace);
-				} else {
+				// 2. Sync/restore Workspace scope before WorkspaceFolder scopes.
+				const wsLangInspect = vscode.workspace
+					.getConfiguration('editor', { languageId: LANGUAGE_ID })
+					.inspect<boolean>('inlineSuggest.enabled');
+				const wsHasBackup =
+					readBackup(vscode.ConfigurationTarget.Workspace) !== undefined;
+				const wsDecision = decideChildScopeAction({
+					explicitStudyMode: rootStudy?.workspaceValue,
+					inheritedMode: globalEffective,
+					langValue: wsLangInspect?.workspaceLanguageValue,
+					nonLangValue: wsLangInspect?.workspaceValue,
+					hasBackup: wsHasBackup,
+				});
+				if (wsDecision.action === 'sync' && wsDecision.mode) {
+					await syncInlineSuggestForTarget(
+						wsDecision.mode,
+						vscode.ConfigurationTarget.Workspace
+					);
+				} else if (wsDecision.action === 'restore') {
 					await restoreInlineSuggestBackup(vscode.ConfigurationTarget.Workspace);
 				}
 
-				// 3. Sync/restore each WorkspaceFolder override.
+				const wsEffective: 'practice' | 'exam' =
+					rootStudy?.workspaceValue !== undefined
+						? rootStudy.workspaceValue === 'exam'
+							? 'exam'
+							: 'practice'
+						: globalEffective;
+
+				// 3. Sync/restore each WorkspaceFolder (including folders inheriting Exam with a manual inlineSuggest=true override).
 				for (const folder of folders) {
 					const folderStudy = vscode.workspace
 						.getConfiguration('teluPseudo', folder.uri)
 						.inspect<string>('studyMode');
-					if (folderStudy?.workspaceFolderValue !== undefined) {
-						const folderMode: 'practice' | 'exam' =
-							folderStudy.workspaceFolderValue === 'exam' ? 'exam' : 'practice';
+					const folderLangInspect = vscode.workspace
+						.getConfiguration('editor', { uri: folder.uri, languageId: LANGUAGE_ID })
+						.inspect<boolean>('inlineSuggest.enabled');
+					const folderHasBackup =
+						readBackup(vscode.ConfigurationTarget.WorkspaceFolder, folder.uri) !==
+						undefined;
+					const folderDecision = decideChildScopeAction({
+						explicitStudyMode: folderStudy?.workspaceFolderValue,
+						inheritedMode: wsEffective,
+						langValue: folderLangInspect?.workspaceFolderLanguageValue,
+						nonLangValue: folderLangInspect?.workspaceFolderValue,
+						hasBackup: folderHasBackup,
+					});
+					if (folderDecision.action === 'sync' && folderDecision.mode) {
 						await syncInlineSuggestForTarget(
-							folderMode,
+							folderDecision.mode,
 							vscode.ConfigurationTarget.WorkspaceFolder,
 							folder.uri
 						);
-					} else {
+					} else if (folderDecision.action === 'restore') {
 						await restoreInlineSuggestBackup(
 							vscode.ConfigurationTarget.WorkspaceFolder,
 							folder.uri
@@ -290,23 +348,39 @@ export function activate(context: vscode.ExtensionContext): void {
 
 			// Single-folder or no-workspace mode
 			if (folders.length > 0) {
+				const folderUri = activeUri ?? folders[0].uri;
 				const folderStudy = vscode.workspace
-					.getConfiguration('teluPseudo', activeUri)
+					.getConfiguration('teluPseudo', folderUri)
 					.inspect<string>('studyMode');
-				if (
-					folderStudy?.workspaceValue !== undefined ||
-					folderStudy?.workspaceFolderValue !== undefined
-				) {
-					const mode = getStudyMode(activeUri);
+				const wsLangInspect = vscode.workspace
+					.getConfiguration('editor', { uri: folderUri, languageId: LANGUAGE_ID })
+					.inspect<boolean>('inlineSuggest.enabled');
+				const wsHasBackup =
+					readBackup(vscode.ConfigurationTarget.Workspace, folderUri) !== undefined;
+				const wsExplicitStudyMode =
+					folderStudy?.workspaceValue !== undefined
+						? folderStudy.workspaceValue
+						: folderStudy?.workspaceFolderValue;
+				const wsDecision = decideChildScopeAction({
+					explicitStudyMode: wsExplicitStudyMode,
+					inheritedMode: globalEffective,
+					langValue:
+						wsLangInspect?.workspaceLanguageValue ??
+						wsLangInspect?.workspaceFolderLanguageValue,
+					nonLangValue:
+						wsLangInspect?.workspaceValue ?? wsLangInspect?.workspaceFolderValue,
+					hasBackup: wsHasBackup,
+				});
+				if (wsDecision.action === 'sync' && wsDecision.mode) {
 					await syncInlineSuggestForTarget(
-						mode,
+						wsDecision.mode,
 						vscode.ConfigurationTarget.Workspace,
-						activeUri
+						folderUri
 					);
-				} else {
+				} else if (wsDecision.action === 'restore') {
 					await restoreInlineSuggestBackup(
 						vscode.ConfigurationTarget.Workspace,
-						activeUri
+						folderUri
 					);
 				}
 			}
@@ -348,6 +422,10 @@ export function activate(context: vscode.ExtensionContext): void {
 		if (editor?.document.languageId === LANGUAGE_ID) {
 			void syncAllInlineSuggestScopes(editor.document.uri);
 		}
+	});
+
+	const onWorkspaceFoldersChange = vscode.workspace.onDidChangeWorkspaceFolders(() => {
+		void syncAllInlineSuggestScopes(vscode.window.activeTextEditor?.document.uri);
 	});
 
 	const onConfigChange = vscode.workspace.onDidChangeConfiguration((event) => {
@@ -420,6 +498,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		onSave,
 		onClose,
 		onActiveEditor,
+		onWorkspaceFoldersChange,
 		onConfigChange,
 		toggleStudyModeCommand,
 		convertToGoCommand,

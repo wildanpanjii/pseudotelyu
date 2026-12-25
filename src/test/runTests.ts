@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { convertPseudocodeToGo, convertTeluTypeToGo } from '../converter/goConverter';
 import { analyzeTeluDocument } from '../providers/diagnosticsAnalyzer';
 import {
+	decideChildScopeAction,
 	InlineSuggestBackup,
 	planInlineSuggestSync,
 	resolveParentNonExamEffective,
@@ -1773,6 +1774,247 @@ runTest('audit 38c9ae5 fix 2: inlineSuggest policy multi-root toggle recovery, m
 		assert.equal(sg.globalLang, orig, `Global inlineSuggest must restore exact original value: ${String(orig)}`);
 		assert.equal(sg.globalBackup, undefined);
 	}
+});
+
+runTest('audit 39b99c6 fix: inherited Exam suppresses child manual inlineSuggest=true and restores on Practice', () => {
+	interface MultiRootSim {
+		globalMode: 'practice' | 'exam' | undefined;
+		wsMode: 'practice' | 'exam' | undefined;
+		folderAMode: 'practice' | 'exam' | undefined;
+		folderBMode: 'practice' | 'exam' | undefined;
+		globalLang: boolean | undefined;
+		wsLang: boolean | undefined;
+		wsNonLang: boolean | undefined;
+		folderALang: boolean | undefined;
+		folderANonLang: boolean | undefined;
+		folderBLang: boolean | undefined;
+		folderBNonLang: boolean | undefined;
+		globalBackup: InlineSuggestBackup | undefined;
+		wsBackup: InlineSuggestBackup | undefined;
+		folderABackup: InlineSuggestBackup | undefined;
+		folderBBackup: InlineSuggestBackup | undefined;
+	}
+
+	const effectiveA = (s: MultiRootSim): boolean =>
+		s.folderALang ?? s.folderANonLang ?? s.wsLang ?? s.wsNonLang ?? s.globalLang ?? true;
+	const effectiveB = (s: MultiRootSim): boolean =>
+		s.folderBLang ?? s.folderBNonLang ?? s.wsLang ?? s.wsNonLang ?? s.globalLang ?? true;
+
+	const syncMultiRoot = (s: MultiRootSim): void => {
+		const globalEffective: 'practice' | 'exam' = s.globalMode === 'exam' ? 'exam' : 'practice';
+		if (globalEffective === 'exam') {
+			const p = planInlineSuggestSync({
+				mode: 'exam',
+				target: 'global',
+				currentAtTarget: s.globalLang,
+				backup: s.globalBackup,
+				parentIsExam: false,
+				parentNonExamEffective: true,
+			});
+			if (p.writeBackup) {
+				s.globalBackup = p.nextBackup;
+			}
+			if (p.writeConfig) {
+				s.globalLang = p.nextConfigValue;
+			}
+		} else if (s.globalBackup !== undefined) {
+			const orig = s.globalBackup.value;
+			s.globalBackup = undefined;
+			s.globalLang = orig;
+		}
+
+		const wsDecision = decideChildScopeAction({
+			explicitStudyMode: s.wsMode,
+			inheritedMode: globalEffective,
+			langValue: s.wsLang,
+			nonLangValue: s.wsNonLang,
+			hasBackup: s.wsBackup !== undefined,
+		});
+		if (wsDecision.action === 'sync' && wsDecision.mode) {
+			const p = planInlineSuggestSync({
+				mode: wsDecision.mode,
+				target: 'workspace',
+				currentAtTarget: s.wsLang,
+				scopeNonLangValue: s.wsNonLang,
+				backup: s.wsBackup,
+				parentIsExam: globalEffective === 'exam',
+				parentNonExamEffective: resolveParentNonExamEffective({
+					globalBackup: s.globalBackup,
+					globalLanguageValue: s.globalLang,
+					defaultValue: true,
+				}),
+			});
+			if (p.writeBackup) {
+				s.wsBackup = p.nextBackup;
+			}
+			if (p.writeConfig) {
+				s.wsLang = p.nextConfigValue;
+			}
+		} else if (wsDecision.action === 'restore' && s.wsBackup !== undefined) {
+			const orig = s.wsBackup.value;
+			s.wsBackup = undefined;
+			s.wsLang = orig;
+		}
+
+		const wsEffective: 'practice' | 'exam' =
+			s.wsMode !== undefined ? s.wsMode : globalEffective;
+
+		const syncFolder = (which: 'A' | 'B'): void => {
+			const modeKey = which === 'A' ? 'folderAMode' : 'folderBMode';
+			const langKey = which === 'A' ? 'folderALang' : 'folderBLang';
+			const nonLangKey = which === 'A' ? 'folderANonLang' : 'folderBNonLang';
+			const backupKey = which === 'A' ? 'folderABackup' : 'folderBBackup';
+			const d = decideChildScopeAction({
+				explicitStudyMode: s[modeKey],
+				inheritedMode: wsEffective,
+				langValue: s[langKey],
+				nonLangValue: s[nonLangKey],
+				hasBackup: s[backupKey] !== undefined,
+			});
+			if (d.action === 'sync' && d.mode) {
+				const p = planInlineSuggestSync({
+					mode: d.mode,
+					target: 'workspaceFolder',
+					currentAtTarget: s[langKey],
+					scopeNonLangValue: s[nonLangKey],
+					backup: s[backupKey],
+					parentIsExam: wsEffective === 'exam',
+					parentNonExamEffective: resolveParentNonExamEffective({
+						wsBackup: s.wsBackup,
+						wsLanguageValue: s.wsLang,
+						wsValue: s.wsNonLang,
+						globalBackup: s.globalBackup,
+						globalLanguageValue: s.globalLang,
+						defaultValue: true,
+					}),
+				});
+				if (p.writeBackup) {
+					s[backupKey] = p.nextBackup;
+				}
+				if (p.writeConfig) {
+					s[langKey] = p.nextConfigValue;
+				}
+			} else if (d.action === 'restore' && s[backupKey] !== undefined) {
+				const orig = s[backupKey]!.value;
+				s[backupKey] = undefined;
+				s[langKey] = orig;
+			}
+		};
+
+		syncFolder('A');
+		syncFolder('B');
+	};
+
+	const baseSim = (): MultiRootSim => ({
+		globalMode: undefined,
+		wsMode: undefined,
+		folderAMode: undefined,
+		folderBMode: undefined,
+		globalLang: true,
+		wsLang: undefined,
+		wsNonLang: undefined,
+		folderALang: undefined,
+		folderANonLang: undefined,
+		folderBLang: undefined,
+		folderBNonLang: undefined,
+		globalBackup: undefined,
+		wsBackup: undefined,
+		folderABackup: undefined,
+		folderBBackup: undefined,
+	});
+
+	// 1. Workspace = Exam, Folder A = Practice, Folder B has NO studyMode + manual [telu-pseudo] inlineSuggest = true
+	const wsExam = baseSim();
+	wsExam.wsMode = 'exam';
+	wsExam.folderAMode = 'practice';
+	wsExam.folderBLang = true;
+	syncMultiRoot(wsExam);
+	assert.equal(effectiveA(wsExam), true, 'Folder A Practice stays true');
+	assert.equal(effectiveB(wsExam), false, 'Folder B inheriting Workspace Exam must be suppressed to false');
+	assert.deepEqual(wsExam.folderBBackup, { value: true }, 'Folder B manual true must be backed up');
+	for (let i = 0; i < 4; i++) {
+		syncMultiRoot(wsExam);
+		assert.equal(effectiveB(wsExam), false);
+		assert.deepEqual(wsExam.folderBBackup, { value: true });
+	}
+	wsExam.wsMode = 'practice';
+	syncMultiRoot(wsExam);
+	assert.equal(effectiveB(wsExam), true, 'Folder B must restore manual true when Workspace returns to Practice');
+	assert.equal(wsExam.folderBLang, true, 'Folder B language setting must be restored to explicit true');
+	assert.equal(wsExam.folderBBackup, undefined, 'Folder B backup must be cleared after restore');
+	// Second cycle Practice -> Exam -> Practice
+	wsExam.wsMode = 'exam';
+	syncMultiRoot(wsExam);
+	assert.equal(effectiveB(wsExam), false, 'Second cycle Workspace Exam must suppress Folder B again');
+	wsExam.wsMode = 'practice';
+	syncMultiRoot(wsExam);
+	assert.equal(effectiveB(wsExam), true, 'Second cycle Workspace Practice must restore Folder B true again');
+
+	// 2. Global = Exam, Workspace unset, Folder B has NO studyMode + manual [telu-pseudo] inlineSuggest = true
+	const globalExam = baseSim();
+	globalExam.globalMode = 'exam';
+	globalExam.folderBLang = true;
+	syncMultiRoot(globalExam);
+	assert.equal(effectiveB(globalExam), false, 'Folder B inheriting Global Exam must be suppressed to false');
+	assert.equal(globalExam.wsLang, undefined, 'Clean Workspace settings must not be polluted');
+	assert.equal(globalExam.wsBackup, undefined, 'Clean Workspace must have no backup');
+	assert.deepEqual(globalExam.folderBBackup, { value: true });
+	globalExam.globalMode = 'practice';
+	syncMultiRoot(globalExam);
+	assert.equal(effectiveB(globalExam), true, 'Folder B must restore manual true when Global returns to Practice');
+	assert.equal(globalExam.folderBLang, true);
+	assert.equal(globalExam.folderBBackup, undefined);
+
+	// 3. Workspace = Exam, Folder B has NO studyMode + non-language editor.inlineSuggest.enabled = true
+	const nonLang = baseSim();
+	nonLang.wsMode = 'exam';
+	nonLang.folderBNonLang = true;
+	syncMultiRoot(nonLang);
+	assert.equal(effectiveB(nonLang), false, 'Non-language Folder B true must be suppressed during inherited Exam');
+	assert.deepEqual(nonLang.folderBBackup, { value: undefined });
+	nonLang.wsMode = 'practice';
+	syncMultiRoot(nonLang);
+	assert.equal(nonLang.folderBLang, undefined, 'Temporary language override must be removed on Practice');
+	assert.equal(effectiveB(nonLang), true, 'Effective Folder B returns to true via non-language setting');
+	assert.equal(nonLang.folderBBackup, undefined);
+
+	// 4. Clean Folder B (no inlineSuggest) and manual-false Folder B stay untouched (noop) under inherited Exam
+	assert.deepEqual(
+		decideChildScopeAction({
+			explicitStudyMode: undefined,
+			inheritedMode: 'exam',
+			langValue: undefined,
+			nonLangValue: undefined,
+			hasBackup: false,
+		}),
+		{ action: 'noop' }
+	);
+	assert.deepEqual(
+		decideChildScopeAction({
+			explicitStudyMode: undefined,
+			inheritedMode: 'exam',
+			langValue: false,
+			nonLangValue: true,
+			hasBackup: false,
+		}),
+		{ action: 'noop' }
+	);
+
+	// 5. Global = Exam, Workspace has NO studyMode + manual [telu-pseudo] inlineSuggest = true, Folder A = Practice, Folder B clean
+	const wsManualTrue = baseSim();
+	wsManualTrue.globalMode = 'exam';
+	wsManualTrue.wsLang = true;
+	wsManualTrue.folderAMode = 'practice';
+	syncMultiRoot(wsManualTrue);
+	assert.equal(effectiveB(wsManualTrue), false, 'Workspace inheriting Global Exam must suppress its manual true');
+	assert.equal(effectiveA(wsManualTrue), true, 'Folder A explicit Practice still recovers true');
+	assert.deepEqual(wsManualTrue.wsBackup, { value: true });
+	assert.equal(wsManualTrue.folderBLang, undefined, 'Clean Folder B stays untouched');
+	wsManualTrue.globalMode = 'practice';
+	syncMultiRoot(wsManualTrue);
+	assert.equal(wsManualTrue.wsLang, true, 'Workspace manual true must be restored when Global returns to Practice');
+	assert.equal(wsManualTrue.wsBackup, undefined);
+	assert.equal(wsManualTrue.folderALang, undefined);
 });
 
 console.log('\nAll Tel-U Pseudocode tests passed!');
