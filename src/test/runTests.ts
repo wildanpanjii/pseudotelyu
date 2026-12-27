@@ -2974,4 +2974,305 @@ runTest('audit 1a31c8d fix 2 (O2-34): multiline kamus forward function missing -
 	}
 });
 
+runTest('v1.0.1 fix 1 (M26-01): input(...) for char uses fmt.Scanf("%c") and runs Modul 15 char loop without hanging', () => {
+	const singleAndLoopSrc = [
+		'type Huruf : char',
+		'',
+		'procedure bacaChar(out ch : char)',
+		'algoritma',
+		'    input(ch)',
+		'endprocedure',
+		'',
+		'program HitungGo',
+		'kamus',
+		'    c : char',
+		'    h : Huruf',
+		'    T : array [1..2] of char',
+		'    counter, flag : integer',
+		'algoritma',
+		'    input(c)',
+		'    counter <- 0',
+		'    flag <- 0',
+		'    while c != \'.\' do',
+		'        if c == \'g\' then',
+		'            flag <- 1',
+		'        else if flag == 1 and c == \'o\' then',
+		'            flag <- 0',
+		'            counter <- counter + 1',
+		'        else',
+		'            flag <- 0',
+		'        endif',
+		'        input(c)',
+		'    endwhile',
+		'    bacaChar(T[1])',
+		'    input(h)',
+		'    output(counter, T[1], h)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(singleAndLoopSrc, 'strict'), []);
+	const goCode = convertPseudocodeToGo(singleAndLoopSrc);
+	assert.ok(goCode.includes('fmt.Scanf("%c", &c)'), `Expected fmt.Scanf("%c", &c):\n${goCode}`);
+	assert.ok(goCode.includes('fmt.Scanf("%c", ch)'), `Expected pointer char Scanf without extra &:\n${goCode}`);
+	assert.ok(goCode.includes('fmt.Scanf("%c", &h)'), `Expected type-alias char Scanf:\n${goCode}`);
+	verifyGoProgram('v101-m26-01-char-loop', goCode, '3 Q K', 'Inigolanggolanggo.QK\n');
+
+	const multiAndMixedSrc = [
+		'program UjiCharMultiMix',
+		'kamus',
+		'    a, b, c : char',
+		'    n : integer',
+		'algoritma',
+		'    input(a, b)',
+		'    input(n, c)',
+		'    output(a, b, n, c)',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(multiAndMixedSrc, 'strict'), []);
+	const multiGo = convertPseudocodeToGo(multiAndMixedSrc);
+	assert.ok(multiGo.includes('fmt.Scanf("%c %c", &a, &b)'), `Expected %c %c:\n${multiGo}`);
+	assert.ok(multiGo.includes('fmt.Scan(&n)\n\tfmt.Scanf("%c", &c)'), `Expected split Scan + Scanf:\n${multiGo}`);
+	verifyGoProgram('v101-m26-01-char-multi-space', multiGo, 'A b 42 Z', 'A b\n42 Z\n');
+	verifyGoProgram('v101-m26-01-char-multi-newline', multiGo, 'A b 42 Z', 'A b\n42\nZ\n');
+});
+
+runTest('v1.0.1 fix 2 (M26-05): kamus validates variable types; karakter/logikal accepted in relaxed and rejected in strict', () => {
+	const indoTypesSrc = [
+		'type AliasKar : karakter',
+		'type RecIndo <',
+		'    simbol : karakter',
+		'    aktif : logikal',
+		'>',
+		'function cek(a : karakter) -> logikal',
+		'algoritma',
+		'    return a == \'A\'',
+		'endfunction',
+		'program UjiTipeIndo',
+		'kamus',
+		'    c : karakter',
+		'    b : logikal',
+		'    arr : array [1..2] of karakter',
+		'algoritma',
+		'    input(c)',
+		'    arr[1] <- c',
+		'    b <- cek(arr[1])',
+		'    output(c, b)',
+		'endprogram',
+	].join('\n');
+
+	const strictIssues = analyzeTeluDocument(indoTypesSrc, 'strict');
+	assert.ok(
+		strictIssues.filter((i) => i.code === 'non-standard-type').length >= 5,
+		`Strict mode must flag non-standard-type for karakter/logikal, got: ${JSON.stringify(strictIssues)}`
+	);
+	assert.deepEqual(
+		analyzeTeluDocument(indoTypesSrc, 'relaxed'),
+		[],
+		'Relaxed mode must accept karakter and logikal cleanly'
+	);
+
+	const goCode = convertPseudocodeToGo(indoTypesSrc);
+	assert.ok(goCode.includes('var c rune'), `Expected karakter -> rune:\n${goCode}`);
+	assert.ok(goCode.includes('var b bool'), `Expected logikal -> bool:\n${goCode}`);
+	assert.ok(goCode.includes('fmt.Scanf("%c", &c)'), `Expected karakter input to use Scanf %c:\n${goCode}`);
+	assert.ok(goCode.includes('string(c)'), `Expected karakter output to wrap string(c):\n${goCode}`);
+	verifyGoProgram('v101-m26-05-indo-types', goCode, 'A true', 'A\n');
+
+	const typoKamusSrc = [
+		'program UjiTypoKamus',
+		'kamus',
+		'    x : interger',
+		'    T : array [1..3] of strng',
+		'algoritma',
+		'    x <- 1',
+		'    output(x)',
+		'endprogram',
+	].join('\n');
+	const strictTypo = analyzeTeluDocument(typoKamusSrc, 'strict');
+	assert.equal(
+		strictTypo.filter((i) => i.code === 'unknown-type' && i.severity === 'error').length,
+		2,
+		`Strict mode must flag 2 unknown-type errors in kamus, got: ${JSON.stringify(strictTypo)}`
+	);
+	assert.ok(
+		!strictTypo.some((i) => i.code === 'undeclared-variable'),
+		'Declared variable with typo type must not trigger cascading undeclared-variable'
+	);
+	const relaxedTypo = analyzeTeluDocument(typoKamusSrc, 'relaxed');
+	assert.equal(
+		relaxedTypo.filter((i) => i.code === 'unknown-type' && i.severity === 'warning').length,
+		2,
+		`Relaxed mode must flag 2 unknown-type warnings in kamus, got: ${JSON.stringify(relaxedTypo)}`
+	);
+});
+
+runTest('v1.0.1 fix 3 (M26-04): untyped constants (const PI = 3.14159, constant MARKER = "AKHIR") lint & compile cleanly', () => {
+	const src = [
+		'const PI = 3.14',
+		'constant N = 2 ^ 3',
+		'',
+		'program UjiConstUntyped',
+		'kamus',
+		'    constant MARKER = "AKHIR"',
+		'    const CH = \'Z\'',
+		'    const HALF = 1 / 2',
+		'    r : real',
+		'    T : array [1..N] of integer',
+		'algoritma',
+		'    r <- 2.0',
+		'    T[N] <- 99',
+		'    output(PI * r, MARKER, CH, HALF, T[N])',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	assert.deepEqual(analyzeTeluDocument(src, 'relaxed'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(!goCode.includes('TODO:'), `Untyped constants must not emit TODO:\n${goCode}`);
+	assert.ok(goCode.includes('const PI = 3.14'), `Expected untyped const PI:\n${goCode}`);
+	assert.ok(goCode.includes('const N = 8'), `Expected folded untyped const N = 8:\n${goCode}`);
+	assert.ok(goCode.includes('const MARKER = "AKHIR"'), `Expected untyped const MARKER:\n${goCode}`);
+	assert.ok(!goCode.includes('"math"'), 'Folded untyped constant power must not emit unused math import');
+	verifyGoProgram('v101-m26-04-untyped-const', goCode, '6.28 AKHIR Z 0.5 99');
+
+	const malformedConst = [
+		'program UjiBadConst',
+		'kamus',
+		'    constant X',
+		'    constant Y : integer =',
+		'    constant Z : interger = 5',
+		'algoritma',
+		'    output(X, Y, Z)',
+		'endprogram',
+	].join('\n');
+	const badIssues = analyzeTeluDocument(malformedConst, 'strict');
+	assert.ok(
+		badIssues.filter((i) => i.code === 'invalid-declaration').length === 2,
+		`Malformed constants must flag invalid-declaration, got: ${JSON.stringify(badIssues)}`
+	);
+	assert.ok(
+		badIssues.some((i) => i.code === 'unknown-type'),
+		`Unknown constant type must flag unknown-type, got: ${JSON.stringify(badIssues)}`
+	);
+});
+
+runTest('v1.0.1 fix 4 (M26-06): Tel-U type casts (integer/real/char) and mixed cast expressions compile & run in Go', () => {
+	const src = [
+		'program UjiCasting',
+		'kamus',
+		'    pi, f, a, b, halfLen : real',
+		'    n, r : integer',
+		'    c : char',
+		'    s : string',
+		'algoritma',
+		'    pi <- 3.9',
+		'    n <- integer(pi)',
+		'    r <- int(2020.0) mod 19',
+		'    f <- real(n)',
+		'    c <- char(65)',
+		'    a <- int(pi) + 0.5',
+		'    b <- float64(n) ^ 2',
+		'    s <- "Telkom"',
+		'    halfLen <- len(s) / 2',
+		'    output(n, r, f, c, a, b, halfLen)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('n = int(pi)'), `Expected integer(pi) -> int(pi):\n${goCode}`);
+	assert.ok(goCode.includes('f = float64(n)'), `Expected real(n) -> float64(n):\n${goCode}`);
+	assert.ok(goCode.includes('c = rune(65)'), `Expected char(65) -> rune(65):\n${goCode}`);
+	assert.ok(goCode.includes('a = float64(int(pi)) + 0.5'), `Expected int(pi) promoted to float64:\n${goCode}`);
+	assert.ok(goCode.includes('halfLen = float64(len(s)) / 2'), `Expected len(s) promoted to float64:\n${goCode}`);
+	verifyGoProgram('v101-m26-06-casting', goCode, '3 6 3 A 3.5 9 3');
+});
+
+runTest('v1.0.1 fix 5 (M26-07): bitwise &^ stays intact without math.Pow and ! gives clear guidance toward not', () => {
+	const bitwiseSrc = [
+		'program UjiBitClear',
+		'kamus',
+		'    a, b, r1, r2 : integer',
+		'algoritma',
+		'    a <- 10',
+		'    b <- 3',
+		'    r1 <- a | b',
+		'    r2 <- a &^ b',
+		'    output(r1, r2)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(bitwiseSrc, 'strict'), []);
+	const goCode = convertPseudocodeToGo(bitwiseSrc);
+	assert.ok(goCode.includes('r2 = a &^ b'), `Expected bitwise &^ preserved:\n${goCode}`);
+	assert.ok(!goCode.includes('math.Pow'), 'Bitwise &^ must NOT be converted to math.Pow');
+	assert.ok(!goCode.includes('"math"'), 'Must NOT emit unused math import for &^');
+	verifyGoProgram('v101-m26-07-bitclear', goCode, '11 8');
+
+	const bangSrc = [
+		'program UjiBang',
+		'kamus',
+		'    ok : boolean',
+		'algoritma',
+		'    ok <- !false',
+		'    output(ok)',
+		'endprogram',
+	].join('\n');
+	const bangIssues = analyzeTeluDocument(bangSrc, 'strict');
+	assert.ok(
+		bangIssues.some((i) => i.code === 'invalid-expression' && i.message.includes("'not'")),
+		`Expected clear guidance to use 'not' instead of '!', got: ${JSON.stringify(bangIssues)}`
+	);
+});
+
+runTest('v1.0.1 fix 6 (O2-36): named real alias (Desimal) assigned/returned into plain real (float64) and vice versa compiles & runs', () => {
+	const src = [
+		'type Desimal : real',
+		'type Harga : real',
+		'',
+		'function keReal(d : Desimal, k : integer) -> real',
+		'algoritma',
+		'    return d + k',
+		'endfunction',
+		'',
+		'procedure cetakReal(in r : real)',
+		'algoritma',
+		'    output(r)',
+		'endprocedure',
+		'',
+		'program UjiO236',
+		'kamus',
+		'    x, y : Desimal',
+		'    h : Harga',
+		'    n : integer',
+		'    r1, r2, r3, r4, r5, r6, r7 : real',
+		'algoritma',
+		'    x <- 2.5',
+		'    y <- 1.5',
+		'    n <- 1',
+		'    r1 <- x',
+		'    r2 <- x + n',
+		'    r3 <- n + x',
+		'    r4 <- x + y',
+		'    r5 <- -x',
+		'    r6 <- (x + n) ^ 2',
+		'    r7 <- x + r1',
+		'    y <- r1',
+		'    h <- x',
+		'    cetakReal(x + n)',
+		'    output(r1, r2, r3, r4, r5, r6, r7, y, h, keReal(x, n))',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('r1 = float64(x)'), `Expected float64(x):\n${goCode}`);
+	assert.ok(goCode.includes('r2 = float64(x + Desimal(n))'), `Expected float64(x + Desimal(n)):\n${goCode}`);
+	assert.ok(goCode.includes('r7 = float64(x) + r1'), `Expected float64(x) + r1:\n${goCode}`);
+	assert.ok(goCode.includes('y = Desimal(r1)'), `Expected Desimal(r1):\n${goCode}`);
+	assert.ok(goCode.includes('h = Harga(x)'), `Expected Harga(x):\n${goCode}`);
+	assert.ok(goCode.includes('return float64(d + Desimal(k))'), `Expected return float64(d + Desimal(k)):\n${goCode}`);
+	verifyGoProgram('v101-o2-36-desimal-to-real', goCode, '3.5\n2.5 3.5 3.5 4 -2.5 12.25 5 2.5 2.5 3.5');
+});
+
 console.log('\nAll Tel-U Pseudocode tests passed!');
