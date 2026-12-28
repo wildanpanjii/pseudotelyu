@@ -25,13 +25,19 @@
   ],
   "folding": {
     "markers": {
-      "start": "^(?:(?:program|procedure|function)\\b|\\s*(?:if|while|for|repeat|depend\\s+on)\\b|\\s*type\\s+[A-Za-z_]\\w*\\s*<\\s*$|\\s*//\\s*#?region\\b)",
-      "end": "^\\s*(?:(?:endprogram|endprocedure|endfunction|endif|endwhile|endfor|endcase|until)\\b|end\\b(?=\\s*(?:$|//|\\{|/\\*))|>\\s*$|//\\s*#?endregion\\b)"
+      "start": "^(?:(?:[pP][rR][oO][gG][rR][aA][mM]|[pP][rR][oO][cC][eE][dD][uU][rR][eE]|[fF][uU][nN][cC][tT][iI][oO][nN])\\b|\\s*(?:[iI][fF]|[wW][hH][iI][lL][eE]|[fF][oO][rR]|[rR][eE][pP][eE][aA][tT]|[dD][eE][pP][eE][nN][dD]\\s+[oO][nN])\\b|\\s*[tT][yY][pP][eE]\\s+[A-Za-z_]\\w*\\s*<\\s*$|\\s*//\\s*#?[rR][eE][gG][iI][oO][nN]\\b)",
+      "end": "^\\s*(?:(?:[eE][nN][dD][pP][rR][oO][gG][rR][aA][mM]|[eE][nN][dD][pP][rR][oO][cC][eE][dD][uU][rR][eE]|[eE][nN][dD][fF][uU][nN][cC][tT][iI][oO][nN]|[eE][nN][dD][iI][fF]|[eE][nN][dD][wW][hH][iI][lL][eE]|[eE][nN][dD][fF][oO][rR]|[eE][nN][dD][cC][aA][sS][eE]|[uU][nN][tT][iI][lL])\\b|[eE][nN][dD]\\b(?=\\s*(?:$|//|\\{|/\\*))|>\\s*$|//\\s*#?[eE][nN][dD][rR][eE][gG][iI][oO][nN]\\b)"
     }
   },
   "indentationRules": {
-    "increaseIndentPattern": "^\\s*(?:(?:kamus|algoritma|else|repeat)\\b|(?:if|else\\s+if|elseif)\\b.*\\bthen\\b|(?:while|for)\\b.*\\bdo\\b|depend\\s+on\\b\\s*(?:\\((?:[^()]|\\([^()]*\\))*\\)|[A-Za-z_]\\w*(?:\\[[^\\]]*\\]|\\.[A-Za-z_]\\w*)*)|type\\s+[A-Za-z_]\\w*\\s*<|(?!//|\\{|/\\*)[^\\s].*:)\\s*(?:\\{.*\\}|//.*)?$",
-    "decreaseIndentPattern": "^\\s*(?:(?:algoritma|else|endif|endwhile|endfor|endprocedure|endfunction|endprogram|endcase|end)\\b|(?:else\\s+if|elseif|until)\\b.*|>)(?:\\s*(?:\\{.*\\}|//.*))?$"
+    "increaseIndentPattern": {
+      "pattern": "^\\s*(?:(?:kamus|algoritma|else|repeat)\\b|(?:if|else\\s+if|elseif)\\b.*\\bthen\\b|(?:while|for)\\b.*\\bdo\\b|depend\\s+on\\b(?!.*\\b(?:end|endcase)\\b\\s*(?:$|\\{|//))\\s+[^:\\r\\n]+|type\\s+[A-Za-z_]\\w*\\s*<)\\s*(?:\\{.*\\}|//.*)?$",
+      "flags": "i"
+    },
+    "decreaseIndentPattern": {
+      "pattern": "^\\s*(?:(?:algoritma|else|endif|endwhile|endfor|endprocedure|endfunction|endprogram|endcase)\\b|(?:else\\s+if|elseif|until)\\b.*|>)(?:\\s*(?:\\{.*\\}|//.*))?$",
+      "flags": "i"
+    }
   },
   "onEnterRules": [
     {
