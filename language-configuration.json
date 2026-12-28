@@ -31,11 +31,15 @@
   },
   "indentationRules": {
     "increaseIndentPattern": {
-      "pattern": "^\\s*(?:(?:kamus|algoritma|else|repeat)\\b|(?:if|else\\s+if|elseif)\\b.*\\bthen\\b|(?:while|for)\\b.*\\bdo\\b|depend\\s+on\\b(?!.*\\b(?:end|endcase)\\b\\s*(?:$|\\{|//))\\s+[^:\\r\\n]+|type\\s+[A-Za-z_]\\w*\\s*<)\\s*(?:\\{.*\\}|//.*)?$",
+      "pattern": "^\\s*(?:(?:kamus|algoritma|else|repeat)\\b|(?:if|else\\s+if|elseif)\\b.*\\bthen\\b|(?:while|for)\\b.*\\bdo\\b|depend\\s+on\\b(?!.*\\b(?:end|endcase)\\b\\s*(?:$|\\{|//|/\\*))\\s+(?!//|\\{|/\\*)\\S.*|type\\s+[A-Za-z_]\\w*\\s*<)\\s*(?:\\{.*\\}|/\\*.*\\*/|//.*)?$",
       "flags": "i"
     },
     "decreaseIndentPattern": {
-      "pattern": "^\\s*(?:(?:algoritma|else|endif|endwhile|endfor|endprocedure|endfunction|endprogram|endcase)\\b|(?:else\\s+if|elseif|until)\\b.*|>)(?:\\s*(?:\\{.*\\}|//.*))?$",
+      "pattern": "^\\s*(?:(?:algoritma|else|endif|endwhile|endfor|endprocedure|endfunction|endprogram|endcase)\\b|(?:else\\s+if|elseif|until)\\b.*|>)(?:\\s*(?:\\{.*\\}|/\\*.*\\*/|//.*))?$",
+      "flags": "i"
+    },
+    "indentNextLinePattern": {
+      "pattern": "^\\s*(?:(?:otherwise|default)\\b|(?:\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|-?\\d+(?:\\.\\d+)?|[A-Za-z_]\\w*)(?:\\s*\\.\\.\\s*(?:'(?:\\\\.|[^'\\\\])*'|-?\\d+(?:\\.\\d+)?|[A-Za-z_]\\w*))?(?:\\s*,\\s*(?:\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|-?\\d+(?:\\.\\d+)?|[A-Za-z_]\\w*)(?:\\s*\\.\\.\\s*(?:'(?:\\\\.|[^'\\\\])*'|-?\\d+(?:\\.\\d+)?|[A-Za-z_]\\w*))?)*)\\s*:\\s*(?:\\{.*\\}|/\\*.*\\*/|//.*)?$",
       "flags": "i"
     }
   },

@@ -189,7 +189,7 @@
           }
         },
         {
-          "match": "(?i)(:)\\s*(?!(?:array|integer|real|char|string|boolean|if|then|else|elseif|endif|endcase|end|for|to|do|endfor|while|endwhile|repeat|until|return|input|output|read|write|print|scan|len|true|false|not|and|or|div|mod)\\b)([A-Za-z_]\\w*)(?=\\s*(?:$|[,;)>]|//|\\{|/\\*))",
+          "match": "(?i)(:)\\s*(?!(?:array|integer|real|char|string|boolean|if|then|else|elseif|endif|endcase|for|to|do|endfor|while|endwhile|repeat|until|return|input|output|read|write|print|scan|len|true|false|not|and|or|div|mod)\\b)([A-Za-z_]\\w*)(?=\\s*(?:$|[,;)>]|//|\\{|/\\*))",
           "captures": {
             "1": { "name": "keyword.operator.type.annotation.telu-pseudo" },
             "2": { "name": "entity.name.type.custom.telu-pseudo" }
