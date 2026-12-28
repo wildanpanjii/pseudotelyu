@@ -31,6 +31,7 @@ export interface SyntaxEntry {
 export interface BlockPair {
 	readonly open: string;
 	readonly close: string;
+	readonly closeAliases?: readonly string[];
 	readonly strictOnly?: boolean;
 	readonly label: string;
 }
@@ -194,6 +195,48 @@ export const CONTROL_FLOW_KEYWORDS: readonly SyntaxEntry[] = [
 		teluSyntax: 'endif',
 		goEquivalent: '} (penutup blok if)',
 		description: 'Penutup blok percabangan `if`.',
+	},
+	{
+		keyword: 'depend on',
+		category: 'control',
+		teluSyntax: 'depend on <ekspresi> ... <nilai>: ... otherwise: ... end',
+		goEquivalent: 'switch <ekspresi> { case <nilai>: ... default: ... }',
+		description:
+			'Struktur pemilihan kasus berbasis nilai (Modul 11 & 1.4). Mendukung multi-nilai dipisah koma, cabang `otherwise:`/`default:`, dan penutup `end` atau `endcase` (di Go tanpa `break`).',
+		examplePseudo:
+			"depend on indeks\n    'A' :\n        output(\"Sangat Baik\")\n    'B', 'C' :\n        output(\"Lulus\")\n    otherwise :\n        output(\"Mengulang\")\nend",
+		exampleGo:
+			'switch indeks {\ncase \'A\':\n    fmt.Println("Sangat Baik")\ncase \'B\', \'C\':\n    fmt.Println("Lulus")\ndefault:\n    fmt.Println("Mengulang")\n}',
+	},
+	{
+		keyword: 'otherwise',
+		category: 'control',
+		teluSyntax: 'otherwise : <aksi>',
+		goEquivalent: 'default:',
+		description:
+			'Cabang alternatif default pada blok `depend on` jika tidak ada nilai kasus yang cocok (sinonim `default:`).',
+	},
+	{
+		keyword: 'default',
+		category: 'control',
+		teluSyntax: 'default : <aksi>',
+		goEquivalent: 'default:',
+		description:
+			'Cabang alternatif default pada blok `depend on` jika tidak ada nilai kasus yang cocok (sinonim `otherwise:`).',
+	},
+	{
+		keyword: 'endcase',
+		category: 'control',
+		teluSyntax: 'endcase',
+		goEquivalent: '} (penutup blok switch)',
+		description: 'Penutup blok pemilihan `depend on` (alternatif baku selain `end`, Modul 1.4).',
+	},
+	{
+		keyword: 'end',
+		category: 'control',
+		teluSyntax: 'end',
+		goEquivalent: '} (penutup blok switch)',
+		description: 'Penutup blok pemilihan `depend on` (Modul 11 Tabel 11-1, sinonim `endcase`).',
 	},
 	{
 		keyword: 'for',
@@ -468,6 +511,7 @@ export const BLOCK_PAIRS: readonly BlockPair[] = [
 	{ open: 'procedure', close: 'endprocedure', label: 'procedure ... endprocedure' },
 	{ open: 'function', close: 'endfunction', label: 'function ... endfunction' },
 	{ open: 'if', close: 'endif', label: 'if ... endif' },
+	{ open: 'depend on', close: 'end', closeAliases: ['endcase'], label: 'depend on ... end / endcase' },
 	{ open: 'while', close: 'endwhile', label: 'while ... endwhile' },
 	{ open: 'for', close: 'endfor', label: 'for ... endfor' },
 	{ open: 'repeat', close: 'until', label: 'repeat ... until' },
@@ -517,4 +561,85 @@ export function mapExpressionOperatorsToGo(expr: string): string {
 /** Looks up a SyntaxEntry by keyword or alias (case-insensitive) */
 export function findSyntaxEntry(token: string): SyntaxEntry | undefined {
 	return SYNTAX_LOOKUP.get(token.trim().toLowerCase());
+}
+
+const HOVER_SPECIAL_TOKEN_PATTERNS: readonly RegExp[] = [
+	/\bin\/out\b/gi,
+	/\belse\s+if\b/gi,
+	/\bdepend\s+on\b/gi,
+	/<-|←|->|→|!=|<>|==/g,
+];
+
+/**
+ * Resolves the Tel-U hover token at `(lineText, character)` with context-sensitive guards so
+ * user variables named `end`, `default`, `otherwise`, or `depend` do not show misleading switch hovers.
+ */
+export function extractHoverTokenFromLine(
+	lineText: string,
+	character: number
+): { token: string; startCol: number; endCol: number } | undefined {
+	for (const pattern of HOVER_SPECIAL_TOKEN_PATTERNS) {
+		pattern.lastIndex = 0;
+		let match: RegExpExecArray | null;
+		while ((match = pattern.exec(lineText)) !== null) {
+			const start = match.index;
+			const end = start + match[0].length;
+			if (character >= start && character <= end) {
+				return {
+					token: match[0].replace(/\s+/g, ' '),
+					startCol: start,
+					endCol: end,
+				};
+			}
+		}
+	}
+
+	const wordRe = /[A-Za-z_]\w*/g;
+	let wordMatch: RegExpExecArray | null;
+	while ((wordMatch = wordRe.exec(lineText)) !== null) {
+		const start = wordMatch.index;
+		const end = start + wordMatch[0].length;
+		if (character < start || character > end) {
+			continue;
+		}
+		const token = wordMatch[0];
+		const lower = token.toLowerCase();
+		if (lower === 'end') {
+			// Only show `end` hover when it is a standalone `depend on` closer line
+			if (!/^\s*end\s*(?:$|\/\/|\{|\/\*)/i.test(lineText)) {
+				return undefined;
+			}
+		} else if (lower === 'otherwise' || lower === 'default') {
+			// Only show `otherwise`/`default` hover on case labels (not kamus declarations or variable uses)
+			if (
+				!/^\s*(?:otherwise|default)\s*:(?!\s*(?:integer|real|char|string|boolean|array)\b)/i.test(
+					lineText
+				)
+			) {
+				return undefined;
+			}
+		}
+		return { token, startCol: start, endCol: end };
+	}
+
+	return undefined;
+}
+
+/**
+ * Determines whether a keyword completion entry is already covered by a loaded snippet prefix
+ * (preventing duplicate completion items when Orang 1 defines snippets such as `depend`/`dependon`).
+ */
+export function isKeywordManagedBySnippets(
+	keyword: string,
+	staticManaged: ReadonlySet<string>,
+	loadedSnippetPrefixes: ReadonlySet<string>
+): boolean {
+	const lower = keyword.toLowerCase();
+	if (staticManaged.has(lower) || loadedSnippetPrefixes.has(lower)) {
+		return true;
+	}
+	if (lower === 'depend on') {
+		return loadedSnippetPrefixes.has('depend') || loadedSnippetPrefixes.has('dependon');
+	}
+	return false;
 }

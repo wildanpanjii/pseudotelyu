@@ -6,6 +6,7 @@ import {
 	BASIC_TYPES,
 	CONTROL_FLOW_KEYWORDS,
 	IO_KEYWORDS,
+	isKeywordManagedBySnippets,
 	LITERALS,
 	OPERATORS,
 	STRUCTURE_KEYWORDS,
@@ -215,11 +216,13 @@ const TOP_LEVEL_SNIPPET_PREFIXES = new Set<string>([
 
 export class TeluCompletionProvider implements vscode.CompletionItemProvider {
 	private readonly snippetDefs: readonly SnippetCompletionDef[];
+	private readonly snippetPrefixes: ReadonlySet<string>;
 
 	constructor(extensionPath?: string) {
 		const rootDir = extensionPath ?? path.resolve(__dirname, '..', '..');
 		const snippetsPath = path.join(rootDir, 'snippets', 'telu-pseudo.json');
 		this.snippetDefs = loadSnippetDefs(snippetsPath);
+		this.snippetPrefixes = new Set(this.snippetDefs.map((d) => d.prefix.toLowerCase()));
 	}
 
 	private createSnippetItems(section: 'top' | 'kamus' | 'algoritma'): vscode.CompletionItem[] {
@@ -247,7 +250,7 @@ export class TeluCompletionProvider implements vscode.CompletionItemProvider {
 		const { variables, customTypes } = extractDocumentSymbols(document);
 		const items: vscode.CompletionItem[] = [];
 		const pushIfNotSnippetManaged = (entry: SyntaxEntry, sortPrefix: string): void => {
-			if (!SNIPPET_MANAGED_KEYWORDS.has(entry.keyword)) {
+			if (!isKeywordManagedBySnippets(entry.keyword, SNIPPET_MANAGED_KEYWORDS, this.snippetPrefixes)) {
 				items.push(createCompletionItem(entry, sortPrefix));
 			}
 		};

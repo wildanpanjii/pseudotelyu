@@ -19,15 +19,88 @@ export interface LintIssue {
 interface OpenBlock {
 	readonly keyword: string;
 	readonly expectedClose: string;
+	readonly acceptedCloses?: readonly string[];
 	readonly line: number;
 	readonly col: number;
 	readonly strictOnly: boolean;
 	hasElse?: boolean;
 	hasAlgoritma?: boolean;
+	hasCase?: boolean;
+	hasDefault?: boolean;
 }
 
 const OPENER_TO_PAIR = new Map(BLOCK_PAIRS.map((p) => [p.open, p]));
-const CLOSER_TO_PAIR = new Map(BLOCK_PAIRS.map((p) => [p.close, p]));
+const CLOSER_TO_PAIR = new Map<string, (typeof BLOCK_PAIRS)[number]>();
+for (const pair of BLOCK_PAIRS) {
+	CLOSER_TO_PAIR.set(pair.close, pair);
+	if (pair.closeAliases) {
+		for (const alias of pair.closeAliases) {
+			CLOSER_TO_PAIR.set(alias, pair);
+		}
+	}
+}
+
+function matchesBlockClose(block: OpenBlock, closeKw: string): boolean {
+	return block.acceptedCloses
+		? block.acceptedCloses.includes(closeKw)
+		: block.expectedClose === closeKw;
+}
+
+function formatExpectedClose(block: OpenBlock): string {
+	if (block.acceptedCloses && block.acceptedCloses.length > 1) {
+		return block.acceptedCloses.map((c) => `'${c}'`).join(' atau ');
+	}
+	return `'${block.expectedClose}'`;
+}
+
+/** Finds the first top-level `:` (not `:=`) on a masked line (strings/comments already spaces) */
+function findTopLevelCaseColon(maskedLine: string): number {
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	for (let i = 0; i < maskedLine.length; i++) {
+		const ch = maskedLine[i];
+		if (ch === '(') {
+			parenDepth++;
+		} else if (ch === ')') {
+			parenDepth = Math.max(0, parenDepth - 1);
+		} else if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+		} else if (parenDepth === 0 && bracketDepth === 0 && ch === ':' && maskedLine[i + 1] !== '=') {
+			return i;
+		}
+	}
+	return -1;
+}
+
+/** Splits a masked case-label slice by top-level commas, returning absolute `[start, end)` ranges */
+function splitTopLevelCommaRanges(
+	maskedSlice: string,
+	baseOffset: number
+): { start: number; end: number }[] {
+	const ranges: { start: number; end: number }[] = [];
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	let segStart = 0;
+	for (let i = 0; i < maskedSlice.length; i++) {
+		const ch = maskedSlice[i];
+		if (ch === '(') {
+			parenDepth++;
+		} else if (ch === ')') {
+			parenDepth = Math.max(0, parenDepth - 1);
+		} else if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+		} else if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+			ranges.push({ start: baseOffset + segStart, end: baseOffset + i });
+			segStart = i + 1;
+		}
+	}
+	ranges.push({ start: baseOffset + segStart, end: baseOffset + maskedSlice.length });
+	return ranges;
+}
 
 interface UnclosedComment {
 	readonly line: number;
@@ -252,7 +325,7 @@ function looksLikeInstruction(
 	declaredProcedures: ReadonlySet<string>
 ): boolean {
 	return (
-		/^(if|else|elseif|while|for|repeat|until|return)\b/i.test(trimmed) ||
+		/^(if|else|elseif|while|for|repeat|until|return|depend\s+on)\b/i.test(trimmed) ||
 		/^[A-Za-z_]\w*\s*\(/.test(trimmed) ||
 		/(?:<-|←|=)/.test(trimmed) ||
 		(/^[A-Za-z_]\w*$/.test(trimmed) && declaredProcedures.has(trimmed))
@@ -1482,6 +1555,259 @@ export function analyzeTeluDocument(
 	let reportedMissingAlgoritma = false;
 	let activeStruct: { name: string; line: number; col: number; fields: Set<string> } | null = null;
 
+	/**
+	 * Validates a single simple statement inside `algoritma` (used for both regular lines and
+	 * inline statements after `<nilai>:` / `otherwise:` inside `depend on`).
+	 */
+	const validateSimpleAlgoritmaStatement = (
+		stmtMasked: string,
+		stmtWithLiterals: string,
+		stmtBaseCol: number,
+		lineIdx: number,
+		reportedUndeclared: Set<string>
+	): void => {
+		const stmtTrimmed = stmtMasked.trim();
+		if (!stmtTrimmed) {
+			return;
+		}
+		const leadWs = stmtMasked.search(/\S/);
+		const stmtFirstCol = stmtBaseCol + Math.max(0, leadWs);
+		const stmtEndCol = stmtBaseCol + stmtMasked.trimEnd().length;
+		const stmtLitTrimmed = stmtWithLiterals.trim();
+
+		if (hasTrailingOperator(stmtLitTrimmed)) {
+			issues.push({
+				line: lineIdx,
+				startCol: Math.max(stmtFirstCol, stmtEndCol - 1),
+				endCol: stmtEndCol,
+				message: 'Ekspresi tidak lengkap: operator di akhir baris tanpa operand.',
+				severity: 'error',
+				code: 'trailing-operator',
+			});
+		}
+
+		const isReturnStmt = /^return\b/i.test(stmtTrimmed);
+		const isIoStmt = /^(?:input|output|read|write|print|scan)\s*\(/i.test(stmtTrimmed);
+		const assignOp = !isReturnStmt && !isIoStmt ? findAssignmentOperator(stmtMasked) : undefined;
+
+		if (isReturnStmt) {
+			checkExpressionIdentifiers(
+				stmtMasked,
+				stmtBaseCol,
+				lineIdx,
+				scopeDeclared,
+				allSubprograms,
+				issues,
+				reportedUndeclared
+			);
+			const retRelEnd = Math.max(0, leadWs) + 'return'.length;
+			const retExpr = stmtWithLiterals.slice(retRelEnd);
+			if (retExpr.trim()) {
+				checkExpressionSyntax(retExpr, stmtBaseCol + retRelEnd, lineIdx, issues, true);
+			}
+		} else if (isIoStmt) {
+			checkExpressionIdentifiers(
+				stmtMasked,
+				stmtBaseCol,
+				lineIdx,
+				scopeDeclared,
+				allSubprograms,
+				issues,
+				reportedUndeclared
+			);
+			const sliceStart = Math.max(0, leadWs);
+			checkExpressionSyntax(
+				stmtWithLiterals.slice(sliceStart),
+				stmtBaseCol + sliceStart,
+				lineIdx,
+				issues,
+				true
+			);
+		} else if (assignOp) {
+			const arrowIdx = assignOp.index;
+			const arrowLen = assignOp.len;
+			const lhsMasked = stmtMasked.slice(0, arrowIdx).trim();
+			const rhsMasked = stmtMasked.slice(arrowIdx + arrowLen);
+			const rhsWithLiterals = stmtWithLiterals.slice(arrowIdx + arrowLen);
+			const rhsLit = rhsWithLiterals.trim();
+
+			const validLhsBase = extractValidLhsBase(lhsMasked);
+			if (!validLhsBase) {
+				issues.push({
+					line: lineIdx,
+					startCol: stmtFirstCol,
+					endCol: Math.max(stmtFirstCol + 1, stmtBaseCol + arrowIdx),
+					message: `Sisi kiri operator '${assignOp.op}' harus berupa nama variabel, elemen array, atau field struct.`,
+					severity: 'error',
+					code: 'invalid-assignment-lhs',
+				});
+			} else {
+				const varName = validLhsBase;
+				if (!scopeDeclared.has(varName)) {
+					reportedUndeclared.add(varName);
+					const varCol = stmtMasked.indexOf(varName);
+					issues.push({
+						line: lineIdx,
+						startCol: stmtBaseCol + Math.max(0, varCol),
+						endCol: stmtBaseCol + Math.max(0, varCol) + varName.length,
+						message: `Variabel '${varName}' belum dideklarasikan di blok kamus.`,
+						severity: 'warning',
+						code: 'undeclared-variable',
+					});
+				}
+				const bracketIdx = stmtMasked.indexOf('[', Math.max(0, leadWs));
+				if (bracketIdx !== -1 && bracketIdx < arrowIdx) {
+					checkExpressionIdentifiers(
+						stmtMasked.slice(bracketIdx, arrowIdx),
+						stmtBaseCol + bracketIdx,
+						lineIdx,
+						scopeDeclared,
+						allSubprograms,
+						issues,
+						reportedUndeclared
+					);
+					const lhsSliceStart = Math.max(0, leadWs);
+					checkExpressionSyntax(
+						stmtWithLiterals.slice(lhsSliceStart, arrowIdx),
+						stmtBaseCol + lhsSliceStart,
+						lineIdx,
+						issues,
+						false
+					);
+				}
+			}
+
+			if (!rhsLit) {
+				issues.push({
+					line: lineIdx,
+					startCol: stmtBaseCol + arrowIdx,
+					endCol: stmtBaseCol + arrowIdx + arrowLen,
+					message: `Nilai di sebelah kanan operator '${assignOp.op}' belum dituliskan.`,
+					severity: 'error',
+					code: 'incomplete-assignment',
+				});
+			} else {
+				checkExpressionIdentifiers(
+					rhsMasked,
+					stmtBaseCol + arrowIdx + arrowLen,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
+				);
+				checkExpressionSyntax(
+					rhsWithLiterals,
+					stmtBaseCol + arrowIdx + arrowLen,
+					lineIdx,
+					issues,
+					true
+				);
+			}
+		} else if (/(?:->|→)/.test(stmtTrimmed)) {
+			issues.push({
+				line: lineIdx,
+				startCol: stmtFirstCol,
+				endCol: stmtEndCol,
+				message: "Gunakan panah '<-' untuk penugasan nilai, bukan '->'.",
+				severity: 'error',
+				code: 'invalid-assignment-arrow',
+			});
+		} else if (/<\s+-/.test(stmtTrimmed)) {
+			issues.push({
+				line: lineIdx,
+				startCol: stmtFirstCol,
+				endCol: stmtEndCol,
+				message: "Operator penugasan '<-' tidak boleh dipisah spasi ('< -').",
+				severity: 'error',
+				code: 'invalid-assignment-arrow',
+			});
+		} else {
+			const spacedParenMatch =
+				/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)\s+\(/.exec(stmtLitTrimmed);
+			const tightCallMatch = /^([A-Za-z_]\w*)\s*\((.*)\)$/.exec(stmtTrimmed);
+			const varNoAssignMatch =
+				/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)(?:\s+\S|\()/.exec(stmtLitTrimmed);
+
+			if (spacedParenMatch) {
+				const baseName = /^([A-Za-z_]\w*)/.exec(spacedParenMatch[1])![1];
+				if (allSubprograms.has(baseName)) {
+					checkExpressionIdentifiers(
+						stmtMasked,
+						stmtBaseCol,
+						lineIdx,
+						scopeDeclared,
+						allSubprograms,
+						issues,
+						reportedUndeclared
+					);
+					const sliceStart = Math.max(0, leadWs);
+					checkExpressionSyntax(
+						stmtWithLiterals.slice(sliceStart),
+						stmtBaseCol + sliceStart,
+						lineIdx,
+						issues,
+						true
+					);
+				} else {
+					issues.push({
+						line: lineIdx,
+						startCol: stmtFirstCol,
+						endCol: stmtFirstCol + spacedParenMatch[1].length,
+						message: `Operator assignment '<-' mungkin terlupa; gunakan '${spacedParenMatch[1]} <- ...'.`,
+						severity: 'error',
+						code: 'missing-assignment',
+					});
+				}
+			} else if (
+				tightCallMatch &&
+				(!scopeDeclared.has(tightCallMatch[1]) || allSubprograms.has(tightCallMatch[1]))
+			) {
+				checkExpressionIdentifiers(
+					stmtMasked,
+					stmtBaseCol,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
+				);
+				const sliceStart = Math.max(0, leadWs);
+				checkExpressionSyntax(
+					stmtWithLiterals.slice(sliceStart),
+					stmtBaseCol + sliceStart,
+					lineIdx,
+					issues,
+					true
+				);
+			} else if (/^[A-Za-z_]\w*$/.test(stmtTrimmed) && allSubprograms.has(stmtTrimmed)) {
+				// Valid zero-parameter procedure call without parentheses, e.g. `Cetak`
+			} else if (
+				varNoAssignMatch &&
+				scopeDeclared.has(/^([A-Za-z_]\w*)/.exec(varNoAssignMatch[1])![1]) &&
+				!allSubprograms.has(/^([A-Za-z_]\w*)/.exec(varNoAssignMatch[1])![1])
+			) {
+				issues.push({
+					line: lineIdx,
+					startCol: stmtFirstCol,
+					endCol: stmtFirstCol + varNoAssignMatch[1].length,
+					message: `Operator assignment '<-' belum ditulis setelah variabel '${varNoAssignMatch[1]}'; gunakan '${varNoAssignMatch[1]} <- ...'.`,
+					severity: 'error',
+					code: 'missing-assignment',
+				});
+			} else if (!isFreeTextProse(stmtLitTrimmed, scopeDeclared)) {
+				issues.push({
+					line: lineIdx,
+					startCol: stmtFirstCol,
+					endCol: stmtEndCol,
+					message: 'Baris instruksi tidak dikenali atau sintaks tidak valid.',
+					severity: 'error',
+					code: 'invalid-statement',
+				});
+			}
+		}
+	};
+
 	for (let lineIdx = 0; lineIdx < maskedLines.length; lineIdx++) {
 		const rawLine = maskedLines[lineIdx];
 		const trimmed = rawLine.trim();
@@ -1936,6 +2262,263 @@ export function analyzeTeluDocument(
 			}
 		}
 
+		// `depend on <ekspresi>` opener (Modul 11 & 1.4)
+		const dependOpenMatch = /^depend\s+on\b/i.exec(trimmed);
+		if (dependOpenMatch) {
+			const topBlock = blockStack[blockStack.length - 1];
+			if (currentSection === 'algoritma' && topBlock?.keyword === 'depend on' && !topBlock.hasCase) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Instruksi di dalam 'depend on' harus berada di bawah cabang kasus ('<nilai>:' atau 'otherwise:').",
+					severity: 'error',
+					code: 'statement-before-case',
+				});
+			}
+
+			const exprStartCol = firstCol + dependOpenMatch[0].length;
+			const restLit = commentStrippedLines[lineIdx].slice(exprStartCol);
+			const restMasked = rawLine.slice(exprStartCol);
+			const restTrimmed = restLit.trim();
+			const inlineClose = /\b(end|endcase)\s*$/i.exec(trimmed);
+
+			if (!restTrimmed || /^\(\s*\)$/.test(restTrimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Percabangan 'depend on' harus diikuti ekspresi pembanding, misal 'depend on x'.",
+					severity: 'error',
+					code: 'missing-condition',
+				});
+			} else if (/:\s*$/.test(restTrimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message: "Header 'depend on' tidak diakhiri tanda ':'; tuliskan cabang pada baris baru.",
+					severity: 'error',
+					code: 'invalid-depend-header',
+				});
+			} else if (inlineClose) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Blok 'depend on' tidak boleh ditulis dalam satu baris; pisahkan cabang dan penutup ke baris baru.",
+					severity: 'error',
+					code: 'inline-block',
+				});
+			} else {
+				if (hasTrailingOperator(restLit)) {
+					issues.push({
+						line: lineIdx,
+						startCol: Math.max(exprStartCol, rawLine.trimEnd().length - 1),
+						endCol: rawLine.trimEnd().length,
+						message: "Ekspresi pada 'depend on' tidak lengkap: operator di akhir baris.",
+						severity: 'error',
+						code: 'trailing-operator',
+					});
+				}
+				checkExpressionSyntax(restLit, exprStartCol, lineIdx, issues, true);
+				if (currentSection === 'algoritma') {
+					checkExpressionIdentifiers(
+						restMasked,
+						exprStartCol,
+						lineIdx,
+						scopeDeclared,
+						allSubprograms,
+						issues,
+						new Set<string>()
+					);
+				}
+			}
+
+			const pair = OPENER_TO_PAIR.get('depend on');
+			if (pair && !inlineClose) {
+				blockStack.push({
+					keyword: pair.open,
+					expectedClose: pair.close,
+					acceptedCloses: pair.closeAliases ? [pair.close, ...pair.closeAliases] : [pair.close],
+					line: lineIdx,
+					col: firstCol,
+					strictOnly: Boolean(pair.strictOnly),
+					hasCase: false,
+					hasDefault: false,
+				});
+			}
+			continue;
+		}
+
+		// Case label handling inside an active `depend on` block (`<nilai>:`, `v1, v2 : <aksi>`, `otherwise:`, `default:`)
+		const activeBlockBeforeLine = blockStack[blockStack.length - 1];
+		if (currentSection === 'algoritma' && activeBlockBeforeLine?.keyword === 'depend on') {
+			const isExplicitCloserOrControl =
+				/^(?:end|endcase|endprogram|endprocedure|endfunction|endif|endwhile|endfor|until|else\s+if|elseif|else|if|while|for|repeat)\b/i.test(
+					trimmed
+				);
+			if (!isExplicitCloserOrControl) {
+				const caseColonIdx = findTopLevelCaseColon(rawLine);
+				if (caseColonIdx !== -1) {
+					activeBlockBeforeLine.hasCase = true;
+					const reportedOnCaseLine = new Set<string>();
+					const labelMasked = rawLine.slice(0, caseColonIdx);
+					const labelLit = commentStrippedLines[lineIdx].slice(0, caseColonIdx);
+					const labelTrimmed = labelLit.trim();
+					const inlineMasked = rawLine.slice(caseColonIdx + 1);
+					const inlineLit = commentStrippedLines[lineIdx].slice(caseColonIdx + 1);
+
+					if (!labelTrimmed) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: caseColonIdx + 1,
+							message: "Nilai kasus sebelum tanda ':' tidak boleh kosong.",
+							severity: 'error',
+							code: 'invalid-case-label',
+						});
+					} else if (/^(?:otherwise|default)$/i.test(labelTrimmed)) {
+						if (activeBlockBeforeLine.hasDefault) {
+							issues.push({
+								line: lineIdx,
+								startCol: firstCol,
+								endCol: caseColonIdx + 1,
+								message:
+									"Cabang 'otherwise'/'default' tidak boleh lebih dari satu dalam satu blok 'depend on'.",
+								severity: 'error',
+								code: 'duplicate-default',
+							});
+						} else {
+							activeBlockBeforeLine.hasDefault = true;
+						}
+					} else {
+						const commaRanges = splitTopLevelCommaRanges(labelMasked, 0);
+						for (const rng of commaRanges) {
+							const itemMasked = rawLine.slice(rng.start, rng.end);
+							const itemLit = commentStrippedLines[lineIdx].slice(rng.start, rng.end);
+							const itemTrimmed = itemLit.trim();
+							const itemLeadWs = itemMasked.search(/\S/);
+							const itemAbsStart = rng.start + Math.max(0, itemLeadWs);
+							if (!itemTrimmed) {
+								issues.push({
+									line: lineIdx,
+									startCol: Math.max(firstCol, rng.start),
+									endCol: Math.max(rng.start + 1, rng.end),
+									message: "Nilai kasus kosong di sekitar tanda ',' pada cabang 'depend on'.",
+									severity: 'error',
+									code: 'invalid-case-label',
+								});
+								continue;
+							}
+							if (/^(?:otherwise|default)$/i.test(itemTrimmed)) {
+								issues.push({
+									line: lineIdx,
+									startCol: itemAbsStart,
+									endCol: itemAbsStart + itemTrimmed.length,
+									message:
+										"Cabang 'otherwise'/'default' tidak boleh digabung dengan nilai kasus lain.",
+									severity: 'error',
+									code: 'invalid-case-label',
+								});
+								continue;
+							}
+							if (hasTrailingOperator(itemLit)) {
+								issues.push({
+									line: lineIdx,
+									startCol: itemAbsStart,
+									endCol: rng.end,
+									message: "Ekspresi nilai kasus tidak lengkap sebelum ':' atau ','.",
+									severity: 'error',
+									code: 'trailing-operator',
+								});
+							}
+							checkExpressionSyntax(itemLit, rng.start, lineIdx, issues, false);
+							checkExpressionIdentifiers(
+								itemMasked,
+								rng.start,
+								lineIdx,
+								scopeDeclared,
+								allSubprograms,
+								issues,
+								reportedOnCaseLine
+							);
+						}
+					}
+
+					const inlineTrimmed = inlineLit.trim();
+					if (inlineTrimmed) {
+						const inlineLeadWs = inlineMasked.search(/\S/);
+						const inlineAbsStart = caseColonIdx + 1 + Math.max(0, inlineLeadWs);
+						if (
+							/^(?:if|else\s+if|elseif|else|endif|while|endwhile|for|endfor|repeat|until|depend\s+on|endcase|end)\b/i.test(
+								inlineTrimmed
+							)
+						) {
+							issues.push({
+								line: lineIdx,
+								startCol: inlineAbsStart,
+								endCol: rawLine.length,
+								message:
+									"Struktur kontrol di dalam cabang 'depend on' harus ditulis pada baris baru.",
+								severity: 'error',
+								code: 'inline-block',
+							});
+						} else {
+							validateSimpleAlgoritmaStatement(
+								inlineMasked,
+								inlineLit,
+								caseColonIdx + 1,
+								lineIdx,
+								reportedOnCaseLine
+							);
+						}
+					}
+					continue;
+				}
+
+				if (/^(?:otherwise|default)$/i.test(trimmed)) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: `Cabang '${trimmed}' pada 'depend on' harus diikuti tanda titik dua ':'.`,
+						severity: 'error',
+						code: 'invalid-case-label',
+					});
+					continue;
+				}
+
+				if (!activeBlockBeforeLine.hasCase) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message:
+							"Instruksi di dalam 'depend on' harus berada di bawah cabang kasus ('<nilai>:' atau 'otherwise:').",
+						severity: 'error',
+						code: 'statement-before-case',
+					});
+				}
+			}
+		} else if (
+			currentSection === 'algoritma' &&
+			/^(?:otherwise|default)\s*:/i.test(trimmed)
+		) {
+			issues.push({
+				line: lineIdx,
+				startCol: firstCol,
+				endCol: rawLine.length,
+				message: "Cabang 'otherwise'/'default' hanya boleh digunakan di dalam blok 'depend on'.",
+				severity: 'error',
+				code: 'unexpected-case-label',
+			});
+			continue;
+		}
+
 		const elseIfMatch = /^(else\s+if|elseif)\b/i.exec(trimmed);
 		const isElseIf = Boolean(elseIfMatch);
 		const isStandaloneElse = !isElseIf && /^else\b/i.test(trimmed);
@@ -2025,6 +2608,22 @@ export function analyzeTeluDocument(
 
 		const controlOpenMatch = !isElseIf ? /^(if|while|for|repeat)\b/i.exec(trimmed) : null;
 		if (controlOpenMatch) {
+			const topBeforeOpen = blockStack[blockStack.length - 1];
+			if (
+				currentSection === 'algoritma' &&
+				topBeforeOpen?.keyword === 'depend on' &&
+				!topBeforeOpen.hasCase
+			) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Instruksi di dalam 'depend on' harus berada di bawah cabang kasus ('<nilai>:' atau 'otherwise:').",
+					severity: 'error',
+					code: 'statement-before-case',
+				});
+			}
 			const kw = controlOpenMatch[1].toLowerCase();
 			if (kw === 'if' && !/\bthen\b/i.test(trimmed)) {
 				issues.push({
@@ -2168,9 +2767,18 @@ export function analyzeTeluDocument(
 			}
 		}
 
+		const hasOpenDepend = blockStack.some((b) => b.keyword === 'depend on');
+		const standaloneEndMatch =
+			/^end$/i.test(trimmed) && (hasOpenDepend || !allSubprograms.has(trimmed))
+				? (/^(end)$/i.exec(trimmed) as RegExpExecArray)
+				: null;
+
 		const closeMatch =
-			/^(endprogram|endprocedure|endfunction|endif|endwhile|endfor|until)\b/i.exec(trimmed) ??
-			/\b(endif|endwhile|endfor)\s*$/i.exec(trimmed) ??
+			/^(endprogram|endprocedure|endfunction|endif|endwhile|endfor|endcase|until)\b/i.exec(
+				trimmed
+			) ??
+			standaloneEndMatch ??
+			/\b(endif|endwhile|endfor|endcase)\s*$/i.exec(trimmed) ??
 			(/^repeat\b/i.test(trimmed) ? /\b(until)\b/i.exec(trimmed) : null);
 
 		if (closeMatch) {
@@ -2189,12 +2797,12 @@ export function analyzeTeluDocument(
 				});
 			} else {
 				const top = blockStack[blockStack.length - 1];
-				if (top.expectedClose === closeKw) {
+				if (matchesBlockClose(top, closeKw)) {
 					blockStack.pop();
 				} else {
 					const matchingIdx = [...blockStack]
 						.reverse()
-						.findIndex((b) => b.expectedClose === closeKw);
+						.findIndex((b) => matchesBlockClose(b, closeKw));
 					if (matchingIdx !== -1) {
 						const actualIdx = blockStack.length - 1 - matchingIdx;
 						for (let k = blockStack.length - 1; k > actualIdx; k--) {
@@ -2204,7 +2812,7 @@ export function analyzeTeluDocument(
 									line: unclosed.line,
 									startCol: unclosed.col,
 									endCol: unclosed.col + unclosed.keyword.length,
-									message: `Blok '${unclosed.keyword}' belum ditutup dengan '${unclosed.expectedClose}'.`,
+									message: `Blok '${unclosed.keyword}' belum ditutup dengan ${formatExpectedClose(unclosed)}.`,
 									severity: 'error',
 									code: 'unclosed-block',
 								});
@@ -2216,7 +2824,7 @@ export function analyzeTeluDocument(
 							line: lineIdx,
 							startCol: Math.max(0, closeCol),
 							endCol: Math.max(0, closeCol) + closeKw.length,
-							message: `Penutup '${closeKw}' tidak cocok dengan blok aktif '${top.keyword}' (seharusnya '${top.expectedClose}').`,
+							message: `Penutup '${closeKw}' tidak cocok dengan blok aktif '${top.keyword}' (seharusnya ${formatExpectedClose(top)}).`,
 							severity: 'error',
 							code: 'mismatched-block-close',
 						});
@@ -2246,9 +2854,9 @@ export function analyzeTeluDocument(
 			const isConditionHeader = /^(?:if|else\s+if|elseif|while|until)\b/i.test(trimmed);
 			const isForHeader = /^for\b/i.test(trimmed);
 			const isControlCloserOrKeyword =
-				/^(?:else|endif|endwhile|endfor|repeat|endprogram|endprocedure|endfunction)\b/i.test(
+				/^(?:else|endif|endwhile|endfor|endcase|repeat|endprogram|endprocedure|endfunction)\b/i.test(
 					trimmed
-				);
+				) || Boolean(standaloneEndMatch);
 			const lineWithLiterals = commentStrippedLines[lineIdx].trim();
 			const reportedUndeclared = new Set<string>();
 
@@ -2270,31 +2878,18 @@ export function analyzeTeluDocument(
 				}
 			}
 
-			// Dangling operator at end of line (excluding `<-` / `->` which have dedicated messages)
-			if (!isControlCloserOrKeyword && hasTrailingOperator(lineWithLiterals)) {
-				issues.push({
-					line: lineIdx,
-					startCol: Math.max(0, rawLine.trimEnd().length - 1),
-					endCol: rawLine.trimEnd().length,
-					message: 'Ekspresi tidak lengkap: operator di akhir baris tanpa operand.',
-					severity: 'error',
-					code: 'trailing-operator',
-				});
-			}
-
-			const isReturnStmt = /^return\b/i.test(trimmed);
-			const isIoStmt = /^(?:input|output|read|write|print|scan)\s*\(/i.test(trimmed);
-			const assignOp =
-				!isConditionHeader &&
-				!isForHeader &&
-				!isControlCloserOrKeyword &&
-				!isReturnStmt &&
-				!isIoStmt
-					? findAssignmentOperator(rawLine)
-					: undefined;
-
 			// Check undeclared variables in conditions (`if`/`else if`/`elseif`/`while`/`until`) & `for` headers
 			if (isConditionHeader || isForHeader) {
+				if (hasTrailingOperator(lineWithLiterals)) {
+					issues.push({
+						line: lineIdx,
+						startCol: Math.max(0, rawLine.trimEnd().length - 1),
+						endCol: rawLine.trimEnd().length,
+						message: 'Ekspresi tidak lengkap: operator di akhir baris tanpa operand.',
+						severity: 'error',
+						code: 'trailing-operator',
+					});
+				}
 				checkExpressionIdentifiers(
 					rawLine,
 					0,
@@ -2305,222 +2900,15 @@ export function analyzeTeluDocument(
 					reportedUndeclared
 				);
 			} else if (isControlCloserOrKeyword) {
-				// Pure structural marker (`else`, `endif`, `repeat`, etc.) — nothing further to check
-			} else if (isReturnStmt) {
-				checkExpressionIdentifiers(
-					rawLine,
-					0,
-					lineIdx,
-					scopeDeclared,
-					allSubprograms,
-					issues,
-					reportedUndeclared
-				);
-				const retEndCol = firstCol + 'return'.length;
-				const retExpr = commentStrippedLines[lineIdx].slice(retEndCol);
-				if (retExpr.trim()) {
-					checkExpressionSyntax(retExpr, retEndCol, lineIdx, issues, true);
-				}
-			} else if (isIoStmt) {
-				checkExpressionIdentifiers(
-					rawLine,
-					0,
-					lineIdx,
-					scopeDeclared,
-					allSubprograms,
-					issues,
-					reportedUndeclared
-				);
-				checkExpressionSyntax(
-					commentStrippedLines[lineIdx].slice(firstCol),
-					firstCol,
-					lineIdx,
-					issues,
-					true
-				);
-			} else if (assignOp) {
-				const arrowIdx = assignOp.index;
-				const arrowLen = assignOp.len;
-				const lhsMasked = rawLine.slice(0, arrowIdx).trim();
-				const rhsMasked = rawLine.slice(arrowIdx + arrowLen);
-				const rhsWithLiterals = commentStrippedLines[lineIdx].slice(arrowIdx + arrowLen);
-				const rhsLit = rhsWithLiterals.trim();
-
-				const validLhsBase = extractValidLhsBase(lhsMasked);
-				if (!validLhsBase) {
-					issues.push({
-						line: lineIdx,
-						startCol: firstCol,
-						endCol: Math.max(firstCol + 1, arrowIdx),
-						message: `Sisi kiri operator '${assignOp.op}' harus berupa nama variabel, elemen array, atau field struct.`,
-						severity: 'error',
-						code: 'invalid-assignment-lhs',
-					});
-				} else {
-					const varName = validLhsBase;
-					if (!scopeDeclared.has(varName)) {
-						reportedUndeclared.add(varName);
-						const varCol = rawLine.indexOf(varName);
-						issues.push({
-							line: lineIdx,
-							startCol: Math.max(0, varCol),
-							endCol: Math.max(0, varCol) + varName.length,
-							message: `Variabel '${varName}' belum dideklarasikan di blok kamus.`,
-							severity: 'warning',
-							code: 'undeclared-variable',
-						});
-					}
-					// Check any index expressions inside LHS like `T[k] <- 1` or `T[i + ] = 1`
-					const bracketIdx = rawLine.indexOf('[', firstCol);
-					if (bracketIdx !== -1 && bracketIdx < arrowIdx) {
-						checkExpressionIdentifiers(
-							rawLine.slice(bracketIdx, arrowIdx),
-							bracketIdx,
-							lineIdx,
-							scopeDeclared,
-							allSubprograms,
-							issues,
-							reportedUndeclared
-						);
-						checkExpressionSyntax(
-							commentStrippedLines[lineIdx].slice(firstCol, arrowIdx),
-							firstCol,
-							lineIdx,
-							issues,
-							false
-						);
-					}
-				}
-
-				if (!rhsLit) {
-					issues.push({
-						line: lineIdx,
-						startCol: arrowIdx,
-						endCol: arrowIdx + arrowLen,
-						message: `Nilai di sebelah kanan operator '${assignOp.op}' belum dituliskan.`,
-						severity: 'error',
-						code: 'incomplete-assignment',
-					});
-				} else {
-					checkExpressionIdentifiers(
-						rhsMasked,
-						arrowIdx + arrowLen,
-						lineIdx,
-						scopeDeclared,
-						allSubprograms,
-						issues,
-						reportedUndeclared
-					);
-					checkExpressionSyntax(
-						rhsWithLiterals,
-						arrowIdx + arrowLen,
-						lineIdx,
-						issues,
-						true
-					);
-				}
-			} else if (/(?:->|→)/.test(trimmed)) {
-				issues.push({
-					line: lineIdx,
-					startCol: firstCol,
-					endCol: rawLine.length,
-					message: "Gunakan panah '<-' untuk penugasan nilai, bukan '->'.",
-					severity: 'error',
-					code: 'invalid-assignment-arrow',
-				});
-			} else if (/<\s+-/.test(trimmed)) {
-				issues.push({
-					line: lineIdx,
-					startCol: firstCol,
-					endCol: rawLine.length,
-					message: "Operator penugasan '<-' tidak boleh dipisah spasi ('< -').",
-					severity: 'error',
-					code: 'invalid-assignment-arrow',
-				});
+				// Pure structural marker (`else`, `endif`, `end`, `endcase`, `repeat`, etc.)
 			} else {
-				const spacedParenMatch =
-					/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)\s+\(/.exec(lineWithLiterals);
-				const tightCallMatch = /^([A-Za-z_]\w*)\s*\((.*)\)$/.exec(trimmed);
-				const varNoAssignMatch =
-					/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)(?:\s+\S|\()/.exec(
-						lineWithLiterals
-					);
-
-				if (spacedParenMatch) {
-					const baseName = /^([A-Za-z_]\w*)/.exec(spacedParenMatch[1])![1];
-					if (allSubprograms.has(baseName)) {
-						checkExpressionIdentifiers(
-							rawLine,
-							0,
-							lineIdx,
-							scopeDeclared,
-							allSubprograms,
-							issues,
-							reportedUndeclared
-						);
-						checkExpressionSyntax(
-							commentStrippedLines[lineIdx].slice(firstCol),
-							firstCol,
-							lineIdx,
-							issues,
-							true
-						);
-					} else {
-						issues.push({
-							line: lineIdx,
-							startCol: firstCol,
-							endCol: firstCol + spacedParenMatch[1].length,
-							message: `Operator assignment '<-' mungkin terlupa; gunakan '${spacedParenMatch[1]} <- ...'.`,
-							severity: 'error',
-							code: 'missing-assignment',
-						});
-					}
-				} else if (
-					tightCallMatch &&
-					(!scopeDeclared.has(tightCallMatch[1]) || allSubprograms.has(tightCallMatch[1]))
-				) {
-					// Legitimate procedure/function call like `tukar(a, b)` or `y(x)`
-					checkExpressionIdentifiers(
-						rawLine,
-						0,
-						lineIdx,
-						scopeDeclared,
-						allSubprograms,
-						issues,
-						reportedUndeclared
-					);
-					checkExpressionSyntax(
-						commentStrippedLines[lineIdx].slice(firstCol),
-						firstCol,
-						lineIdx,
-						issues,
-						true
-					);
-				} else if (/^[A-Za-z_]\w*$/.test(trimmed) && allSubprograms.has(trimmed)) {
-					// Valid zero-parameter procedure call without parentheses, e.g. `Cetak`
-				} else if (
-					varNoAssignMatch &&
-					scopeDeclared.has(/^([A-Za-z_]\w*)/.exec(varNoAssignMatch[1])![1]) &&
-					!allSubprograms.has(/^([A-Za-z_]\w*)/.exec(varNoAssignMatch[1])![1])
-				) {
-					issues.push({
-						line: lineIdx,
-						startCol: firstCol,
-						endCol: firstCol + varNoAssignMatch[1].length,
-						message: `Operator assignment '<-' belum ditulis setelah variabel '${varNoAssignMatch[1]}'; gunakan '${varNoAssignMatch[1]} <- ...'.`,
-						severity: 'error',
-						code: 'missing-assignment',
-					});
-				} else if (!isFreeTextProse(lineWithLiterals, scopeDeclared)) {
-					issues.push({
-						line: lineIdx,
-						startCol: firstCol,
-						endCol: rawLine.length,
-						message: 'Baris instruksi tidak dikenali atau sintaks tidak valid.',
-						severity: 'error',
-						code: 'invalid-statement',
-					});
-				}
+				validateSimpleAlgoritmaStatement(
+					rawLine,
+					commentStrippedLines[lineIdx],
+					0,
+					lineIdx,
+					reportedUndeclared
+				);
 			}
 		}
 	}
@@ -2552,7 +2940,7 @@ export function analyzeTeluDocument(
 			line: unclosed.line,
 			startCol: unclosed.col,
 			endCol: unclosed.col + unclosed.keyword.length,
-			message: `Blok '${unclosed.keyword}' belum ditutup dengan '${unclosed.expectedClose}'.`,
+			message: `Blok '${unclosed.keyword}' belum ditutup dengan ${formatExpectedClose(unclosed)}.`,
 			severity: 'error',
 			code: 'unclosed-block',
 		});

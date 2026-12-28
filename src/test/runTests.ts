@@ -14,7 +14,9 @@ import {
 import { loadSnippetDefs } from '../rules/snippetLoader';
 import {
 	ALL_SYNTAX_ENTRIES,
+	extractHoverTokenFromLine,
 	findSyntaxEntry,
+	isKeywordManagedBySnippets,
 	mapBasicTypeToGo,
 	mapExpressionOperatorsToGo,
 } from '../rules/teluSyntax';
@@ -2970,6 +2972,345 @@ runTest('audit 1a31c8d fix 2 (O2-34): multiline kamus forward function missing -
 		assert.ok(
 			!issues.some((iss) => iss.code === 'undeclared-variable'),
 			`[${mode}] 'hasil' and 'K' must remain declared (no undeclared-variable), got: ${JSON.stringify(issues)}`
+		);
+	}
+});
+
+runTest('v1.1.0 depend on (1/5): Audit #53 repro prints only matching branch without break/continue', () => {
+	const reproSrc = [
+		'program UjiReproDependOn',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    input(x)',
+		'    depend on x',
+		'        1 :',
+		'            output(1)',
+		'        otherwise :',
+		'            output(0)',
+		'    end',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(reproSrc, 'strict'), []);
+	assert.deepEqual(analyzeTeluDocument(reproSrc, 'relaxed'), []);
+	const goCode = convertPseudocodeToGo(reproSrc);
+	assert.ok(!goCode.includes('TODO:'), `Must not emit TODO for depend on:\n${goCode}`);
+	assert.ok(!/\bbreak\b/.test(goCode), `Must not emit break:\n${goCode}`);
+	assert.ok(!/\bcontinue\b/.test(goCode), `Must not emit continue:\n${goCode}`);
+	assert.ok(goCode.includes('switch x {'), `Expected switch x {:\n${goCode}`);
+	assert.ok(goCode.includes('case 1:'), `Expected case 1::\n${goCode}`);
+	assert.ok(goCode.includes('default:'), `Expected default::\n${goCode}`);
+	verifyGoProgram('v110-depend-repro-1', goCode, '1', '1\n');
+	verifyGoProgram('v110-depend-repro-other', goCode, '0', '99\n');
+});
+
+runTest('v1.1.0 depend on (2/5): inline & multiline branches, multi-value cases, otherwise/default, end/endcase, and quoted colons/commas', () => {
+	const src = [
+		'function klasifikasi(tanaman : string) -> string',
+		'algoritma',
+		'    depend on (tanaman)',
+		'        "nepenthes", "drosera" : return "karnivora-asli"',
+		'        "venus", "sarracenia" : return "karnivora-luar"',
+		'        default : return "bukan"',
+		'    endcase',
+		'endfunction',
+		'',
+		'program UjiDependVariants',
+		'kamus',
+		'    n : integer',
+		'    c : char',
+		'    tag : string',
+		'algoritma',
+		'    n <- 2',
+		'    depend on n',
+		'        1, 2, 3 : tag <- "kecil:ok"',
+		'        4 :',
+		'            tag <- "empat"',
+		'        otherwise :',
+		'            tag <- "lain"',
+		'    end',
+		'    c <- \':\'',
+		'    depend on c',
+		'        \':\' : output("titik-dua:ok")',
+		'        \',\', \';\' : output("pemisah")',
+		'        default : output("lain")',
+		'    endcase',
+		'    output(tag, klasifikasi("drosera"), klasifikasi("venus"), klasifikasi("karedok"))',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(!goCode.includes('TODO:'), `Must not emit TODO:\n${goCode}`);
+	assert.ok(!/\bbreak\b|\bcontinue\b/.test(goCode), `Must not use break/continue:\n${goCode}`);
+	assert.ok(goCode.includes('case "nepenthes", "drosera":'), `Expected multi-value string case:\n${goCode}`);
+	assert.ok(goCode.includes('case 1, 2, 3:'), `Expected multi-value int case:\n${goCode}`);
+	assert.ok(goCode.includes("case ':':"), `Expected quoted colon case:\n${goCode}`);
+	assert.ok(goCode.includes("case ',', ';':"), `Expected quoted comma case:\n${goCode}`);
+	verifyGoProgram(
+		'v110-depend-variants',
+		goCode,
+		'titik-dua:ok\nkecil:ok karnivora-asli karnivora-luar bukan'
+	);
+});
+
+runTest('v1.1.0 depend on (3/5): nested depend on, control flow inside cases, complex expressions, type alias, and pointer params', () => {
+	const src = [
+		'type Kode : integer',
+		'type Item <',
+		'    kode : Kode',
+		'>',
+		'',
+		'function geser(v : integer) -> integer',
+		'algoritma',
+		'    return v + 1',
+		'endfunction',
+		'',
+		'procedure ubah(in/out p : integer)',
+		'algoritma',
+		'    depend on p',
+		'        10 : p <- 20',
+		'        otherwise : p <- 99',
+		'    end',
+		'endprocedure',
+		'',
+		'program UjiDependNestedComplex',
+		'kamus',
+		'    a, b, i, p, res : integer',
+		'    T : array [1..3] of integer',
+		'    it : Item',
+		'algoritma',
+		'    a <- 7',
+		'    b <- 6',
+		'    T[1] <- 2',
+		'    it.kode <- 4',
+		'    res <- 0',
+		'    depend on (a + b) mod 4',
+		'        0 :',
+		'            res <- 100',
+		'        1 :',
+		'            if a > b then',
+		'                depend on T[1]',
+		'                    1 : res <- 11',
+		'                    2 :',
+		'                        for i <- 1 to 3 do',
+		'                            res <- res + i',
+		'                        endfor',
+		'                    default : res <- 99',
+		'                endcase',
+		'            endif',
+		'        otherwise :',
+		'            res <- -1',
+		'    end',
+		'    depend on it.kode',
+		'        2 ^ 2 : res <- res + 10',
+		'        otherwise : res <- res + 0',
+		'    endcase',
+		'    depend on geser(1) + 1',
+		'        3 : res <- res + 5',
+		'        default : res <- 0',
+		'    end',
+		'    p <- 10',
+		'    ubah(p)',
+		'    output(res, p)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(!goCode.includes('TODO:'), `Must not emit TODO:\n${goCode}`);
+	assert.ok(!/\bbreak\b|\bcontinue\b/.test(goCode), `Must not use break/continue:\n${goCode}`);
+	assert.ok(goCode.includes('switch (a + b) % 4 {'), `Expected complex mod switch:\n${goCode}`);
+	assert.ok(goCode.includes('switch *p {'), `Expected pointer deref in switch:\n${goCode}`);
+	assert.ok(
+		goCode.includes('case Kode(math.Pow(float64(2), float64(2))):'),
+		`Expected Kode-cast power case:\n${goCode}`
+	);
+	verifyGoProgram('v110-depend-nested-complex', goCode, '21 20');
+});
+
+runTest('v1.1.0 depend on (4/5): linter catches invalid headers, case labels, duplicate default, statement-before-case, and mismatched/unclosed blocks', () => {
+	const checkCodes = (doc: string, expectedCode: string, label: string): void => {
+		for (const mode of ['strict', 'relaxed'] as const) {
+			const issues = analyzeTeluDocument(doc, mode);
+			assert.ok(
+				issues.some((i) => i.code === expectedCode),
+				`[${mode}] ${label} must flag ${expectedCode}, got: ${JSON.stringify(issues)}`
+			);
+		}
+	};
+
+	// Unclosed depend on
+	checkCodes(
+		'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x\n        1 : output(1)\nendprogram',
+		'unclosed-block',
+		'unclosed depend on'
+	);
+
+	// Mismatched close: depend on closed with endif
+	checkCodes(
+		'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x\n        1 : output(1)\n    endif\nendprogram',
+		'mismatched-block-close',
+		'depend on closed with endif'
+	);
+
+	// Mismatched close: if closed with end
+	checkCodes(
+		'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    if x > 0 then\n        output(1)\n    end\nendprogram',
+		'mismatched-block-close',
+		'if closed with end'
+	);
+
+	// Stray endcase inside program vs top-level unexpected endcase
+	checkCodes(
+		'program P\nkamus\nalgoritma\n    endcase\nendprogram',
+		'mismatched-block-close',
+		'stray endcase inside program'
+	);
+	checkCodes('endcase', 'unexpected-block-close', 'top-level unexpected endcase');
+
+	// Missing expression on depend on
+	checkCodes(
+		'program P\nkamus\nalgoritma\n    depend on\n    end\nendprogram',
+		'missing-condition',
+		'missing expression on depend on'
+	);
+
+	// Trailing colon on depend on header
+	checkCodes(
+		'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x :\n        1 : output(1)\n    end\nendprogram',
+		'invalid-depend-header',
+		'trailing colon on depend on header'
+	);
+
+	// Duplicate otherwise/default
+	checkCodes(
+		'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x\n        otherwise : output(1)\n        default : output(2)\n    end\nendprogram',
+		'duplicate-default',
+		'duplicate otherwise + default'
+	);
+
+	// Empty comma item & otherwise mixed with value & otherwise missing colon
+	checkCodes(
+		'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x\n        1, , 2 : output(1)\n    end\nendprogram',
+		'invalid-case-label',
+		'empty comma item'
+	);
+	checkCodes(
+		'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x\n        otherwise, 1 : output(1)\n    end\nendprogram',
+		'invalid-case-label',
+		'otherwise mixed with case value'
+	);
+	checkCodes(
+		'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x\n        otherwise\n            output(0)\n    end\nendprogram',
+		'invalid-case-label',
+		'otherwise missing colon'
+	);
+
+	// Statement before first case
+	checkCodes(
+		'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x\n        output(1)\n        1 : output(2)\n    end\nendprogram',
+		'statement-before-case',
+		'statement before first case'
+	);
+
+	// otherwise: outside depend on
+	checkCodes(
+		'program P\nkamus\nalgoritma\n    otherwise : output(0)\nendprogram',
+		'unexpected-case-label',
+		'otherwise outside depend on'
+	);
+
+	// Inline control flow inside case
+	checkCodes(
+		'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x\n        1 : if x > 0 then\n    end\nendprogram',
+		'inline-block',
+		'inline if inside case'
+	);
+
+	// Undeclared variable in header, case value, and inline statement
+	const undeclDoc = [
+		'program P',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    x <- 1',
+		'    depend on badHeader',
+		'        badCase : output(badInline)',
+		'    end',
+		'endprogram',
+	].join('\n');
+	const undeclIssues = analyzeTeluDocument(undeclDoc, 'strict').filter(
+		(i) => i.code === 'undeclared-variable'
+	);
+	assert.equal(
+		undeclIssues.length,
+		3,
+		`Expected 3 undeclared-variable warnings (header, case, inline), got: ${JSON.stringify(undeclIssues)}`
+	);
+});
+
+runTest('v1.1.0 depend on (5/5): legacy identifiers (depend/on/end/otherwise/default), context-safe hover, and zero Orang 1 snippet duplication', () => {
+	// Legacy identifiers must stay valid in linter & Go converter
+	const legacyIdentSrc = [
+		'function endValue(default : integer) -> integer',
+		'algoritma',
+		'    return default + 1',
+		'endfunction',
+		'',
+		'program UjiLegacyIdents',
+		'kamus',
+		'    depend, on, end, default : integer',
+		'    otherwise : boolean',
+		'algoritma',
+		'    depend <- 1',
+		'    on <- 2',
+		'    end <- depend + on',
+		'    default <- endValue(end)',
+		'    otherwise <- default == 4',
+		'    output(depend, on, end, default, otherwise)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(legacyIdentSrc, 'strict'), []);
+	const legacyGo = convertPseudocodeToGo(legacyIdentSrc);
+	assert.ok(legacyGo.includes('default_'), `Go reserved 'default' must be sanitized:\n${legacyGo}`);
+	verifyGoProgram('v110-legacy-idents', legacyGo, '1 2 3 4 true');
+
+	// Hover resolution: matches depend on, otherwise:, default:, standalone end, endcase; ignores variable uses
+	assert.equal(extractHoverTokenFromLine('    depend on x', 6)?.token, 'depend on');
+	assert.equal(extractHoverTokenFromLine('    depend on x', 12)?.token, 'depend on');
+	assert.ok(findSyntaxEntry('depend on')?.goEquivalent.includes('switch'));
+	assert.equal(extractHoverTokenFromLine('        otherwise : output(0)', 10)?.token, 'otherwise');
+	assert.equal(extractHoverTokenFromLine('        default : output(0)', 10)?.token, 'default');
+	assert.equal(extractHoverTokenFromLine('    end', 5)?.token, 'end');
+	assert.equal(extractHoverTokenFromLine('    endcase', 6)?.token, 'endcase');
+
+	assert.equal(extractHoverTokenFromLine('    end <- 10', 5), undefined, 'variable end must not show depend-on hover');
+	assert.equal(extractHoverTokenFromLine('    default : integer', 6), undefined, 'kamus default var must not show switch hover');
+	assert.equal(extractHoverTokenFromLine('    otherwise <- true', 6), undefined, 'variable otherwise must not show switch hover');
+	assert.equal(findSyntaxEntry('depend'), undefined, 'standalone identifier depend must not trigger keyword hover');
+
+	// Autocomplete deduplication with Orang 1 snippets (`depend`, `dependon`, `dependcase`, `switch`)
+	const staticManaged = new Set(['program', 'type', 'procedure', 'function', 'if', 'else if', 'for', 'while', 'repeat']);
+	const orang1Prefixes = new Set(['depend', 'dependon', 'dependcase', 'switch']);
+	const emptyPrefixes = new Set<string>();
+	assert.equal(
+		isKeywordManagedBySnippets('depend on', staticManaged, orang1Prefixes),
+		true,
+		'depend on keyword must be suppressed when Orang 1 depend/dependon snippets are loaded'
+	);
+	assert.equal(
+		isKeywordManagedBySnippets('depend on', staticManaged, emptyPrefixes),
+		false,
+		'depend on keyword should remain available when Orang 1 snippets are not yet present'
+	);
+	for (const kw of ['otherwise', 'default', 'end', 'endcase']) {
+		assert.equal(
+			isKeywordManagedBySnippets(kw, staticManaged, orang1Prefixes),
+			false,
+			`'${kw}' must stay suggested in algoritma without duplicating Orang 1 snippets`
 		);
 	}
 });
