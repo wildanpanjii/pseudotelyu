@@ -136,6 +136,16 @@
           "match": "(?i)\\belse\\s+if\\b"
         },
         {
+          "name": "keyword.control.conditional.depend.telu-pseudo",
+          "match": "(?i)\\bdepend\\s+on\\b"
+        },
+        {
+          "match": "(?i)^\\s*(end)\\b(?=\\s*(?:$|//|\\{|/\\*))",
+          "captures": {
+            "1": { "name": "keyword.control.conditional.end.telu-pseudo" }
+          }
+        },
+        {
           "name": "storage.type.structure.telu-pseudo",
           "match": "(?i)\\b(?:kamus|algoritma|endprogram|endprocedure|endfunction|array|of)\\b"
         },
@@ -145,7 +155,7 @@
         },
         {
           "name": "keyword.control.conditional.telu-pseudo",
-          "match": "(?i)\\b(?:if|then|elseif|else|endif)\\b"
+          "match": "(?i)\\b(?:if|then|elseif|else|endif|otherwise|default|endcase)\\b"
         },
         {
           "name": "keyword.control.loop.telu-pseudo",
@@ -164,7 +174,14 @@
           "match": "(?i)\\b(?:integer|real|char|string|boolean)\\b"
         },
         {
-          "match": "(?i)(:|->|→|\\bof\\b)\\s*(?!array\\b|integer\\b|real\\b|char\\b|string\\b|boolean\\b)([A-Za-z_]\\w*)\\b",
+          "match": "(?i)(->|→|\\bof\\b)\\s*(?!array\\b|integer\\b|real\\b|char\\b|string\\b|boolean\\b)([A-Za-z_]\\w*)\\b",
+          "captures": {
+            "1": { "name": "keyword.operator.type.annotation.telu-pseudo" },
+            "2": { "name": "entity.name.type.custom.telu-pseudo" }
+          }
+        },
+        {
+          "match": "(?i)(:)\\s*(?!(?:array|integer|real|char|string|boolean|if|then|else|elseif|endif|depend|otherwise|default|endcase|end|for|to|do|endfor|while|endwhile|repeat|until|return|input|output|read|write|print|scan|len|true|false|not|and|or|div|mod)\\b)([A-Za-z_]\\w*)(?=\\s*(?:$|[,;)]|//|\\{|/\\*|=(?!=)))",
           "captures": {
             "1": { "name": "keyword.operator.type.annotation.telu-pseudo" },
             "2": { "name": "entity.name.type.custom.telu-pseudo" }
@@ -203,7 +220,7 @@
     "function-calls": {
       "patterns": [
         {
-          "match": "(?i)\\b(?!(?:if|then|elseif|else|endif|for|to|do|endfor|while|endwhile|repeat|until|return|program|kamus|algoritma|endprogram|procedure|endprocedure|function|endfunction|constant|const|type|array|of|in|out|div|mod|and|or|not|true|false|input|output|read|write|print|scan|len)\\b)([A-Za-z_]\\w*)(?=\\s*\\()",
+          "match": "(?i)\\b(?!(?:if|then|elseif|else|endif|depend|on|otherwise|default|endcase|for|to|do|endfor|while|endwhile|repeat|until|return|program|kamus|algoritma|endprogram|procedure|endprocedure|function|endfunction|constant|const|type|array|of|in|out|div|mod|and|or|not|true|false|input|output|read|write|print|scan|len)\\b)([A-Za-z_]\\w*)(?=\\s*\\()",
           "captures": {
             "1": { "name": "entity.name.function.call.telu-pseudo" }
           }
