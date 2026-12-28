@@ -49,8 +49,11 @@ function sanitizeGoIdentifiersInExpr(expr: string, renameMap?: ReadonlyMap<strin
 	);
 }
 
-/** Builds a collision-free rename map for Go reserved identifiers present in source code (e.g. `math` + `math_` -> `math__`, `math_`) */
-function buildIdentRenameMap(rawLines: readonly string[]): Map<string, string> {
+/** Builds a collision-free rename map for Go reserved identifiers present in source code (e.g. `math` + `math_` -> `math__`, `math_`) and tracks all occupied identifiers */
+function buildIdentRenameInfo(rawLines: readonly string[]): {
+	renameMap: Map<string, string>;
+	usedIdents: Set<string>;
+} {
 	const allIdents = new Set<string>();
 	let inBlockComment: BlockCommentKind | null = null;
 
@@ -94,7 +97,7 @@ function buildIdentRenameMap(rawLines: readonly string[]): Map<string, string> {
 			usedIdents.add(candidate);
 		}
 	}
-	return renameMap;
+	return { renameMap, usedIdents };
 }
 
 const MAX_CONST_POW_EXP = 62n;
@@ -1457,7 +1460,7 @@ function findLastTopLevelDot(expr: string): number {
  */
 export function convertPseudocodeToGo(source: string): string {
 	const rawLines = source.split(/\r?\n/);
-	const identRenameMap = buildIdentRenameMap(rawLines);
+	const { renameMap: identRenameMap, usedIdents } = buildIdentRenameInfo(rawLines);
 	const sanitizeIdent = (name: string): string => sanitizeGoIdent(name, identRenameMap);
 	const { procMetaMap, funcReturnTypes, subprogramParamTypes } = collectSubprogramMetadata(rawLines);
 
@@ -1466,6 +1469,11 @@ export function convertPseudocodeToGo(source: string): string {
 
 	let usesFmt = false;
 	let usesMath = false;
+	let usesReadChar = false;
+	let readCharFnName = 'readChar';
+	while (usedIdents.has(readCharFnName) || GO_RESERVED_IDENTS.has(readCharFnName)) {
+		readCharFnName += '_';
+	}
 	const MATH_POW_SENTINEL = '__TELU_MATH_POW__';
 	const globalConstIntValues = new Map<string, bigint>();
 	const globalConstRealValues = new Map<string, number>();
@@ -2392,17 +2400,27 @@ export function convertPseudocodeToGo(source: string): string {
 				emitLine(`${indent()}fmt.Scan(${args.join(', ')})`);
 				return;
 			}
-			// Group contiguous non-char args into `fmt.Scan(...)` and contiguous char args into `fmt.Scanf("%c ...", ...)`
+			// Group contiguous non-char args into `fmt.Scan(...)`, and read char args via newline/CRLF-safe helper.
+			// Single-arg `input(c)` preserves spaces (for sentence loops ending in `.`); multi-arg `input(a, b)` / `input(n, c)` skips separators.
+			const skipSpaceForChar = rawArgs.length > 1;
 			let idx = 0;
 			while (idx < rawArgs.length) {
 				if (isCharExpr(rawArgs[idx])) {
-					const charGroup: string[] = [];
-					while (idx < rawArgs.length && isCharExpr(rawArgs[idx])) {
-						charGroup.push(formatAddressableArg(rawArgs[idx]));
-						idx++;
-					}
-					const fmtSpec = charGroup.map(() => '%c').join(' ');
-					emitLine(`${indent()}fmt.Scanf("${fmtSpec}", ${charGroup.join(', ')})`);
+					usesReadChar = true;
+					const arg = rawArgs[idx];
+					const lhs = convertTypedExpressionToGo(arg);
+					const rawType = resolveExprRawTeluType(arg);
+					const rawLower = rawType?.trim().toLowerCase();
+					const isNamedCharAlias = Boolean(
+						rawType && rawLower && rawLower !== 'char' && rawLower !== 'karakter'
+					);
+					const callExpr = `${readCharFnName}(${skipSpaceForChar ? 'true' : 'false'})`;
+					const rhs =
+						isNamedCharAlias && rawType
+							? wrapTypeCast(convertTeluTypeToGo(rawType, identRenameMap, scopeConstIntValues), callExpr)
+							: callExpr;
+					emitLine(`${indent()}${lhs} = ${rhs}`);
+					idx++;
 				} else {
 					const nonCharGroup: string[] = [];
 					while (idx < rawArgs.length && !isCharExpr(rawArgs[idx])) {
@@ -3051,6 +3069,24 @@ export function convertPseudocodeToGo(source: string): string {
 	// Close main/subprogram cleanly if user omitted `endprogram` (Relaxed Mode)
 	if (inProgram || inSubprogram) {
 		emitLine('}');
+	}
+
+	if (usesReadChar) {
+		bodyLines.push(
+			'',
+			`func ${readCharFnName}(skipSpace bool) rune {`,
+			'\tvar ch rune',
+			'\tvar err error',
+			'\tfor selesai := false; !selesai; {',
+			'\t\tch = 0',
+			'\t\t_, err = fmt.Scanf("%c", &ch)',
+			"\t\tif err != nil || (ch != '\\r' && ch != '\\n' && (!skipSpace || (ch != ' ' && ch != '\\t'))) {",
+			'\t\t\tselesai = true',
+			'\t\t}',
+			'\t}',
+			'\treturn ch',
+			'}'
+		);
 	}
 
 	const header: string[] = ['package main', ''];

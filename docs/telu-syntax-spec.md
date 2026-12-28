@@ -158,7 +158,7 @@ Padanan Go: `const PI float64 = 3.14`, `const NMAX int = 2021`, `const MARKER = 
 
 | Notasi Tel-U | Alias | Padanan Go |
 |---|---|---|
-| `input(x, y)` | `read`, `scan` | `fmt.Scan(&x, &y)` (otomatis `fmt.Scanf("%c", &c)` untuk variabel bertipe `char`) |
+| `input(x, y)` | `read`, `scan` | `fmt.Scan(&x, &y)` (otomatis memakai helper `fmt.Scanf("%c", ...)` bebas newline/CRLF untuk variabel `char`) |
 | `output(x, y)` | `write`, `print` | `fmt.Println(x, y)` (otomatis `string(c)` untuk variabel bertipe `char`) |
 | `len(s)` | — | `len(s)` |
 

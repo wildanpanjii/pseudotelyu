@@ -2974,7 +2974,7 @@ runTest('audit 1a31c8d fix 2 (O2-34): multiline kamus forward function missing -
 	}
 });
 
-runTest('v1.0.1 fix 1 (M26-01): input(...) for char uses fmt.Scanf("%c") and runs Modul 15 char loop without hanging', () => {
+runTest('v1.0.1 fix 1 (M26-01): input(...) for char handles consecutive chars, spaces, post-integer, and Windows CRLF newlines', () => {
 	const singleAndLoopSrc = [
 		'type Huruf : char',
 		'',
@@ -2988,12 +2988,16 @@ runTest('v1.0.1 fix 1 (M26-01): input(...) for char uses fmt.Scanf("%c") and run
 		'    c : char',
 		'    h : Huruf',
 		'    T : array [1..2] of char',
-		'    counter, flag : integer',
+		'    counter, flag, spaces : integer',
 		'algoritma',
 		'    input(c)',
 		'    counter <- 0',
 		'    flag <- 0',
+		'    spaces <- 0',
 		'    while c != \'.\' do',
+		'        if c == \' \' then',
+		'            spaces <- spaces + 1',
+		'        endif',
 		'        if c == \'g\' then',
 		'            flag <- 1',
 		'        else if flag == 1 and c == \'o\' then',
@@ -3006,34 +3010,65 @@ runTest('v1.0.1 fix 1 (M26-01): input(...) for char uses fmt.Scanf("%c") and run
 		'    endwhile',
 		'    bacaChar(T[1])',
 		'    input(h)',
-		'    output(counter, T[1], h)',
+		'    output(counter, spaces, T[1], h)',
 		'endprogram',
 	].join('\n');
 
 	assert.deepEqual(analyzeTeluDocument(singleAndLoopSrc, 'strict'), []);
 	const goCode = convertPseudocodeToGo(singleAndLoopSrc);
-	assert.ok(goCode.includes('fmt.Scanf("%c", &c)'), `Expected fmt.Scanf("%c", &c):\n${goCode}`);
-	assert.ok(goCode.includes('fmt.Scanf("%c", ch)'), `Expected pointer char Scanf without extra &:\n${goCode}`);
-	assert.ok(goCode.includes('fmt.Scanf("%c", &h)'), `Expected type-alias char Scanf:\n${goCode}`);
-	verifyGoProgram('v101-m26-01-char-loop', goCode, '3 Q K', 'Inigolanggolanggo.QK\n');
+	assert.ok(goCode.includes('func readChar(skipSpace bool) rune {'), `Expected readChar helper:\n${goCode}`);
+	assert.ok(goCode.includes('c = readChar(false)'), `Expected c = readChar(false):\n${goCode}`);
+	assert.ok(goCode.includes('*ch = readChar(false)'), `Expected pointer char readChar:\n${goCode}`);
+	assert.ok(goCode.includes('h = Huruf(readChar(false))'), `Expected custom char alias cast:\n${goCode}`);
+	// Consecutive chars + space preservation + Windows CRLF newlines between subsequent char inputs
+	verifyGoProgram('v101-m26-01-char-loop-crlf', goCode, '3 2 Q K', 'Ini go langgolanggo.\r\nQ\r\nK\r\n');
+	verifyGoProgram('v101-m26-01-char-loop-seq', goCode, '3 0 Q K', 'Inigolanggolanggo.QK\n');
 
-	const multiAndMixedSrc = [
-		'program UjiCharMultiMix',
+	// Post-integer char input (Modul 2.5 #3 pattern) + consecutive chars with Windows CRLF & Unix LF
+	const afterIntSrc = [
+		'program UjiCharAfterInt',
 		'kamus',
-		'    a, b, c : char',
-		'    n : integer',
+		'    n1, n2, n3 : integer',
+		'    c1, c2, c3, a, b, m : char',
+		'    readChar : integer',
 		'algoritma',
+		'    readChar <- 7',
+		'    input(n1, n2)',
+		'    input(c1)',
+		'    input(c2)',
+		'    input(c3)',
 		'    input(a, b)',
-		'    input(n, c)',
-		'    output(a, b, n, c)',
+		'    input(n3, m)',
+		'    output(readChar, n1, n2, c1, c2, c3, a, b, n3, m)',
 		'endprogram',
 	].join('\n');
-	assert.deepEqual(analyzeTeluDocument(multiAndMixedSrc, 'strict'), []);
-	const multiGo = convertPseudocodeToGo(multiAndMixedSrc);
-	assert.ok(multiGo.includes('fmt.Scanf("%c %c", &a, &b)'), `Expected %c %c:\n${multiGo}`);
-	assert.ok(multiGo.includes('fmt.Scan(&n)\n\tfmt.Scanf("%c", &c)'), `Expected split Scan + Scanf:\n${multiGo}`);
-	verifyGoProgram('v101-m26-01-char-multi-space', multiGo, 'A b 42 Z', 'A b\n42 Z\n');
-	verifyGoProgram('v101-m26-01-char-multi-newline', multiGo, 'A b 42 Z', 'A b\n42\nZ\n');
+	assert.deepEqual(analyzeTeluDocument(afterIntSrc, 'strict'), []);
+	const afterIntGo = convertPseudocodeToGo(afterIntSrc);
+	assert.ok(
+		afterIntGo.includes('func readChar_(skipSpace bool) rune {'),
+		`Expected collision-safe readChar_ when user declares readChar:\n${afterIntGo}`
+	);
+	// Windows CRLF after integers, consecutive SNO, space-separated A b, CRLF between n3 and m
+	verifyGoProgram(
+		'v101-m26-01-after-int-crlf',
+		afterIntGo,
+		'7 10 20 S N O A b 42 Z',
+		'10 20\r\nSNO\r\nA b\r\n42\r\nZ\r\n'
+	);
+	// Windows CRLF between each individual char + mixed space-separated n3 m + consecutive Ab
+	verifyGoProgram(
+		'v101-m26-01-each-line-crlf',
+		afterIntGo,
+		'7 10 20 S N O A b 42 Z',
+		'10 20\r\nS\r\nN\r\nO\r\nAb\r\n42  Z\r\n'
+	);
+	// Unix LF
+	verifyGoProgram(
+		'v101-m26-01-after-int-lf',
+		afterIntGo,
+		'7 10 20 S N O A b 42 Z',
+		'10 20\nSNO\nA\nb\n42 Z\n'
+	);
 });
 
 runTest('v1.0.1 fix 2 (M26-05): kamus validates variable types; karakter/logikal accepted in relaxed and rejected in strict', () => {
@@ -3074,9 +3109,9 @@ runTest('v1.0.1 fix 2 (M26-05): kamus validates variable types; karakter/logikal
 	const goCode = convertPseudocodeToGo(indoTypesSrc);
 	assert.ok(goCode.includes('var c rune'), `Expected karakter -> rune:\n${goCode}`);
 	assert.ok(goCode.includes('var b bool'), `Expected logikal -> bool:\n${goCode}`);
-	assert.ok(goCode.includes('fmt.Scanf("%c", &c)'), `Expected karakter input to use Scanf %c:\n${goCode}`);
+	assert.ok(goCode.includes('c = readChar(false)'), `Expected karakter input to use readChar:\n${goCode}`);
 	assert.ok(goCode.includes('string(c)'), `Expected karakter output to wrap string(c):\n${goCode}`);
-	verifyGoProgram('v101-m26-05-indo-types', goCode, 'A true', 'A\n');
+	verifyGoProgram('v101-m26-05-indo-types', goCode, 'A true', 'A\r\n');
 
 	const typoKamusSrc = [
 		'program UjiTypoKamus',
