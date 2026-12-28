@@ -1007,7 +1007,9 @@ runTest('converter: converts 02_percabangan_perulangan.alg cleanly', () => {
 	assert.ok(go.includes('if x % 2 == 0 && x > 0 {'));
 	assert.ok(go.includes('} else if x < 0 {'));
 	assert.ok(go.includes('for jumlahGenap > 0 {'));
-	assert.ok(go.includes('if n > 0 {\n\t\t\tbreak'));
+	assert.ok(go.includes('for selesai := false; !selesai; {'));
+	assert.ok(go.includes('if n > 0 {\n\t\t\tselesai = true'));
+	assert.ok(!go.includes('break'), 'repeat-until conversion must not use break');
 	verifyGoProgram('02_percabangan_perulangan.alg', go);
 });
 
@@ -2972,6 +2974,87 @@ runTest('audit 1a31c8d fix 2 (O2-34): multiline kamus forward function missing -
 			`[${mode}] 'hasil' and 'K' must remain declared (no undeclared-variable), got: ${JSON.stringify(issues)}`
 		);
 	}
+});
+
+runTest('repeat-until without break/continue: nested flags, custom boolean type, user selesai collision, and pointer param', () => {
+	const fibAndNestedSrc = [
+		'type Logika : boolean',
+		'',
+		'procedure cekSampai(in/out ok : Logika, in/out cnt : integer)',
+		'algoritma',
+		'    repeat',
+		'        cnt <- cnt + 1',
+		'        if cnt >= 3 then',
+		'            ok <- true',
+		'        endif',
+		'    until ok',
+		'endprocedure',
+		'',
+		'program UjiRepeatNoBreak',
+		'kamus',
+		'    selesai, valid : Logika',
+		'    selesai1, i, j, sum, cnt : integer',
+		'algoritma',
+		'    selesai <- false',
+		'    valid <- false',
+		'    selesai1 <- 10',
+		'    sum <- 0',
+		'    i <- 1',
+		'    repeat',
+		'        j <- 1',
+		'        repeat',
+		'            sum <- sum + i * j',
+		'            j <- j + 1',
+		'        until j > 2',
+		'        i <- i + 1',
+		'        if i > 2 then',
+		'            selesai <- true',
+		'        endif',
+		'    until selesai',
+		'    cnt <- 0',
+		'    cekSampai(valid, cnt)',
+		'    repeat',
+		'        selesai1 <- selesai1 + 1',
+		'    until selesai1 >= 12',
+		'    output(sum, cnt, valid, selesai1)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(fibAndNestedSrc, 'strict'), []);
+	const goCode = convertPseudocodeToGo(fibAndNestedSrc);
+	assert.ok(!/\bbreak\b/.test(goCode), `Generated Go must NOT contain break:\n${goCode}`);
+	assert.ok(!/\bcontinue\b/.test(goCode), `Generated Go must NOT contain continue:\n${goCode}`);
+	assert.ok(goCode.includes('for selesai2 := false; !selesai2; {'), `Expected collision-safe selesai2:\n${goCode}`);
+	assert.ok(goCode.includes('for selesai3 := false; !selesai3; {'), `Expected nested selesai3:\n${goCode}`);
+	assert.ok(goCode.includes('if selesai {\n\t\t\tselesai2 = true'), `Expected custom-bool condition in if:\n${goCode}`);
+	assert.ok(goCode.includes('if *ok {\n\t\t\tselesai2 = true'), `Expected pointer custom-bool condition in if:\n${goCode}`);
+	verifyGoProgram('repeat-no-break-complex', goCode, '9 3 true 12');
+
+	// Standard single + nested repeat without user `selesai` uses `selesai` and `selesai1`
+	const cleanSrc = [
+		'program UjiRepeatStandard',
+		'kamus',
+		'    a, b, total : integer',
+		'algoritma',
+		'    total <- 0',
+		'    a <- 1',
+		'    repeat',
+		'        b <- 1',
+		'        repeat',
+		'            total <- total + 1',
+		'            b <- b + 1',
+		'        until b > 3',
+		'        a <- a + 1',
+		'    until a > 2',
+		'    output(total)',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(cleanSrc, 'strict'), []);
+	const cleanGo = convertPseudocodeToGo(cleanSrc);
+	assert.ok(!/\bbreak\b/.test(cleanGo), `Must NOT contain break:\n${cleanGo}`);
+	assert.ok(cleanGo.includes('for selesai := false; !selesai; {'), `Expected outer selesai:\n${cleanGo}`);
+	assert.ok(cleanGo.includes('for selesai1 := false; !selesai1; {'), `Expected inner selesai1:\n${cleanGo}`);
+	verifyGoProgram('repeat-no-break-standard', cleanGo, '6');
 });
 
 console.log('\nAll Tel-U Pseudocode tests passed!');
