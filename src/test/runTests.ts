@@ -3310,4 +3310,87 @@ runTest('v1.0.1 fix 6 (O2-36): named real alias (Desimal) assigned/returned into
 	verifyGoProgram('v101-o2-36-desimal-to-real', goCode, '3.5\n2.5 3.5 3.5 4 -2.5 12.25 5 2.5 2.5 3.5');
 });
 
+runTest('v1.0.1 fix 7 (O2-38 & O2-39): integer(3.9) / fractional const casts compile and const LETTER = char(65) prints A', () => {
+	const src = [
+		'const PI = 3.14',
+		'constant HALF : real = 1 / 2',
+		'const TRUNC_LIT = integer(3.9)',
+		'const TRUNC_PI : integer = int(PI + 1.5)',
+		'const LETTER = char(65)',
+		'const NEXT_LETTER = \'A\' + 1',
+		'const COPY_LETTER = LETTER',
+		'',
+		'program UjiO238O239',
+		'kamus',
+		'    a, b, c, d, e : integer',
+		'    f : real',
+		'    T : array [1..TRUNC_LIT] of integer',
+		'algoritma',
+		'    a <- integer(3.9)',
+		'    b <- integer(-3.9)',
+		'    c <- int(PI)',
+		'    d <- integer(HALF + 2.4)',
+		'    e <- integer(2.5 ^ 2)',
+		'    f <- integer(3.9) + 0.5',
+		'    T[TRUNC_LIT] <- 77',
+		'    output(a, b, c, d, e, f, TRUNC_LIT, TRUNC_PI, T[3], LETTER, NEXT_LETTER, COPY_LETTER)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('a = int(3)'), `Expected integer(3.9) -> int(3):\n${goCode}`);
+	assert.ok(goCode.includes('b = int(-3)'), `Expected integer(-3.9) -> int(-3):\n${goCode}`);
+	assert.ok(goCode.includes('c = int(3)'), `Expected int(PI) -> int(3):\n${goCode}`);
+	assert.ok(goCode.includes('e = int(6)'), `Expected integer(2.5 ^ 2) -> int(6):\n${goCode}`);
+	assert.ok(!goCode.includes('"math"'), `Constant integer(2.5 ^ 2) must not emit unused math import:\n${goCode}`);
+	assert.ok(goCode.includes('string(LETTER)'), `Expected const LETTER = char(65) wrapped in string(LETTER):\n${goCode}`);
+	assert.ok(goCode.includes('string(NEXT_LETTER)'), `Expected const NEXT_LETTER wrapped in string():\n${goCode}`);
+	assert.ok(goCode.includes('string(COPY_LETTER)'), `Expected const COPY_LETTER wrapped in string():\n${goCode}`);
+	verifyGoProgram('v101-o2-38-o2-39', goCode, '3 -3 3 2 6 3.5 3 4 77 A B A');
+});
+
+runTest('v1.0.1 fix 8 (M26-11): docs/telu-syntax-spec.md matches strict vs relaxed rules empirically', () => {
+	const specPath = path.resolve(__dirname, '..', '..', 'docs', 'telu-syntax-spec.md');
+	const specText = fs.readFileSync(specPath, 'utf8');
+	assert.ok(specText.includes('`<-`, `←`, maupun `=`'), 'Spec must document unified assignment operators in strict mode');
+	assert.ok(specText.includes('`karakter` → `char`, `logikal` → `boolean`'), 'Spec must document relaxed Indonesian type aliases');
+	assert.ok(specText.includes('const MARKER = "AKHIR"'), 'Spec must document untyped constants');
+	assert.ok(specText.includes('integer(x)'), 'Spec must document Tel-U casting');
+
+	// Verify strict vs relaxed behavior matches the spec
+	const unifiedStrictSrc = [
+		'program UjiSpecM2611',
+		'kamus',
+		'    const K = 10',
+		'    x : integer',
+		'algoritma',
+		'    x = K',
+		'    if x == 10 then',
+		'        print(x)',
+		'    elseif x == 20 then',
+		'        write(x)',
+		'    endif',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(unifiedStrictSrc, 'strict'), [], 'Unified =/const/print/elseif must pass strict mode per updated spec');
+	assert.deepEqual(analyzeTeluDocument(unifiedStrictSrc, 'relaxed'), [], 'Unified =/const/print/elseif must pass relaxed mode per updated spec');
+
+	// Strict rejects missing endprogram & karakter/logikal; relaxed accepts both
+	const relaxedOnlySrc = [
+		'program UjiRelaxedOnly',
+		'kamus',
+		'    c : karakter',
+		'    ok : logikal',
+		'algoritma',
+		'    c = \'A\'',
+		'    ok = true',
+		'    output(c, ok)',
+	].join('\n');
+	const strictIssues = analyzeTeluDocument(relaxedOnlySrc, 'strict');
+	assert.ok(strictIssues.some((i) => i.code === 'unclosed-block'), 'Strict must require endprogram');
+	assert.ok(strictIssues.some((i) => i.code === 'non-standard-type'), 'Strict must flag karakter/logikal');
+	assert.deepEqual(analyzeTeluDocument(relaxedOnlySrc, 'relaxed'), [], 'Relaxed must accept missing endprogram and karakter/logikal');
+});
+
 console.log('\nAll Tel-U Pseudocode tests passed!');
