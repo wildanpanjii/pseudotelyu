@@ -1,17 +1,20 @@
 import * as vscode from 'vscode';
-import { extractHoverTokenFromLine, findSyntaxEntry, SyntaxEntry } from '../rules/teluSyntax';
+import { extractHoverTokenAtPosition, findSyntaxEntry, SyntaxEntry } from '../rules/teluSyntax';
 import { getStudyMode } from './diagnosticsProvider';
 
 /**
- * Resolves the token under the cursor, handling multi-character operators (`<-`, `->`, `!=`)
- * and composite Tel-U keywords (`in/out`, `else if`, `depend on`) with context-sensitive guards.
+ * Resolves the token under the cursor with full document awareness (ignores comments/strings
+ * and suppresses switch/control hover on variable declarations in `kamus`/`struct`).
  */
 function extractTokenAtPosition(
 	document: vscode.TextDocument,
 	position: vscode.Position
 ): { token: string; range: vscode.Range } | undefined {
-	const lineText = document.lineAt(position.line).text;
-	const resolved = extractHoverTokenFromLine(lineText, position.character);
+	const resolved = extractHoverTokenAtPosition(
+		document.getText(),
+		position.line,
+		position.character
+	);
 	if (!resolved) {
 		return undefined;
 	}

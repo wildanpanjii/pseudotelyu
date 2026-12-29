@@ -5,6 +5,7 @@ import { convertPseudocodeToGo } from './converter/goConverter';
 import { TeluCompletionProvider } from './providers/completionProvider';
 import { getStudyMode, updateDiagnostics } from './providers/diagnosticsProvider';
 import { TeluHoverProvider } from './providers/hoverProvider';
+import { TeluOnTypeFormattingProvider } from './providers/onTypeFormattingProvider';
 import {
 	ConfigScope,
 	decideChildScopeAction,
@@ -28,6 +29,13 @@ export function activate(context: vscode.ExtensionContext): void {
 	const hoverProvider = vscode.languages.registerHoverProvider(
 		selector,
 		new TeluHoverProvider()
+	);
+
+	const onTypeFormattingProvider = vscode.languages.registerOnTypeFormattingEditProvider(
+		selector,
+		new TeluOnTypeFormattingProvider(),
+		'\n',
+		':'
 	);
 
 	const diagnosticCollection = vscode.languages.createDiagnosticCollection(LANGUAGE_ID);
@@ -531,6 +539,7 @@ export function activate(context: vscode.ExtensionContext): void {
 	context.subscriptions.push(
 		completionProvider,
 		hoverProvider,
+		onTypeFormattingProvider,
 		diagnosticCollection,
 		convertStatusBar,
 		studyModeStatusBar,

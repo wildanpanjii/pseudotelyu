@@ -200,7 +200,7 @@ depend on indeks
         batasB <- 0
 end
 ```
-*(Bentuk dengan tanda kurung `depend on (ekspresi)`, cabang `default :`, serta penutup `endcase` juga didukung penuh.)*
+*(Bentuk dengan tanda kurung `depend on (ekspresi)` maupun tanpa spasi `depend on(ekspresi)`, cabang `default :`, serta penutup `endcase` juga didukung penuh. Nilai kasus dalam satu blok `depend on` harus unik.)*
 
 Padanan Go (tanpa `break`/`continue`):
 ```go

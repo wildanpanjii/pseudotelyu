@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { convertPseudocodeToGo, convertTeluTypeToGo } from '../converter/goConverter';
 import { analyzeTeluDocument } from '../providers/diagnosticsAnalyzer';
+import { computeOnTypeIndentEdits } from '../rules/dependOnFormatter';
 import {
 	decideChildScopeAction,
 	InlineSuggestBackup,
@@ -14,6 +15,7 @@ import {
 import { loadSnippetDefs } from '../rules/snippetLoader';
 import {
 	ALL_SYNTAX_ENTRIES,
+	extractHoverTokenAtPosition,
 	extractHoverTokenFromLine,
 	findSyntaxEntry,
 	isKeywordManagedBySnippets,
@@ -3313,6 +3315,386 @@ runTest('v1.1.0 depend on (5/5): legacy identifiers (depend/on/end/otherwise/def
 			`'${kw}' must stay suggested in algoritma without duplicating Orang 1 snippets`
 		);
 	}
+});
+
+runTest('v1.1.0 audit #55-58 (O2-41 & O2-40): depend on(x) without space and variable `end` in expressions/case labels build & run', () => {
+	const src = [
+		'type Data <',
+		'    end : integer',
+		'>',
+		'',
+		'program UjiO241O240',
+		'kamus',
+		'    x, end, res : integer',
+		'    data : Data',
+		'algoritma',
+		'    input(x)',
+		'    end <- 2',
+		'    data.end <- 3',
+		'    res <- 0',
+		'    depend on(x)',
+		'        1 : res <- 10',
+		'        end : res <- 20',
+		'        otherwise : res <- 30',
+		'    end',
+		'    depend on x',
+		'        1 : end <- end + 0',
+		'        otherwise : end <- end',
+		'    end',
+		'    depend on end',
+		'        2 : res <- res + 1',
+		'        otherwise : res <- res + 100',
+		'    end',
+		'    depend on data.end',
+		'        3 : res <- res + 2',
+		'        otherwise : res <- res + 200',
+		'    endcase',
+		'    depend on x + end',
+		'        3 : res <- res + 4',
+		'        4 : res <- res + 8',
+		'        otherwise : res <- res + 400',
+		'    end',
+		'    depend on((x + 1) mod 2) // end',
+		'        0 : res <- res + 16',
+		'        1 : res <- res + 32',
+		'    end',
+		'    output(res)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	assert.deepEqual(analyzeTeluDocument(src, 'relaxed'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(!goCode.includes('TODO:'), `depend on(x) and depend on end must not emit TODO:\n${goCode}`);
+	assert.ok(goCode.includes('switch x {'), `depend on(x) must emit switch x {:\n${goCode}`);
+	assert.ok(goCode.includes('switch end {'), `depend on end must emit switch end {:\n${goCode}`);
+	assert.ok(goCode.includes('switch data.end {'), `depend on data.end must emit switch data.end {:\n${goCode}`);
+	assert.ok(goCode.includes('switch x + end {'), `depend on x + end must emit switch x + end {:\n${goCode}`);
+	assert.ok(goCode.includes('switch (x + 1) % 2 {'), `depend on((x + 1) mod 2) must emit switch:\n${goCode}`);
+	// x=1 -> 10 + 1 + 2 + 4 + 16 = 33
+	verifyGoProgram('v110-o241-o240-x1', goCode, '33', '1\n');
+	// x=2 -> 20 + 1 + 2 + 8 + 32 = 63
+	verifyGoProgram('v110-o241-o240-x2', goCode, '63', '2\n');
+
+	// Actual inline block `depend on x end` and `depend on x 1 : output(1) end` must still be flagged
+	for (const bad of [
+		'program P\nkamus\n    x : integer\nalgoritma\n    depend on x end\nendprogram',
+		'program P\nkamus\n    x : integer\nalgoritma\n    depend on x 1 : output(1) end\nendprogram',
+	]) {
+		assert.ok(
+			analyzeTeluDocument(bad, 'strict').some((i) => i.code === 'inline-block'),
+			`Inline depend on block must still be flagged: ${bad}`
+		);
+	}
+});
+
+runTest('v1.1.0 audit #55-58 (O2-42): linter catches duplicate case labels across branches, multi-value commas, and constants', () => {
+	const dupCases = [
+		{
+			name: 'duplicate integer branch',
+			doc: 'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x\n        1 : output(1)\n        1 : output(2)\n    end\nendprogram',
+		},
+		{
+			name: 'duplicate across multi-value comma',
+			doc: 'program P\nkamus\n    x : integer\nalgoritma\n    x <- 2\n    depend on x\n        1, 2 : output(1)\n        2, 3 : output(2)\n    end\nendprogram',
+		},
+		{
+			name: 'duplicate on same line',
+			doc: 'program P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x\n        1, (1) : output(1)\n    end\nendprogram',
+		},
+		{
+			name: 'duplicate string literal',
+			doc: 'program P\nkamus\n    s : string\nalgoritma\n    s <- "a"\n    depend on s\n        "a" : output(1)\n        "a" : output(2)\n    end\nendprogram',
+		},
+		{
+			name: 'duplicate char literal',
+			doc: 'program P\nkamus\n    c : char\nalgoritma\n    c <- \'A\'\n    depend on c\n        \'A\' : output(1)\n        \'A\' : output(2)\n    end\nendprogram',
+		},
+		{
+			name: 'duplicate via constant value',
+			doc: 'constant SATU : integer = 1\nprogram P\nkamus\n    x : integer\nalgoritma\n    x <- 1\n    depend on x\n        SATU : output(1)\n        1 : output(2)\n    end\nendprogram',
+		},
+		{
+			name: 'duplicate via constant arithmetic expression',
+			doc: 'constant SATU : integer = 1\nprogram P\nkamus\n    x : integer\nalgoritma\n    x <- 2\n    depend on x\n        SATU + 1 : output(1)\n        2 : output(2)\n    end\nendprogram',
+		},
+	];
+
+	for (const tc of dupCases) {
+		for (const mode of ['strict', 'relaxed'] as const) {
+			const issues = analyzeTeluDocument(tc.doc, mode);
+			assert.ok(
+				issues.some((i) => i.code === 'duplicate-case-label' && i.severity === 'error'),
+				`[${mode}] ${tc.name} must flag duplicate-case-label, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+
+	// Nested depend on with same case value `1`, case-sensitive `"a"` vs `"A"`, and shadowed global constant must remain valid
+	const validDistinct = [
+		'constant SATU : integer = 1',
+		'function f() -> integer',
+		'kamus',
+		'    constant SATU : integer = 2',
+		'algoritma',
+		'    return SATU',
+		'endfunction',
+		'program P',
+		'kamus',
+		'    x, y, SATU : integer',
+		'    s : string',
+		'algoritma',
+		'    x <- 1',
+		'    y <- 1',
+		'    SATU <- 9',
+		'    s <- "A"',
+		'    depend on x',
+		'        SATU : output(0)',
+		'        1 :',
+		'            depend on y',
+		'                1 : output(1)',
+		'            end',
+		'        2 : output(2)',
+		'    end',
+		'    depend on s',
+		'        "a" : output(1)',
+		'        "A" : output(2)',
+		'    end',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(validDistinct, 'strict'), []);
+});
+
+runTest('v1.1.0 audit #55-58 (O2-43): hover suppressed in variable declarations, comments (single & multiline), and strings', () => {
+	const doc = [
+		'type Ukuran : integer',
+		'type End <',
+		'    default : Ukuran',
+		'    otherwise : Ukuran',
+		'>',
+		'program UjiHoverCtx',
+		'kamus',
+		'    default : Ukuran',
+		'    otherwise : Ukuran',
+		'    end : End',
+		'    endcase : integer',
+		'    s : string',
+		'algoritma',
+		'    // depend on x otherwise : end endcase if',
+		'    { depend on x',
+		'      otherwise : end endcase }',
+		'    /* depend on x default : end */',
+		'    s <- "depend on x otherwise : end endcase"',
+		'    depend on(default)',
+		'        1 : output("if then end")',
+		'        otherwise : output(0)',
+		'    end',
+		'    depend on end.default',
+		'        default : output(default)',
+		'    endcase',
+		'endprogram',
+	].join('\n');
+
+	// Suppressed on type/struct/kamus variable names & custom type `End`
+	assert.equal(extractHoverTokenAtPosition(doc, 1, 6), undefined, 'struct name End must not trigger hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 2, 6), undefined, 'struct field default must not trigger hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 3, 6), undefined, 'struct field otherwise must not trigger hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 7, 6), undefined, 'kamus default : Ukuran must not trigger hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 8, 6), undefined, 'kamus otherwise : Ukuran must not trigger hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 9, 5), undefined, 'kamus end : End (var) must not trigger hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 9, 11), undefined, 'kamus end : End (type) must not trigger end hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 10, 6), undefined, 'kamus endcase : integer must not trigger hover');
+	// Hovering `integer` after `:` in kamus still works!
+	assert.equal(extractHoverTokenAtPosition(doc, 10, 16)?.token, 'integer');
+
+	// Suppressed inside single-line //, multiline { ... }, /* ... */, and string literals
+	assert.equal(extractHoverTokenAtPosition(doc, 13, 10), undefined, '// comment depend on must not trigger hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 14, 10), undefined, '{ comment depend on must not trigger hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 15, 10), undefined, 'multiline { comment otherwise must not trigger hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 16, 10), undefined, '/* comment depend on must not trigger hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 17, 13), undefined, 'string literal depend on must not trigger hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 19, 21), undefined, 'string literal if must not trigger hover');
+
+	// Still works on real depend on / otherwise / default / end / endcase in algoritma, while suppressing variable uses!
+	assert.equal(extractHoverTokenAtPosition(doc, 18, 6)?.token, 'depend on', 'real depend on(default) must hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 18, 16), undefined, 'variable default inside depend on(default) must not hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 20, 10)?.token, 'otherwise', 'real otherwise : must hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 21, 5)?.token, 'end', 'real closing end must hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 22, 16), undefined, 'variable end in depend on end.default must not hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 22, 20), undefined, 'field default in depend on end.default must not hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 23, 10)?.token, 'default', 'real default : case label must hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 23, 27), undefined, 'variable default inside output(default) after default : must not hover');
+	assert.equal(extractHoverTokenAtPosition(doc, 24, 6)?.token, 'endcase', 'real closing endcase must hover');
+});
+
+runTest('v1.1.0 audit #55-58 (O1-09): OnTypeFormattingEditProvider indents actions, next labels, nested blocks, end/endcase, and keeps vars/comments/strings safe', () => {
+	const tab = '    ';
+	const applyEdits = (lines: string[], lineIdx: number, ch: string): string[] => {
+		const out = [...lines];
+		const edits = computeOnTypeIndentEdits(out, lineIdx, ch, tab);
+		for (const e of edits) {
+			out[e.line] = e.newIndent + out[e.line].slice(e.oldIndentLen);
+		}
+		return out;
+	};
+
+	// 1. Multiline first action, second action (countering indentNextLinePattern snap-back), and next label on `:`
+	let lines = [
+		'program UjiIndent',
+		'kamus',
+		'    x, y, end, endValue : integer',
+		'algoritma',
+		'    depend on x',
+		'        1 :',
+		'        ', // simulated Enter after `1 :`
+	];
+	lines = applyEdits(lines, 6, '\n');
+	assert.equal(lines[6], '            ', 'Action 1 after `1 :` must indent to level 3 (12 spaces)');
+
+	// Action 2 after Action 1 (even if VS Code snapped back to 8 spaces)
+	lines[6] = '            y <- 1';
+	lines.push('        ');
+	lines = applyEdits(lines, 7, '\n');
+	assert.equal(lines[7], '            ', 'Action 2 after Action 1 must stay at level 3 (12 spaces)');
+
+	// Variable `end <- 10` and `endValue <- 5` inside branch must NOT dedent!
+	lines[7] = '            end <- 10';
+	lines.push('            ');
+	lines = applyEdits(lines, 8, '\n');
+	assert.equal(lines[7], '            end <- 10', 'Assignment to variable `end` must not dedent');
+	assert.equal(lines[8], '            ', 'Line after `end <- 10` must stay at action indent');
+
+	lines[8] = '            endValue <- 5';
+	lines.push('            ');
+	lines = applyEdits(lines, 9, '\n');
+	assert.equal(lines[8], '            endValue <- 5', 'Assignment to `endValue` must not dedent');
+	assert.equal(lines[9], '            ', 'Line after `endValue <- 5` must stay at action indent');
+
+	// Comment & string containing `:` must NOT dedent on `:`!
+	lines[9] = '            // catatan:';
+	assert.deepEqual(computeOnTypeIndentEdits(lines, 9, ':', tab), [], 'Comment ending with : must not trigger dedent');
+	lines[9] = '            output("label:")';
+	assert.deepEqual(computeOnTypeIndentEdits(lines, 9, ':', tab), [], 'String containing : must not trigger dedent');
+
+	// Typing `:` on next label `2 :` (and char/string label `'A' :` / `otherwise :`) dedents from 12 -> 8 spaces
+	lines[9] = '            2 :';
+	lines = applyEdits(lines, 9, ':');
+	assert.equal(lines[9], '        2 :', 'Next case label `2 :` must dedent to level 2 (8 spaces)');
+
+	lines[9] = "            'A' :";
+	lines = applyEdits(lines, 9, ':');
+	assert.equal(lines[9], "        'A' :", "Char case label `'A' :` must dedent to level 2 (8 spaces)");
+
+	lines[9] = '            otherwise :';
+	lines = applyEdits(lines, 9, ':');
+	assert.equal(lines[9], '        otherwise :', '`otherwise :` must dedent to level 2 (8 spaces)');
+
+	// Nested `if` + nested `depend on` inside branch, then closing inner `end` and outer `end` / `endcase`
+	let nested = [
+		'program UjiNestedIndent',
+		'kamus',
+		'    x, y : integer',
+		'algoritma',
+		'    depend on x',
+		'        1 :',
+		'            if y > 0 then',
+		'                output(1)',
+		'                endif',
+		'                ', // Enter after `endif`
+	];
+	nested = applyEdits(nested, 9, '\n');
+	assert.equal(nested[8], '            endif', 'Nested endif must align with if (12 spaces)');
+	assert.equal(nested[9], '            ', 'Line after nested endif returns to case body (12 spaces)');
+
+	nested[9] = '            depend on y';
+	nested.push('            '); // Enter after inner `depend on y`
+	nested = applyEdits(nested, 10, '\n');
+	assert.equal(nested[10], '                ', 'Inner depend on label starts at 16 spaces');
+
+	nested[10] = '                10 :';
+	nested.push('                '); // Enter after inner `10 :`
+	nested = applyEdits(nested, 11, '\n');
+	assert.equal(nested[11], '                    ', 'Inner case body starts at 20 spaces');
+
+	nested[11] = '                    output(10)';
+	nested.push('                    end'); // Inner `end` typed at 20 spaces
+	nested.push('                    '); // Enter after inner `end`
+	nested = applyEdits(nested, 13, '\n');
+	assert.equal(nested[12], '            end', 'Inner `end` aligns with inner `depend on y` (12 spaces)');
+	assert.equal(nested[13], '            ', 'Line after inner `end` aligns with outer case body (12 spaces)');
+
+	nested[13] = '            end'; // Outer `end` typed at 12 spaces
+	nested.push('            '); // Enter after outer `end`
+	nested = applyEdits(nested, 14, '\n');
+	assert.equal(nested[13], '    end', 'Outer `end` aligns with outer `depend on x` (4 spaces)');
+	assert.equal(nested[14], '    ', 'Line after outer `end` aligns with `depend on x` (4 spaces)');
+
+	// Outer `endcase` typed at 8 spaces (after VS Code single-level decreaseIndentPattern) snaps all the way to 4 spaces!
+	nested[13] = '        endcase';
+	nested[14] = '        ';
+	nested = applyEdits(nested, 14, '\n');
+	assert.equal(nested[13], '    endcase', 'Outer `endcase` aligns with outer `depend on x` (4 spaces)');
+	assert.equal(nested[14], '    ', 'Line after outer `endcase` aligns with `depend on x` (4 spaces)');
+
+	// Inline branch `1 : output(1)` followed by Enter lands at caseLabelIndent (8 spaces) ready for `2 :`
+	let inlineCase = [
+		'program UjiInline',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    depend on x',
+		'        1 : output(1)',
+		'            ',
+	];
+	inlineCase = applyEdits(inlineCase, 6, '\n');
+	assert.equal(inlineCase[6], '        ', 'Line after inline case `1 : output(1)` aligns at label indent (8 spaces)');
+
+	// Outside depend on (e.g. kamus `default : Ukuran` or normal `if`), formatter emits 0 edits
+	const outsideLines = [
+		'program UjiKamus',
+		'kamus',
+		'    default : Ukuran',
+		'algoritma',
+		'    if x > 0 then',
+		'        output(1)',
+	];
+	assert.deepEqual(computeOnTypeIndentEdits(outsideLines, 2, ':', tab), [], 'kamus `default : Ukuran` must emit 0 edits');
+	assert.deepEqual(computeOnTypeIndentEdits(outsideLines, 5, '\n', tab), [], 'Normal code outside depend on must emit 0 edits');
+
+	// `depend on(x)`, `depend on end`, `depend on data.end`, and `depend on x // end` all open indent cleanly
+	for (const header of ['    depend on(x)', '    depend on end', '    depend on data.end', '    depend on x // end']) {
+		const hdrLines = ['program P', 'kamus', '    x, end : integer', 'algoritma', header, '    '];
+		const res = applyEdits(hdrLines, 5, '\n');
+		assert.equal(res[5], '        ', `Enter after '${header.trim()}' must indent to 8 spaces`);
+	}
+
+	// Typing `:` inside a string after an already-typed case label must NOT trigger dedent when cursorCol is past case colon
+	const colonInsideStrLines = [
+		'program P',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    depend on x',
+		'            1 : output("a:',
+	];
+	assert.deepEqual(
+		computeOnTypeIndentEdits(colonInsideStrLines, 5, ':', tab, colonInsideStrLines[5].length),
+		[],
+		'Typing `:` inside a string on an existing case line must emit 0 edits'
+	);
+
+	// Guard: extension must NEVER mutate user's `editor.formatOnType` setting, and OnTypeFormattingProvider disables itself in Exam Mode
+	const repoRoot = path.resolve(__dirname, '..', '..');
+	const extSrc = fs.readFileSync(path.join(repoRoot, 'src', 'extension.ts'), 'utf8');
+	assert.ok(!extSrc.includes('formatOnType'), 'extension.ts must never mutate editor.formatOnType');
+	const fmtSrc = fs.readFileSync(
+		path.join(repoRoot, 'src', 'providers', 'onTypeFormattingProvider.ts'),
+		'utf8'
+	);
+	assert.ok(
+		fmtSrc.includes("getStudyMode(document.uri) === 'exam'"),
+		'TeluOnTypeFormattingProvider must return [] in Exam Mode'
+	);
 });
 
 console.log('\nAll Tel-U Pseudocode tests passed!');

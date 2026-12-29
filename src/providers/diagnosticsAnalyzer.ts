@@ -27,6 +27,7 @@ interface OpenBlock {
 	hasAlgoritma?: boolean;
 	hasCase?: boolean;
 	hasDefault?: boolean;
+	seenCaseValues?: Map<string, number>;
 }
 
 const OPENER_TO_PAIR = new Map(BLOCK_PAIRS.map((p) => [p.open, p]));
@@ -72,6 +73,257 @@ function findTopLevelCaseColon(maskedLine: string): number {
 		}
 	}
 	return -1;
+}
+
+/** Returns true only when `depend on` has an inline case/closer on the same line (not valid expressions ending with identifier `end` like `depend on end`, `depend on data.end`, `depend on x + end`) */
+function hasInlineDependClose(restMasked: string): boolean {
+	if (findTopLevelCaseColon(restMasked) !== -1) {
+		return true;
+	}
+	const m = /^(.+?)\s+(?:end|endcase)\s*$/i.exec(restMasked.trim());
+	if (!m) {
+		return false;
+	}
+	const before = m[1].trimEnd();
+	if (!before) {
+		return false;
+	}
+	if (/[+\-*/%&|^<>=!.,([\s]$/.test(before)) {
+		return false;
+	}
+	if (/\b(?:div|mod|and|or|not)$/i.test(before)) {
+		return false;
+	}
+	return true;
+}
+
+/** Peels matching outer parentheses outside quotes */
+function stripCaseOuterParens(expr: string): string {
+	let s = expr.trim();
+	while (s.startsWith('(') && s.endsWith(')')) {
+		let depth = 0;
+		let quote: '"' | "'" | null = null;
+		let wrapsWhole = true;
+		for (let i = 0; i < s.length; i++) {
+			const ch = s[i];
+			if (quote) {
+				if (ch === '\\' && i + 1 < s.length) {
+					i++;
+					continue;
+				}
+				if (ch === quote) {
+					quote = null;
+				}
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				quote = ch;
+			} else if (ch === '(') {
+				depth++;
+			} else if (ch === ')') {
+				depth--;
+				if (depth === 0 && i < s.length - 1) {
+					wrapsWhole = false;
+					break;
+				}
+			}
+		}
+		if (!wrapsWhole) {
+			break;
+		}
+		s = s.slice(1, -1).trim();
+	}
+	return s;
+}
+
+/** Evaluates simple numeric constant expressions (+, -, *, /, div, mod, parens, constants) for duplicate `depend on` case detection (O2-42) */
+function tryEvalSimpleCaseNumber(
+	rawExpr: string,
+	constNumericValues: ReadonlyMap<string, number>
+): number | undefined {
+	const s = stripCaseOuterParens(rawExpr);
+	if (!s) {
+		return undefined;
+	}
+	const tokens: ({ kind: 'num'; val: number } | { kind: 'op'; val: string })[] = [];
+	let i = 0;
+	while (i < s.length) {
+		const ch = s[i];
+		if (/\s/.test(ch)) {
+			i++;
+			continue;
+		}
+		if ('+-*/()'.includes(ch)) {
+			tokens.push({ kind: 'op', val: ch });
+			i++;
+			continue;
+		}
+		const numMatch = /^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(s.slice(i));
+		if (numMatch) {
+			const n = Number(numMatch[0]);
+			if (!Number.isFinite(n)) {
+				return undefined;
+			}
+			tokens.push({ kind: 'num', val: n });
+			i += numMatch[0].length;
+			continue;
+		}
+		const idMatch = /^[A-Za-z_]\w*/.exec(s.slice(i));
+		if (idMatch) {
+			const word = idMatch[0];
+			const low = word.toLowerCase();
+			if (low === 'div' || low === 'mod') {
+				tokens.push({ kind: 'op', val: low });
+			} else {
+				const cVal = constNumericValues.get(word);
+				if (cVal === undefined) {
+					return undefined;
+				}
+				tokens.push({ kind: 'num', val: cVal });
+			}
+			i += word.length;
+			continue;
+		}
+		return undefined;
+	}
+	if (tokens.length === 0) {
+		return undefined;
+	}
+
+	let pos = 0;
+	const parseExpr = (): number | undefined => {
+		let left = parseTerm();
+		if (left === undefined) {
+			return undefined;
+		}
+		while (pos < tokens.length && tokens[pos].kind === 'op' && (tokens[pos].val === '+' || tokens[pos].val === '-')) {
+			const op = tokens[pos++].val;
+			const right = parseTerm();
+			if (right === undefined) {
+				return undefined;
+			}
+			left = op === '+' ? left + right : left - right;
+		}
+		return left;
+	};
+	const parseTerm = (): number | undefined => {
+		let left = parseUnary();
+		if (left === undefined) {
+			return undefined;
+		}
+		while (
+			pos < tokens.length &&
+			tokens[pos].kind === 'op' &&
+			(tokens[pos].val === '*' || tokens[pos].val === '/' || tokens[pos].val === 'div' || tokens[pos].val === 'mod')
+		) {
+			const op = tokens[pos++].val;
+			const right = parseUnary();
+			if (right === undefined) {
+				return undefined;
+			}
+			if (op === '*') {
+				left *= right;
+			} else {
+				if (right === 0) {
+					return undefined;
+				}
+				if (op === '/') {
+					left /= right;
+				} else if (op === 'div') {
+					left = Math.trunc(left / right);
+				} else {
+					left %= right;
+				}
+			}
+		}
+		return left;
+	};
+	const parseUnary = (): number | undefined => {
+		if (pos < tokens.length && tokens[pos].kind === 'op' && (tokens[pos].val === '+' || tokens[pos].val === '-')) {
+			const op = tokens[pos++].val;
+			const v = parseUnary();
+			if (v === undefined) {
+				return undefined;
+			}
+			return op === '-' ? -v : v;
+		}
+		return parsePrimary();
+	};
+	const parsePrimary = (): number | undefined => {
+		if (pos >= tokens.length) {
+			return undefined;
+		}
+		const tok = tokens[pos];
+		if (tok.kind === 'num') {
+			pos++;
+			return tok.val;
+		}
+		if (tok.kind === 'op' && tok.val === '(') {
+			pos++;
+			const inner = parseExpr();
+			if (inner === undefined || pos >= tokens.length || tokens[pos].kind !== 'op' || tokens[pos].val !== ')') {
+				return undefined;
+			}
+			pos++;
+			return inner;
+		}
+		return undefined;
+	};
+
+	const result = parseExpr();
+	if (result === undefined || pos !== tokens.length || !Number.isFinite(result)) {
+		return undefined;
+	}
+	return result;
+}
+
+/** Produces a canonical duplicate-detection key for a `depend on` case value (O2-42) */
+function canonicalizeCaseValue(
+	rawItem: string,
+	constNumericValues: ReadonlyMap<string, number>,
+	constLiteralValues: ReadonlyMap<string, string>
+): string {
+	const s = stripCaseOuterParens(rawItem);
+	if (/^"(?:\\.|[^"\\])*"$/.test(s)) {
+		return `str:${s}`;
+	}
+	if (/^'(?:\\.|[^'\\])*'$/.test(s)) {
+		return `char:${s}`;
+	}
+	if (/^(?:true|false)$/i.test(s)) {
+		return `bool:${s.toLowerCase()}`;
+	}
+	if (/^[A-Za-z_]\w*$/.test(s) && constLiteralValues.has(s)) {
+		return constLiteralValues.get(s)!;
+	}
+	const numVal = tryEvalSimpleCaseNumber(s, constNumericValues);
+	if (numVal !== undefined) {
+		return `num:${Object.is(numVal, -0) ? 0 : numVal}`;
+	}
+	// Compact whitespace outside string/char literals for general expressions (e.g. `a + 1` vs `a+1`)
+	let compact = '';
+	let quote: '"' | "'" | null = null;
+	for (let i = 0; i < s.length; i++) {
+		const ch = s[i];
+		if (quote) {
+			compact += ch;
+			if (ch === '\\' && i + 1 < s.length) {
+				compact += s[++i];
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			compact += ch;
+		} else if (!/\s/.test(ch)) {
+			compact += ch;
+		}
+	}
+	return `expr:${compact}`;
 }
 
 /** Splits a masked case-label slice by top-level commas, returning absolute `[start, end)` ranges */
@@ -325,7 +577,8 @@ function looksLikeInstruction(
 	declaredProcedures: ReadonlySet<string>
 ): boolean {
 	return (
-		/^(if|else|elseif|while|for|repeat|until|return|depend\s+on)\b/i.test(trimmed) ||
+		/^(if|else|elseif|while|for|repeat|until|return)\b/i.test(trimmed) ||
+		/^depend\s+on(?:\s+|\()/i.test(trimmed) ||
 		/^[A-Za-z_]\w*\s*\(/.test(trimmed) ||
 		/(?:<-|←|=)/.test(trimmed) ||
 		(/^[A-Za-z_]\w*$/.test(trimmed) && declaredProcedures.has(trimmed))
@@ -1544,10 +1797,14 @@ export function analyzeTeluDocument(
 	const blockStack: OpenBlock[] = [];
 
 	const globalDeclared = new Set<string>();
+	const globalConstNumeric = new Map<string, number>();
+	const globalConstLiteral = new Map<string, string>();
 	const knownTypes = collectDeclaredTypeNames(maskedLines);
 	const declaredProcedures = collectDeclaredProcedureNames(maskedLines);
 	const allSubprograms = collectAllSubprogramNames(maskedLines);
 	let scopeDeclared = new Set<string>();
+	let scopeConstNumeric = new Map<string, number>();
+	let scopeConstLiteral = new Map<string, string>();
 	let currentSection: 'top' | 'kamus' | 'algoritma' = 'top';
 	let currentUnit: 'none' | 'program' | 'procedure' | 'function' = 'none';
 	let sawKamusInProgram = false;
@@ -1976,13 +2233,60 @@ export function analyzeTeluDocument(
 
 		const constMatch = /^(?:constant|const)\s+([A-Za-z_]\w*)\b/i.exec(trimmed);
 		if (constMatch) {
+			const cName = constMatch[1];
 			if (currentUnit === 'none') {
-				globalDeclared.add(constMatch[1]);
+				globalDeclared.add(cName);
 			} else {
-				scopeDeclared.add(constMatch[1]);
+				scopeDeclared.add(cName);
 			}
 			const eqIdx = rawLine.indexOf('=');
 			if (eqIdx !== -1) {
+				const rhsLit = commentStrippedLines[lineIdx].slice(eqIdx + 1);
+				const rhsTrim = stripCaseOuterParens(rhsLit);
+				const numVal = tryEvalSimpleCaseNumber(rhsTrim, scopeConstNumeric);
+				if (numVal !== undefined) {
+					scopeConstNumeric.set(cName, numVal);
+					scopeConstLiteral.delete(cName);
+					if (currentUnit === 'none') {
+						globalConstNumeric.set(cName, numVal);
+						globalConstLiteral.delete(cName);
+					}
+				} else if (/^"(?:\\.|[^"\\])*"$/.test(rhsTrim)) {
+					const key = `str:${rhsTrim}`;
+					scopeConstLiteral.set(cName, key);
+					scopeConstNumeric.delete(cName);
+					if (currentUnit === 'none') {
+						globalConstLiteral.set(cName, key);
+						globalConstNumeric.delete(cName);
+					}
+				} else if (/^'(?:\\.|[^'\\])*'$/.test(rhsTrim)) {
+					const key = `char:${rhsTrim}`;
+					scopeConstLiteral.set(cName, key);
+					scopeConstNumeric.delete(cName);
+					if (currentUnit === 'none') {
+						globalConstLiteral.set(cName, key);
+						globalConstNumeric.delete(cName);
+					}
+				} else if (/^(?:true|false)$/i.test(rhsTrim)) {
+					const key = `bool:${rhsTrim.toLowerCase()}`;
+					scopeConstLiteral.set(cName, key);
+					scopeConstNumeric.delete(cName);
+					if (currentUnit === 'none') {
+						globalConstLiteral.set(cName, key);
+						globalConstNumeric.delete(cName);
+					}
+				} else if (/^[A-Za-z_]\w*$/.test(rhsTrim) && scopeConstLiteral.has(rhsTrim)) {
+					const key = scopeConstLiteral.get(rhsTrim)!;
+					scopeConstLiteral.set(cName, key);
+					scopeConstNumeric.delete(cName);
+					if (currentUnit === 'none') {
+						globalConstLiteral.set(cName, key);
+						globalConstNumeric.delete(cName);
+					}
+				} else {
+					scopeConstNumeric.delete(cName);
+					scopeConstLiteral.delete(cName);
+				}
 				checkExpressionIdentifiers(
 					rawLine.slice(eqIdx + 1),
 					eqIdx + 1,
@@ -1992,13 +2296,7 @@ export function analyzeTeluDocument(
 					issues,
 					new Set<string>()
 				);
-				checkExpressionSyntax(
-					commentStrippedLines[lineIdx].slice(eqIdx + 1),
-					eqIdx + 1,
-					lineIdx,
-					issues,
-					false
-				);
+				checkExpressionSyntax(rhsLit, eqIdx + 1, lineIdx, issues, false);
 			}
 			continue;
 		}
@@ -2109,6 +2407,8 @@ export function analyzeTeluDocument(
 			currentUnit = kw as 'program' | 'procedure' | 'function';
 			currentSection = 'top';
 			scopeDeclared = new Set<string>(globalDeclared);
+			scopeConstNumeric = new Map<string, number>(globalConstNumeric);
+			scopeConstLiteral = new Map<string, string>(globalConstLiteral);
 			sawAlgoritmaInUnit = false;
 			reportedMissingAlgoritma = false;
 			if (kw === 'program') {
@@ -2121,6 +2421,8 @@ export function analyzeTeluDocument(
 					const paramContent = parenMatch[1].trim();
 					for (const name of extractParamNames(paramContent)) {
 						scopeDeclared.add(name);
+						scopeConstNumeric.delete(name);
+						scopeConstLiteral.delete(name);
 					}
 					if (
 						kw === 'procedure' &&
@@ -2208,6 +2510,8 @@ export function analyzeTeluDocument(
 							const id = namePart.trim();
 							if (id) {
 								scopeDeclared.add(id);
+								scopeConstNumeric.delete(id);
+								scopeConstLiteral.delete(id);
 							}
 						}
 					} else {
@@ -2262,8 +2566,8 @@ export function analyzeTeluDocument(
 			}
 		}
 
-		// `depend on <ekspresi>` opener (Modul 11 & 1.4)
-		const dependOpenMatch = /^depend\s+on\b/i.exec(trimmed);
+		// `depend on <ekspresi>` opener (Modul 11 & 1.4; supports `depend on x`, `depend on (x)`, and `depend on(x)`)
+		const dependOpenMatch = /^depend\s+on(?=\s|\(|$)/i.exec(trimmed);
 		if (dependOpenMatch) {
 			const topBlock = blockStack[blockStack.length - 1];
 			if (currentSection === 'algoritma' && topBlock?.keyword === 'depend on' && !topBlock.hasCase) {
@@ -2282,7 +2586,7 @@ export function analyzeTeluDocument(
 			const restLit = commentStrippedLines[lineIdx].slice(exprStartCol);
 			const restMasked = rawLine.slice(exprStartCol);
 			const restTrimmed = restLit.trim();
-			const inlineClose = /\b(end|endcase)\s*$/i.exec(trimmed);
+			const inlineClose = hasInlineDependClose(restMasked);
 
 			if (!restTrimmed || /^\(\s*\)$/.test(restTrimmed)) {
 				issues.push({
@@ -2349,6 +2653,7 @@ export function analyzeTeluDocument(
 					strictOnly: Boolean(pair.strictOnly),
 					hasCase: false,
 					hasDefault: false,
+					seenCaseValues: new Map<string, number>(),
 				});
 			}
 			continue;
@@ -2358,7 +2663,7 @@ export function analyzeTeluDocument(
 		const activeBlockBeforeLine = blockStack[blockStack.length - 1];
 		if (currentSection === 'algoritma' && activeBlockBeforeLine?.keyword === 'depend on') {
 			const isExplicitCloserOrControl =
-				/^(?:end|endcase|endprogram|endprocedure|endfunction|endif|endwhile|endfor|until|else\s+if|elseif|else|if|while|for|repeat)\b/i.test(
+				/^(?:end$|endcase\b|endprogram\b|endprocedure\b|endfunction\b|endif\b|endwhile\b|endfor\b|until\b|else\s+if\b|elseif\b|else\b|if\b|while\b|for\b|repeat\b)/i.test(
 					trimmed
 				);
 			if (!isExplicitCloserOrControl) {
@@ -2446,6 +2751,29 @@ export function analyzeTeluDocument(
 								issues,
 								reportedOnCaseLine
 							);
+
+							// Duplicate case label detection (O2-42)
+							const seenMap = activeBlockBeforeLine.seenCaseValues;
+							if (seenMap) {
+								const canonicalKey = canonicalizeCaseValue(
+									itemTrimmed,
+									scopeConstNumeric,
+									scopeConstLiteral
+								);
+								const prevLine = seenMap.get(canonicalKey);
+								if (prevLine !== undefined) {
+									issues.push({
+										line: lineIdx,
+										startCol: itemAbsStart,
+										endCol: itemAbsStart + itemTrimmed.length,
+										message: `Nilai kasus '${itemTrimmed}' duplikat (sudah digunakan pada baris ${prevLine + 1}).`,
+										severity: 'error',
+										code: 'duplicate-case-label',
+									});
+								} else {
+									seenMap.set(canonicalKey, lineIdx);
+								}
+							}
 						}
 					}
 
@@ -2454,7 +2782,7 @@ export function analyzeTeluDocument(
 						const inlineLeadWs = inlineMasked.search(/\S/);
 						const inlineAbsStart = caseColonIdx + 1 + Math.max(0, inlineLeadWs);
 						if (
-							/^(?:if|else\s+if|elseif|else|endif|while|endwhile|for|endfor|repeat|until|depend\s+on|endcase|end)\b/i.test(
+							/^(?:(?:if|else\s+if|elseif|else|endif|while|endwhile|for|endfor|repeat|until|endcase)\b|depend\s+on(?:\s|\(|$)|end\s*$)/i.test(
 								inlineTrimmed
 							)
 						) {
@@ -2845,6 +3173,9 @@ export function analyzeTeluDocument(
 				}
 				currentSection = 'top';
 				currentUnit = 'none';
+				scopeDeclared = new Set<string>(globalDeclared);
+				scopeConstNumeric = new Map<string, number>(globalConstNumeric);
+				scopeConstLiteral = new Map<string, string>(globalConstLiteral);
 				sawAlgoritmaInUnit = false;
 				reportedMissingAlgoritma = false;
 			}

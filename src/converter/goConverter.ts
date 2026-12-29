@@ -2917,8 +2917,8 @@ export function convertPseudocodeToGo(source: string): string {
 
 		// Statements inside `algoritma`
 		if (inAlgoritma) {
-			// `depend on <expr>` -> Go `switch <expr> {` (without break/continue)
-			const dependMatch = /^depend\s+on\s+(.+)$/i.exec(trimmed);
+			// `depend on <expr>` or `depend on(<expr>)` -> Go `switch <expr> {` (without break/continue)
+			const dependMatch = /^depend\s+on(?:\s+|(?=\())(.+)$/i.exec(trimmed);
 			if (dependMatch) {
 				const rawSwitchExpr = stripOuterParens(dependMatch[1].trim());
 				const exprType = resolveExprRawTeluType(rawSwitchExpr);
