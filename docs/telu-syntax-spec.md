@@ -219,15 +219,16 @@ repeat
     aksi
 until kondisi_berhenti
 ```
-Padanan Go:
+Padanan Go (tanpa `break`/`continue`, kompatibel dengan tipe boolean bentukan):
 ```go
-for {
+for selesai := false; !selesai; {
     aksi
     if kondisi_berhenti {
-        break
+        selesai = true
     }
 }
 ```
+*(Untuk `repeat` bersarang atau jika variabel `selesai` sudah dipakai pengguna, penanda otomatis menjadi `selesai1`, `selesai2`, dst.)*
 
 ---
 

@@ -1,24 +1,59 @@
 import * as vscode from 'vscode';
 import { analyzeTeluDocument, ValidationMode } from './diagnosticsAnalyzer';
 
-export { analyzeTeluDocument, LintIssue, ValidationMode } from './diagnosticsAnalyzer';
+export { AnalyzeOptions, analyzeTeluDocument, LintIssue, ValidationMode } from './diagnosticsAnalyzer';
 
-export function getValidationMode(): ValidationMode {
-	const config = vscode.workspace.getConfiguration('teluPseudo');
+export type StudyMode = 'practice' | 'exam';
+export type LintOnTypeMode = 'smart' | 'onSave' | 'always';
+
+export function getValidationMode(resource?: vscode.Uri): ValidationMode {
+	const config = vscode.workspace.getConfiguration('teluPseudo', resource);
 	const mode = config.get<string>('mode', 'strict');
 	return mode === 'relaxed' ? 'relaxed' : 'strict';
+}
+
+export function getStudyMode(resource?: vscode.Uri): StudyMode {
+	const config = vscode.workspace.getConfiguration('teluPseudo', resource);
+	const studyMode = config.get<string>('studyMode', 'practice');
+	return studyMode === 'exam' ? 'exam' : 'practice';
+}
+
+export function getLintOnTypeMode(resource?: vscode.Uri): LintOnTypeMode {
+	const config = vscode.workspace.getConfiguration('teluPseudo', resource);
+	const lintOnType = config.get<string>('lintOnType', 'smart');
+	if (lintOnType === 'onSave' || lintOnType === 'always') {
+		return lintOnType;
+	}
+	return 'smart';
 }
 
 export function updateDiagnostics(
 	document: vscode.TextDocument,
 	collection: vscode.DiagnosticCollection,
-	languageId: string
+	languageId: string,
+	options: { fromTyping?: boolean } = {}
 ): void {
 	if (document.languageId !== languageId) {
 		return;
 	}
 
-	const issues = analyzeTeluDocument(document.getText(), getValidationMode());
+	if (getStudyMode(document.uri) === 'exam') {
+		collection.delete(document.uri);
+		return;
+	}
+
+	let isTypingDraft = false;
+	if (options.fromTyping) {
+		const lintOnType = getLintOnTypeMode(document.uri);
+		if (lintOnType === 'onSave') {
+			return;
+		}
+		isTypingDraft = lintOnType === 'smart';
+	}
+
+	const issues = analyzeTeluDocument(document.getText(), getValidationMode(document.uri), {
+		isTypingDraft,
+	});
 	const diagnostics = issues.map((issue) => {
 		const range = new vscode.Range(
 			issue.line,

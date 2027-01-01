@@ -1,0 +1,297 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Tel-U Pseudocode",
+  "scopeName": "source.telu-pseudo",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#literals" },
+    { "include": "#function-calls" },
+    { "include": "#operators" },
+    { "include": "#identifiers" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.block.curly.telu-pseudo",
+          "begin": "\\{",
+          "end": "\\}",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.comment.begin.telu-pseudo" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.comment.end.telu-pseudo" }
+          },
+          "patterns": [
+            {
+              "name": "keyword.other.documentation.spec.telu-pseudo",
+              "match": "\\b(?:I\\.S\\.|F\\.S\\.)"
+            }
+          ]
+        },
+        {
+          "name": "comment.block.c.telu-pseudo",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.comment.begin.telu-pseudo" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.comment.end.telu-pseudo" }
+          }
+        },
+        {
+          "name": "comment.line.double-slash.telu-pseudo",
+          "match": "(//).*$",
+          "captures": {
+            "1": { "name": "punctuation.definition.comment.telu-pseudo" }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.telu-pseudo",
+          "begin": "\"",
+          "end": "\"|$",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.string.begin.telu-pseudo" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.telu-pseudo" }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.telu-pseudo",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.telu-pseudo",
+          "begin": "'",
+          "end": "'|$",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.string.begin.telu-pseudo" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.telu-pseudo" }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.telu-pseudo",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "(?i)\\b(program)\\b(?:\\s+([A-Za-z_]\\w*))?",
+          "captures": {
+            "1": { "name": "storage.type.structure.program.telu-pseudo" },
+            "2": { "name": "entity.name.type.module.telu-pseudo" }
+          }
+        },
+        {
+          "match": "(?i)\\b(procedure|function)\\b(?:\\s+([A-Za-z_]\\w*))?",
+          "captures": {
+            "1": { "name": "storage.type.function.telu-pseudo" },
+            "2": { "name": "entity.name.function.telu-pseudo" }
+          }
+        },
+        {
+          "match": "(?i)\\b(constant|const)\\b(?:\\s+([A-Za-z_]\\w*))?",
+          "captures": {
+            "1": { "name": "storage.modifier.constant.telu-pseudo" },
+            "2": { "name": "variable.other.constant.telu-pseudo" }
+          }
+        },
+        {
+          "match": "(?i)\\b(type)\\b(?:\\s+([A-Za-z_]\\w*))?",
+          "captures": {
+            "1": { "name": "storage.type.struct.telu-pseudo" },
+            "2": { "name": "entity.name.type.telu-pseudo" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "storage.modifier.parameter.inout.telu-pseudo",
+          "match": "(?i)\\bin/out\\b"
+        },
+        {
+          "name": "keyword.control.conditional.elseif.telu-pseudo",
+          "match": "(?i)\\belse\\s+if\\b"
+        },
+        {
+          "name": "storage.type.structure.telu-pseudo",
+          "match": "(?i)\\b(?:kamus|algoritma|endprogram|endprocedure|endfunction|array|of)\\b"
+        },
+        {
+          "name": "storage.modifier.parameter.telu-pseudo",
+          "match": "(?i)\\b(?:in|out)\\b"
+        },
+        {
+          "name": "keyword.control.conditional.telu-pseudo",
+          "match": "(?i)\\b(?:if|then|elseif|else|endif)\\b"
+        },
+        {
+          "name": "keyword.control.loop.telu-pseudo",
+          "match": "(?i)\\b(?:for|to|do|endfor|while|endwhile|repeat|until)\\b"
+        },
+        {
+          "name": "keyword.control.flow.return.telu-pseudo",
+          "match": "(?i)\\breturn\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.telu-pseudo",
+          "match": "(?i)\\b(?:integer|real|char|string|boolean)\\b"
+        },
+        {
+          "match": "(?i)(:|->|→|\\bof\\b)\\s*(?!array\\b|integer\\b|real\\b|char\\b|string\\b|boolean\\b)([A-Za-z_]\\w*)\\b",
+          "captures": {
+            "1": { "name": "keyword.operator.type.annotation.telu-pseudo" },
+            "2": { "name": "entity.name.type.custom.telu-pseudo" }
+          }
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.io.telu-pseudo",
+          "match": "(?i)\\b(?:input|output|read|write|print|scan)\\b"
+        },
+        {
+          "name": "support.function.builtin.string.telu-pseudo",
+          "match": "(?i)\\blen\\b"
+        }
+      ]
+    },
+    "literals": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.telu-pseudo",
+          "match": "(?i)\\b(?:true|false)\\b"
+        },
+        {
+          "name": "constant.numeric.float.telu-pseudo",
+          "match": "\\b\\d+\\.\\d+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.telu-pseudo",
+          "match": "\\b\\d+\\b"
+        }
+      ]
+    },
+    "function-calls": {
+      "patterns": [
+        {
+          "match": "(?i)\\b(?!(?:if|then|elseif|else|endif|for|to|do|endfor|while|endwhile|repeat|until|return|program|kamus|algoritma|endprogram|procedure|endprocedure|function|endfunction|constant|const|type|array|of|in|out|div|mod|and|or|not|true|false|input|output|read|write|print|scan|len)\\b)([A-Za-z_]\\w*)(?=\\s*\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.call.telu-pseudo" }
+          }
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.expression.word.telu-pseudo",
+          "match": "(?i)\\b(?:div|mod|and|or|not)\\b"
+        },
+        {
+          "name": "keyword.operator.assignment.telu-pseudo",
+          "match": "<-|←"
+        },
+        {
+          "name": "keyword.operator.arrow.return-type.telu-pseudo",
+          "match": "->|→"
+        },
+        {
+          "name": "keyword.operator.range.telu-pseudo",
+          "match": "\\.\\."
+        },
+        {
+          "name": "keyword.operator.comparison.telu-pseudo",
+          "match": "==|!=|<>|<=|>="
+        },
+        {
+          "name": "keyword.operator.bitwise.shift.telu-pseudo",
+          "match": "<<|>>"
+        },
+        {
+          "name": "keyword.operator.arithmetic.telu-pseudo",
+          "match": "\\+|-|\\*|/|\\^"
+        },
+        {
+          "name": "keyword.operator.comparison.single.telu-pseudo",
+          "match": "<|>|="
+        },
+        {
+          "name": "keyword.operator.bitwise.telu-pseudo",
+          "match": "&|\\|"
+        }
+      ]
+    },
+    "identifiers": {
+      "patterns": [
+        {
+          "match": "(\\.)([A-Za-z_]\\w*)\\b",
+          "captures": {
+            "1": { "name": "punctuation.accessor.dot.telu-pseudo" },
+            "2": { "name": "variable.other.property.telu-pseudo" }
+          }
+        },
+        {
+          "name": "variable.other.constant.uppercase.telu-pseudo",
+          "match": "\\b[A-Z][A-Z0-9_]+\\b"
+        },
+        {
+          "name": "variable.other.readwrite.telu-pseudo",
+          "match": "\\b[A-Za-z_]\\w*\\b"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.colon.telu-pseudo",
+          "match": ":"
+        },
+        {
+          "name": "punctuation.separator.comma.telu-pseudo",
+          "match": ","
+        },
+        {
+          "name": "punctuation.terminator.semicolon.telu-pseudo",
+          "match": ";"
+        },
+        {
+          "name": "punctuation.section.brackets.telu-pseudo",
+          "match": "\\[|\\]"
+        },
+        {
+          "name": "punctuation.section.parens.telu-pseudo",
+          "match": "\\(|\\)"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,24 @@
+# Catatan perubahan
+
+## 1.0.0
+
+### Menulis pseudocode
+
+- Berkas `.alg` mendukung pewarnaan sintaks, pelipatan blok, pasangan kurung otomatis, dan penyelarasan komentar `I.S.` serta `F.S.`.
+- Editor Markdown mewarnai blok kode berlabel `alg`, `pseudo`, dan `telu-pseudo`.
+- Mode Practice menyediakan 17 awalan snippet, saran sesuai konteks, dan penjelasan kata kunci beserta padanannya di Go.
+- Mode Exam menonaktifkan snippet, saran kode, hover, dan linter dari ekstensi ini, serta saran inline di berkas `.alg`. Pengaturan saran inline dipulihkan saat kembali ke Practice. Convert to Go tetap tersedia. Pengguna dapat beralih mode dari bilah status.
+- Ekstensi memiliki logo baru dan berkas `.alg` memiliki ikon sendiri.
+
+### Pemeriksaan dan konversi
+
+- Linter menandai kesalahan penugasan, blok yang belum ditutup, variabel yang belum dideklarasikan, deklarasi tipe dan field yang keliru, serta ekspresi yang tidak lengkap.
+- Pilihan `strict` dan `relaxed` mengatur validasi. Pilihan `smart`, `onSave`, dan `always` mengatur waktu pemeriksaan.
+- **Convert to Go** membuka kode di editor sebelah. Konversi mencakup array, struct, prosedur, fungsi, parameter `in/out`, pembagian riil dan bulat, serta pangkat dengan `^`. Instruksi yang belum dikenali muncul sebagai komentar `// TODO:`.
+
+### Catatan penggunaan
+
+- Saran kata bawaan VS Code atau ekstensi lain masih dapat muncul dalam mode Exam.
+- Go menolak hasil konversi jika operasi campuran `integer` dan tipe bentukan dari `real`, misalnya `type Desimal : real`, disimpan ke variabel `real` biasa. Gunakan tipe bentukan yang sama untuk variabel tujuan.
+- Go menolak variabel yang dideklarasikan tetapi tidak dipakai. Linter belum menandainya.
+- Enter setelah penutup komentar `F.S.` yang memuat URL atau kutipan dapat menyisakan satu spasi ekstra.

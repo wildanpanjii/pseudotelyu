@@ -1,0 +1,123 @@
+{
+  "Program Utama Tel-U": {
+    "prefix": ["prog", "program"],
+    "body": [
+      "program $1",
+      "kamus",
+      "\t$2",
+      "algoritma",
+      "\t$0",
+      "endprogram"
+    ],
+    "description": "Kerangka dasar kosong program utama (program - kamus - algoritma - endprogram)."
+  },
+  "Tipe Bentukan Struct / Record": {
+    "prefix": ["struct", "type"],
+    "body": [
+      "type $1 <",
+      "\t$0",
+      ">"
+    ],
+    "description": "Kerangka dasar kosong tipe bentukan (record/struct)."
+  },
+  "Subprogram Procedure": {
+    "prefix": ["proc", "procedure"],
+    "body": [
+      "procedure $1($2)",
+      "kamus",
+      "\t$3",
+      "algoritma",
+      "\t$0",
+      "endprocedure"
+    ],
+    "description": "Kerangka dasar kosong procedure."
+  },
+  "Subprogram Function": {
+    "prefix": ["func", "function"],
+    "body": [
+      "function $1($2) -> $3",
+      "kamus",
+      "\t$4",
+      "algoritma",
+      "\t$0",
+      "endfunction"
+    ],
+    "description": "Kerangka dasar kosong function."
+  },
+  "Percabangan If": {
+    "prefix": ["if"],
+    "body": [
+      "if $1 then",
+      "\t$0",
+      "endif"
+    ],
+    "description": "Kerangka dasar kosong percabangan if ... then ... endif."
+  },
+  "Percabangan If - Else": {
+    "prefix": ["ifelse"],
+    "body": [
+      "if $1 then",
+      "\t$2",
+      "else",
+      "\t$0",
+      "endif"
+    ],
+    "description": "Kerangka dasar kosong percabangan if ... else ... endif."
+  },
+  "Percabangan If - Else If - Else": {
+    "prefix": ["ifelseif"],
+    "body": [
+      "if $1 then",
+      "\t$2",
+      "else if $3 then",
+      "\t$4",
+      "else",
+      "\t$0",
+      "endif"
+    ],
+    "description": "Kerangka dasar kosong percabangan majemuk if ... else if ... else ... endif."
+  },
+  "Cabang Else If": {
+    "prefix": ["elif", "elseif"],
+    "body": [
+      "else if $1 then",
+      "\t$0"
+    ],
+    "description": "Kerangka dasar kosong cabang else if ... then."
+  },
+  "Perulangan For": {
+    "prefix": ["for"],
+    "body": [
+      "for $1 do",
+      "\t$0",
+      "endfor"
+    ],
+    "description": "Kerangka dasar kosong perulangan for ... do ... endfor."
+  },
+  "Perulangan While": {
+    "prefix": ["while"],
+    "body": [
+      "while $1 do",
+      "\t$0",
+      "endwhile"
+    ],
+    "description": "Kerangka dasar kosong perulangan while ... do ... endwhile."
+  },
+  "Perulangan Repeat - Until": {
+    "prefix": ["repeat"],
+    "body": [
+      "repeat",
+      "\t$0",
+      "until $1"
+    ],
+    "description": "Kerangka dasar kosong perulangan repeat ... until."
+  },
+  "Komentar Spesifikasi I.S. / F.S.": {
+    "prefix": ["isfs"],
+    "body": [
+      "{I.S. $1",
+      " F.S. $0}"
+    ],
+    "description": "Kerangka kosong komentar spesifikasi Initial State (I.S.) dan Final State (F.S.)."
+  }
+}
