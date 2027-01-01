@@ -592,20 +592,26 @@ const CONTROL_AND_SWITCH_HOVER_KEYWORDS = new Set([
 	'until',
 ]);
 
-/** Masks comments (`//`, `{...}`, `/*...*\/`) and string/char literals with spaces while preserving coordinates */
-function maskDocumentForHover(documentText: string): string[] {
+/** Masks comments (`//`, `{...}`, `/*...*\/`) and string/char literals with spaces while preserving coordinates; also returns comment-only stripped lines so literal headers like `depend on "A"` keep their expression context */
+function maskDocumentForHover(documentText: string): {
+	maskedLines: string[];
+	commentStrippedLines: string[];
+} {
 	const rawLines = documentText.split(/\r?\n/);
-	const masked: string[] = [];
+	const maskedLines: string[] = [];
+	const commentStrippedLines: string[] = [];
 	let blockComment: '{' | '/*' | null = null;
 
 	for (const line of rawLines) {
 		const out = line.split('');
+		const noComment = line.split('');
 		let quote: '"' | "'" | null = null;
 		for (let i = 0; i < out.length; i++) {
 			const ch = out[i];
 			const next = out[i + 1];
 			if (blockComment === '{') {
 				out[i] = ' ';
+				noComment[i] = ' ';
 				if (ch === '}') {
 					blockComment = null;
 				}
@@ -613,8 +619,10 @@ function maskDocumentForHover(documentText: string): string[] {
 			}
 			if (blockComment === '/*') {
 				out[i] = ' ';
+				noComment[i] = ' ';
 				if (ch === '*' && next === '/') {
 					out[i + 1] = ' ';
+					noComment[i + 1] = ' ';
 					i++;
 					blockComment = null;
 				}
@@ -635,17 +643,21 @@ function maskDocumentForHover(documentText: string): string[] {
 			if (ch === '/' && next === '/') {
 				for (let j = i; j < out.length; j++) {
 					out[j] = ' ';
+					noComment[j] = ' ';
 				}
 				break;
 			}
 			if (ch === '{') {
 				out[i] = ' ';
+				noComment[i] = ' ';
 				blockComment = '{';
 				continue;
 			}
 			if (ch === '/' && next === '*') {
 				out[i] = ' ';
 				out[i + 1] = ' ';
+				noComment[i] = ' ';
+				noComment[i + 1] = ' ';
 				i++;
 				blockComment = '/*';
 				continue;
@@ -656,9 +668,10 @@ function maskDocumentForHover(documentText: string): string[] {
 				continue;
 			}
 		}
-		masked.push(out.join(''));
+		maskedLines.push(out.join(''));
+		commentStrippedLines.push(noComment.join(''));
 	}
-	return masked;
+	return { maskedLines, commentStrippedLines };
 }
 
 /**
@@ -674,7 +687,7 @@ export function extractHoverTokenAtPosition(
 	character: number,
 	assumeAlgoritmaContext = false
 ): { token: string; startCol: number; endCol: number } | undefined {
-	const maskedLines = maskDocumentForHover(documentText);
+	const { maskedLines, commentStrippedLines } = maskDocumentForHover(documentText);
 	if (line < 0 || line >= maskedLines.length) {
 		return undefined;
 	}
@@ -686,7 +699,8 @@ export function extractHoverTokenAtPosition(
 
 	for (let i = 0; i < line; i++) {
 		const t = maskedLines[i].trim();
-		if (!t) {
+		const tWithLit = commentStrippedLines[i].trim();
+		if (!tWithLit) {
 			continue;
 		}
 		if (inStruct) {
@@ -723,25 +737,28 @@ export function extractHoverTokenAtPosition(
 			continue;
 		}
 		if (section === 'algoritma') {
-			const depHeader = /^depend\s+on(?:\s+|(?=\())(.*)$/i.exec(t);
+			const depHeader = /^(\s*depend\s+on(?:\s+|(?=\()))(.*)$/i.exec(commentStrippedLines[i]);
 			if (depHeader) {
-				const rest = depHeader[1].trim();
-				const inlineEnd =
-					rest.includes(':') ||
-					(() => {
-						const em = /^(.+?)\s+(?:end|endcase)\s*$/i.exec(rest);
-						if (!em) {
-							return false;
-						}
-						const before = em[1].trimEnd();
-						return (
-							before.length > 0 &&
-							!/[+\-*/%&|^<>=!.,([\s]$/.test(before) &&
-							!/\b(?:div|mod|and|or|not)$/i.test(before)
-						);
-					})();
-				if (!inlineEnd) {
-					dependDepth++;
+				const restLit = depHeader[2];
+				const restMasked = maskedLines[i].slice(depHeader[1].length);
+				if (restLit.trim()) {
+					const inlineEnd =
+						restMasked.includes(':') ||
+						(() => {
+							const em = /(?:^|\s)(end|endcase)\s*$/i.exec(restMasked);
+							if (!em) {
+								return false;
+							}
+							const before = restLit.slice(0, em.index).trimEnd();
+							return (
+								before.length > 0 &&
+								!/[+\-*/%&|^<>=!.,([\s]$/.test(before) &&
+								!/\b(?:div|mod|and|or|not)$/i.test(before)
+							);
+						})();
+					if (!inlineEnd) {
+						dependDepth++;
+					}
 				}
 			} else if (/^(?:end|endcase)$/i.test(t) && dependDepth > 0) {
 				dependDepth--;
@@ -750,6 +767,7 @@ export function extractHoverTokenAtPosition(
 	}
 
 	const maskedLine = maskedLines[line];
+	const commentStrippedLine = commentStrippedLines[line];
 	if (character < 0 || character > maskedLine.length) {
 		return undefined;
 	}
@@ -821,7 +839,7 @@ export function extractHoverTokenAtPosition(
 			if (
 				section !== 'algoritma' ||
 				!isLeadingToken ||
-				!/^\s*depend\s+on(?:\s+|\()/i.test(maskedLine)
+				!/^\s*depend\s+on(?:\s+|(?=\())\S/i.test(commentStrippedLine)
 			) {
 				return undefined;
 			}

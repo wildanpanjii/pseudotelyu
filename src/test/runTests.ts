@@ -3697,4 +3697,152 @@ runTest('v1.1.0 audit #55-58 (O1-09): OnTypeFormattingEditProvider indents actio
 	);
 });
 
+runTest('v1.1.0 audit re-check (O2-42): duplicate case labels caught for constant power (2 ^ 3 vs 8), char escapes (\'A\' vs \'\\x41\'/\'\\u0041\'/\'\\101\'/char(65)), and string escapes in Strict & Relaxed', () => {
+	const dupCases = [
+		{
+			name: 'constant N = 2 ^ 3 vs 8',
+			doc: 'constant N : integer = 2 ^ 3\nprogram P\nkamus\n    x : integer\nalgoritma\n    x <- 8\n    depend on x\n        N : output(1)\n        8 : output(2)\n    end\nendprogram',
+		},
+		{
+			name: 'direct power expression 2 ^ 3 vs 8',
+			doc: 'program P\nkamus\n    x : integer\nalgoritma\n    x <- 8\n    depend on x\n        2 ^ 3 : output(1)\n        8 : output(2)\n    end\nendprogram',
+		},
+		{
+			name: 'char literal \'A\' vs \'\\x41\'',
+			doc: "program P\nkamus\n    c : char\nalgoritma\n    c <- 'A'\n    depend on c\n        'A' : output(1)\n        '\\x41' : output(2)\n    end\nendprogram",
+		},
+		{
+			name: 'char literal \'A\' vs \'\\u0041\' and \'\\101\'',
+			doc: "program P\nkamus\n    c : char\nalgoritma\n    c <- 'A'\n    depend on c\n        '\\u0041' : output(1)\n        '\\101' : output(2)\n    end\nendprogram",
+		},
+		{
+			name: 'char literal \'A\' vs char(65)',
+			doc: "program P\nkamus\n    c : char\nalgoritma\n    c <- 'A'\n    depend on c\n        'A' : output(1)\n        char(65) : output(2)\n    end\nendprogram",
+		},
+		{
+			name: 'char escape \'\\n\' vs \'\\x0a\'',
+			doc: "program P\nkamus\n    c : char\nalgoritma\n    c <- '\\n'\n    depend on c\n        '\\n' : output(1)\n        '\\x0a' : output(2)\n    end\nendprogram",
+		},
+		{
+			name: 'string literal "A" vs "\\x41"',
+			doc: 'program P\nkamus\n    s : string\nalgoritma\n    s <- "A"\n    depend on s\n        "A" : output(1)\n        "\\x41" : output(2)\n    end\nendprogram',
+		},
+		{
+			name: 'string constant S = "\\x41" vs "A"',
+			doc: 'constant S : string = "\\x41"\nprogram P\nkamus\n    s : string\nalgoritma\n    s <- "A"\n    depend on s\n        S : output(1)\n        "A" : output(2)\n    end\nendprogram',
+		},
+	];
+
+	for (const tc of dupCases) {
+		for (const mode of ['strict', 'relaxed'] as const) {
+			const issues = analyzeTeluDocument(tc.doc, mode);
+			assert.ok(
+				issues.some((i) => i.code === 'duplicate-case-label' && i.severity === 'error'),
+				`[${mode}] ${tc.name} must emit duplicate-case-label error, got: ${JSON.stringify(issues)}`
+			);
+		}
+	}
+
+	// Distinct power/escape values remain valid and compile cleanly in Go
+	const validSrc = [
+		'constant N : integer = 2 ^ 3',
+		'program UjiO242Valid',
+		'kamus',
+		'    x : integer',
+		'    c : char',
+		'algoritma',
+		'    x <- 8',
+		"    c <- 'A'",
+		'    depend on x',
+		'        N : output(1)',
+		'        9 : output(2)',
+		'    end',
+		'    depend on c',
+		"        '\\x41' : output(3)",
+		"        '\\x42' : output(4)",
+		'    end',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(validSrc, 'strict'), []);
+	verifyGoProgram('v110-o242-valid-pow-escape', convertPseudocodeToGo(validSrc), '1\n3');
+});
+
+runTest('v1.1.0 audit re-check (O1-09 & O2-43): literal header `depend on "A"` / `depend on \'A\'` keeps formatter indent & hover context', () => {
+	const tab = '    ';
+	const applyEdits = (lines: string[], lineIdx: number, ch: string): string[] => {
+		const out = [...lines];
+		const edits = computeOnTypeIndentEdits(out, lineIdx, ch, tab);
+		for (const e of edits) {
+			out[e.line] = e.newIndent + out[e.line].slice(e.oldIndentLen);
+		}
+		return out;
+	};
+
+	// Formatter: Enter after `depend on "A"`, `depend on 'A'`, `depend on("A")`, `depend on "end"`, `depend on "a:b"`
+	for (const hdr of [
+		'    depend on "A"',
+		"    depend on 'A'",
+		'    depend on("A")',
+		'    depend on "end"',
+		'    depend on "a:b"',
+	]) {
+		let lines = ['program UjiLitHdr', 'kamus', 'algoritma', hdr, '    '];
+		lines = applyEdits(lines, 4, '\n');
+		assert.equal(lines[4], '        ', `Enter after '${hdr.trim()}' must indent branch label to 8 spaces`);
+
+		lines[4] = '        "A" :';
+		lines.push('        ');
+		lines = applyEdits(lines, 5, '\n');
+		assert.equal(lines[5], '            ', `Enter after case label under '${hdr.trim()}' must indent action to 12 spaces`);
+
+		lines[5] = '            output(1)';
+		lines.push('            otherwise :');
+		lines = applyEdits(lines, 6, ':');
+		assert.equal(lines[6], '        otherwise :', `otherwise : under '${hdr.trim()}' must snap to 8 spaces`);
+
+		lines.push('            end');
+		lines.push('            ');
+		lines = applyEdits(lines, 8, '\n');
+		assert.equal(lines[7], '    end', `end under '${hdr.trim()}' must align to 4 spaces`);
+		assert.equal(lines[8], '    ', `Line after end under '${hdr.trim()}' must align to 4 spaces`);
+	}
+
+	// Inline-closed literal header `depend on "A" end` must still be rejected by linter and NOT open formatter block
+	const inlineLitBad = 'program P\nkamus\nalgoritma\n    depend on "A" end\nendprogram';
+	assert.ok(
+		analyzeTeluDocument(inlineLitBad, 'strict').some((i) => i.code === 'inline-block'),
+		'depend on "A" end must still flag inline-block'
+	);
+
+	// Hover + Linter + Go build/run on `depend on "A"` and `depend on 'A'`
+	const litDoc = [
+		'program UjiLitSwitch',
+		'kamus',
+		'algoritma',
+		'    depend on "A"',
+		'        "A" :',
+		'            output(10)',
+		'        otherwise :',
+		'            output(20)',
+		'    end',
+		"    depend on 'A'",
+		"        'A' : output(30)",
+		'        default : output(40)',
+		'    endcase',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(litDoc, 'strict'), []);
+	verifyGoProgram('v110-depend-on-literal-header', convertPseudocodeToGo(litDoc), '10\n30');
+
+	// Hover on `depend on`, `otherwise`, `end` under `depend on "A"` and `depend on`, `default`, `endcase` under `depend on 'A'`
+	assert.equal(extractHoverTokenAtPosition(litDoc, 3, 6)?.token, 'depend on', 'depend on "A" header must hover');
+	assert.equal(extractHoverTokenAtPosition(litDoc, 3, 15), undefined, 'string "A" in depend on "A" must not hover');
+	assert.equal(extractHoverTokenAtPosition(litDoc, 6, 10)?.token, 'otherwise', 'otherwise inside depend on "A" must hover');
+	assert.equal(extractHoverTokenAtPosition(litDoc, 8, 5)?.token, 'end', 'end closing depend on "A" must hover');
+	assert.equal(extractHoverTokenAtPosition(litDoc, 9, 6)?.token, 'depend on', "depend on 'A' header must hover");
+	assert.equal(extractHoverTokenAtPosition(litDoc, 11, 10)?.token, 'default', "default inside depend on 'A' must hover");
+	assert.equal(extractHoverTokenAtPosition(litDoc, 12, 6)?.token, 'endcase', "endcase closing depend on 'A' must hover");
+});
+
 console.log('\nAll Tel-U Pseudocode tests passed!');

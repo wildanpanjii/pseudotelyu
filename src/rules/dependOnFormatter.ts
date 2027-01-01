@@ -129,15 +129,15 @@ function findTopLevelColon(maskedLine: string): number {
 	return -1;
 }
 
-function hasInlineDependCloseOnHeader(restMasked: string): boolean {
+function hasInlineDependCloseOnHeader(restMasked: string, restLit: string): boolean {
 	if (findTopLevelColon(restMasked) !== -1) {
 		return true;
 	}
-	const endMatch = /^(.+?)\s+(?:end|endcase)\s*$/i.exec(restMasked.trim());
+	const endMatch = /(?:^|\s)(end|endcase)\s*$/i.exec(restMasked);
 	if (!endMatch) {
 		return false;
 	}
-	const before = endMatch[1].trimEnd();
+	const before = restLit.slice(0, endMatch.index).trimEnd();
 	if (!before) {
 		return false;
 	}
@@ -160,9 +160,10 @@ function isCaseLabelOnMaskedLine(
 		return undefined;
 	}
 	if (
-		/^(?:end$|endcase\b|endprogram\b|endprocedure\b|endfunction\b|endif\b|endwhile\b|endfor\b|until\b|else\s+if\b|elseif\b|else\b|if\b|while\b|for\b|repeat\b|depend\s+on(?:\s+|\()|return\b)/i.test(
+		/^(?:end$|endcase\b|endprogram\b|endprocedure\b|endfunction\b|endif\b|endwhile\b|endfor\b|until\b|else\s+if\b|elseif\b|else\b|if\b|while\b|for\b|repeat\b|return\b)/i.test(
 			trimmed
-		)
+		) ||
+		/^depend\s+on(?:\s+|\(|$)/i.test(trimmedWithLit)
 	) {
 		return undefined;
 	}
@@ -253,9 +254,11 @@ function stepScannerLine(
 		return {};
 	}
 
-	const dependMatch = /^depend\s+on(?:\s+|(?=\())(.*)$/i.exec(trimmed);
+	const dependMatch = /^(\s*depend\s+on(?:\s+|(?=\()))(.*)$/i.exec(commentStrippedLine);
 	if (dependMatch) {
-		if (!hasInlineDependCloseOnHeader(dependMatch[1])) {
+		const restLit = dependMatch[2];
+		const restMasked = maskedLine.slice(dependMatch[1].length);
+		if (restLit.trim() && !hasInlineDependCloseOnHeader(restMasked, restLit)) {
 			const frame: FormatFrame = {
 				kind: 'depend',
 				baseIndent,

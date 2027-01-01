@@ -75,16 +75,17 @@ function findTopLevelCaseColon(maskedLine: string): number {
 	return -1;
 }
 
-/** Returns true only when `depend on` has an inline case/closer on the same line (not valid expressions ending with identifier `end` like `depend on end`, `depend on data.end`, `depend on x + end`) */
-function hasInlineDependClose(restMasked: string): boolean {
+/** Returns true only when `depend on` has an inline case/closer on the same line (not valid expressions ending with identifier `end` like `depend on end`, `depend on data.end`, `depend on x + end`, nor string/char headers like `depend on "A"` / `depend on "end"`) */
+function hasInlineDependClose(restMasked: string, restLit?: string): boolean {
 	if (findTopLevelCaseColon(restMasked) !== -1) {
 		return true;
 	}
-	const m = /^(.+?)\s+(?:end|endcase)\s*$/i.exec(restMasked.trim());
-	if (!m) {
+	const endMatch = /(?:^|\s)(end|endcase)\s*$/i.exec(restMasked);
+	if (!endMatch) {
 		return false;
 	}
-	const before = m[1].trimEnd();
+	const src = restLit ?? restMasked;
+	const before = src.slice(0, endMatch.index).trimEnd();
 	if (!before) {
 		return false;
 	}
@@ -95,6 +96,119 @@ function hasInlineDependClose(restMasked: string): boolean {
 		return false;
 	}
 	return true;
+}
+
+const SINGLE_CHAR_ESCAPES: Readonly<Record<string, number>> = {
+	a: 7,
+	b: 8,
+	f: 12,
+	n: 10,
+	r: 13,
+	t: 9,
+	v: 11,
+	'\\': 92,
+	"'": 39,
+	'"': 34,
+};
+
+/** Decodes a Go-compatible single-quoted char/rune literal to its Unicode code point (O2-42) */
+function decodeGoCharLiteral(raw: string): number | undefined {
+	if (raw.length < 3 || !raw.startsWith("'") || !raw.endsWith("'")) {
+		return undefined;
+	}
+	const inner = raw.slice(1, -1);
+	if (!inner.startsWith('\\')) {
+		const cps = [...inner];
+		return cps.length === 1 ? inner.codePointAt(0) : undefined;
+	}
+	if (inner.length === 2 && inner[1] !== '"') {
+		return SINGLE_CHAR_ESCAPES[inner[1]];
+	}
+	const hex2 = /^\\x([0-9a-fA-F]{2})$/.exec(inner);
+	if (hex2) {
+		return parseInt(hex2[1], 16);
+	}
+	const uni4 = /^\\u([0-9a-fA-F]{4})$/.exec(inner);
+	if (uni4) {
+		return parseInt(uni4[1], 16);
+	}
+	const uni8 = /^\\U([0-9a-fA-F]{8})$/.exec(inner);
+	if (uni8) {
+		const cp = parseInt(uni8[1], 16);
+		return cp <= 0x10ffff ? cp : undefined;
+	}
+	const oct3 = /^\\([0-7]{3})$/.exec(inner);
+	if (oct3) {
+		const v = parseInt(oct3[1], 8);
+		return v <= 255 ? v : undefined;
+	}
+	return undefined;
+}
+
+/** Decodes a Go-compatible double-quoted string literal to canonical UTF-8 hex bytes (O2-42) */
+function decodeGoStringLiteralToHex(raw: string): string | undefined {
+	if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) {
+		return undefined;
+	}
+	const inner = raw.slice(1, -1);
+	const bytes: number[] = [];
+	for (let i = 0; i < inner.length; ) {
+		const ch = inner[i];
+		if (ch === '\\') {
+			if (i + 1 >= inner.length) {
+				return undefined;
+			}
+			const next = inner[i + 1];
+			if (next !== "'" && SINGLE_CHAR_ESCAPES[next] !== undefined) {
+				bytes.push(SINGLE_CHAR_ESCAPES[next]);
+				i += 2;
+				continue;
+			}
+			if (next === 'x' && /^[0-9a-fA-F]{2}/.test(inner.slice(i + 2, i + 4))) {
+				bytes.push(parseInt(inner.slice(i + 2, i + 4), 16));
+				i += 4;
+				continue;
+			}
+			if (next === 'u' && /^[0-9a-fA-F]{4}/.test(inner.slice(i + 2, i + 6))) {
+				const cp = parseInt(inner.slice(i + 2, i + 6), 16);
+				for (const b of Buffer.from(String.fromCodePoint(cp), 'utf8')) {
+					bytes.push(b);
+				}
+				i += 6;
+				continue;
+			}
+			if (next === 'U' && /^[0-9a-fA-F]{8}/.test(inner.slice(i + 2, i + 10))) {
+				const cp = parseInt(inner.slice(i + 2, i + 10), 16);
+				if (cp > 0x10ffff) {
+					return undefined;
+				}
+				for (const b of Buffer.from(String.fromCodePoint(cp), 'utf8')) {
+					bytes.push(b);
+				}
+				i += 10;
+				continue;
+			}
+			if (/^[0-7]{3}/.test(inner.slice(i + 1, i + 4))) {
+				const v = parseInt(inner.slice(i + 1, i + 4), 8);
+				if (v > 255) {
+					return undefined;
+				}
+				bytes.push(v);
+				i += 4;
+				continue;
+			}
+			return undefined;
+		}
+		const cp = inner.codePointAt(i);
+		if (cp === undefined) {
+			return undefined;
+		}
+		for (const b of Buffer.from(String.fromCodePoint(cp), 'utf8')) {
+			bytes.push(b);
+		}
+		i += cp > 0xffff ? 2 : 1;
+	}
+	return Buffer.from(bytes).toString('hex');
 }
 
 /** Peels matching outer parentheses outside quotes */
@@ -136,7 +250,7 @@ function stripCaseOuterParens(expr: string): string {
 	return s;
 }
 
-/** Evaluates simple numeric constant expressions (+, -, *, /, div, mod, parens, constants) for duplicate `depend on` case detection (O2-42) */
+/** Evaluates constant numeric/char expressions (+, -, *, /, div, mod, ^, casts, char literals, parens, constants) for duplicate `depend on` case detection (O2-42) */
 function tryEvalSimpleCaseNumber(
 	rawExpr: string,
 	constNumericValues: ReadonlyMap<string, number>
@@ -145,7 +259,11 @@ function tryEvalSimpleCaseNumber(
 	if (!s) {
 		return undefined;
 	}
-	const tokens: ({ kind: 'num'; val: number } | { kind: 'op'; val: string })[] = [];
+	const tokens: (
+		| { kind: 'num'; val: number }
+		| { kind: 'op'; val: string }
+		| { kind: 'cast'; val: 'int' | 'real' }
+	)[] = [];
 	let i = 0;
 	while (i < s.length) {
 		const ch = s[i];
@@ -153,9 +271,32 @@ function tryEvalSimpleCaseNumber(
 			i++;
 			continue;
 		}
-		if ('+-*/()'.includes(ch)) {
+		if ('+-*/^()'.includes(ch)) {
 			tokens.push({ kind: 'op', val: ch });
 			i++;
+			continue;
+		}
+		if (ch === "'") {
+			const charMatch = /^'(?:\\.|[^'\\])*'/.exec(s.slice(i));
+			if (!charMatch) {
+				return undefined;
+			}
+			const cp = decodeGoCharLiteral(charMatch[0]);
+			if (cp === undefined) {
+				return undefined;
+			}
+			tokens.push({ kind: 'num', val: cp });
+			i += charMatch[0].length;
+			continue;
+		}
+		const radixMatch = /^0(?:[xX][0-9a-fA-F]+|[oO][0-7]+|[bB][01]+)\b/.exec(s.slice(i));
+		if (radixMatch) {
+			const n = Number(radixMatch[0]);
+			if (!Number.isFinite(n)) {
+				return undefined;
+			}
+			tokens.push({ kind: 'num', val: n });
+			i += radixMatch[0].length;
 			continue;
 		}
 		const numMatch = /^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(s.slice(i));
@@ -174,6 +315,20 @@ function tryEvalSimpleCaseNumber(
 			const low = word.toLowerCase();
 			if (low === 'div' || low === 'mod') {
 				tokens.push({ kind: 'op', val: low });
+			} else if (
+				(low === 'integer' ||
+					low === 'int' ||
+					low === 'char' ||
+					low === 'rune' ||
+					low === 'byte' ||
+					low === 'real' ||
+					low === 'float64') &&
+				s.slice(i + word.length).trimStart().startsWith('(')
+			) {
+				tokens.push({
+					kind: 'cast',
+					val: low === 'real' || low === 'float64' ? 'real' : 'int',
+				});
 			} else {
 				const cVal = constNumericValues.get(word);
 				if (cVal === undefined) {
@@ -247,7 +402,23 @@ function tryEvalSimpleCaseNumber(
 			}
 			return op === '-' ? -v : v;
 		}
-		return parsePrimary();
+		return parsePower();
+	};
+	const parsePower = (): number | undefined => {
+		const left = parsePrimary();
+		if (left === undefined) {
+			return undefined;
+		}
+		if (pos < tokens.length && tokens[pos].kind === 'op' && tokens[pos].val === '^') {
+			pos++;
+			const right = parseUnary();
+			if (right === undefined) {
+				return undefined;
+			}
+			const pow = Math.pow(left, right);
+			return Number.isFinite(pow) ? pow : undefined;
+		}
+		return left;
 	};
 	const parsePrimary = (): number | undefined => {
 		if (pos >= tokens.length) {
@@ -257,6 +428,19 @@ function tryEvalSimpleCaseNumber(
 		if (tok.kind === 'num') {
 			pos++;
 			return tok.val;
+		}
+		if (tok.kind === 'cast') {
+			pos++;
+			if (pos >= tokens.length || tokens[pos].kind !== 'op' || tokens[pos].val !== '(') {
+				return undefined;
+			}
+			pos++;
+			const inner = parseExpr();
+			if (inner === undefined || pos >= tokens.length || tokens[pos].kind !== 'op' || tokens[pos].val !== ')') {
+				return undefined;
+			}
+			pos++;
+			return tok.val === 'int' ? Math.trunc(inner) : inner;
 		}
 		if (tok.kind === 'op' && tok.val === '(') {
 			pos++;
@@ -285,10 +469,12 @@ function canonicalizeCaseValue(
 ): string {
 	const s = stripCaseOuterParens(rawItem);
 	if (/^"(?:\\.|[^"\\])*"$/.test(s)) {
-		return `str:${s}`;
+		const hex = decodeGoStringLiteralToHex(s);
+		return hex !== undefined ? `str:${hex}` : `str:${s}`;
 	}
 	if (/^'(?:\\.|[^'\\])*'$/.test(s)) {
-		return `char:${s}`;
+		const cp = decodeGoCharLiteral(s);
+		return cp !== undefined ? `num:${cp}` : `char:${s}`;
 	}
 	if (/^(?:true|false)$/i.test(s)) {
 		return `bool:${s.toLowerCase()}`;
@@ -2252,7 +2438,8 @@ export function analyzeTeluDocument(
 						globalConstLiteral.delete(cName);
 					}
 				} else if (/^"(?:\\.|[^"\\])*"$/.test(rhsTrim)) {
-					const key = `str:${rhsTrim}`;
+					const hex = decodeGoStringLiteralToHex(rhsTrim);
+					const key = hex !== undefined ? `str:${hex}` : `str:${rhsTrim}`;
 					scopeConstLiteral.set(cName, key);
 					scopeConstNumeric.delete(cName);
 					if (currentUnit === 'none') {
@@ -2260,12 +2447,22 @@ export function analyzeTeluDocument(
 						globalConstNumeric.delete(cName);
 					}
 				} else if (/^'(?:\\.|[^'\\])*'$/.test(rhsTrim)) {
-					const key = `char:${rhsTrim}`;
-					scopeConstLiteral.set(cName, key);
-					scopeConstNumeric.delete(cName);
-					if (currentUnit === 'none') {
-						globalConstLiteral.set(cName, key);
-						globalConstNumeric.delete(cName);
+					const cp = decodeGoCharLiteral(rhsTrim);
+					if (cp !== undefined) {
+						scopeConstNumeric.set(cName, cp);
+						scopeConstLiteral.delete(cName);
+						if (currentUnit === 'none') {
+							globalConstNumeric.set(cName, cp);
+							globalConstLiteral.delete(cName);
+						}
+					} else {
+						const key = `char:${rhsTrim}`;
+						scopeConstLiteral.set(cName, key);
+						scopeConstNumeric.delete(cName);
+						if (currentUnit === 'none') {
+							globalConstLiteral.set(cName, key);
+							globalConstNumeric.delete(cName);
+						}
 					}
 				} else if (/^(?:true|false)$/i.test(rhsTrim)) {
 					const key = `bool:${rhsTrim.toLowerCase()}`;
@@ -2586,7 +2783,7 @@ export function analyzeTeluDocument(
 			const restLit = commentStrippedLines[lineIdx].slice(exprStartCol);
 			const restMasked = rawLine.slice(exprStartCol);
 			const restTrimmed = restLit.trim();
-			const inlineClose = hasInlineDependClose(restMasked);
+			const inlineClose = hasInlineDependClose(restMasked, restLit);
 
 			if (!restTrimmed || /^\(\s*\)$/.test(restTrimmed)) {
 				issues.push({
@@ -2598,7 +2795,7 @@ export function analyzeTeluDocument(
 					severity: 'error',
 					code: 'missing-condition',
 				});
-			} else if (/:\s*$/.test(restTrimmed)) {
+			} else if (/:\s*$/.test(restMasked.trim())) {
 				issues.push({
 					line: lineIdx,
 					startCol: firstCol,
