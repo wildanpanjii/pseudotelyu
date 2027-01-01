@@ -57,6 +57,7 @@ export const BASIC_TYPES: readonly SyntaxEntry[] = [
 	{
 		keyword: 'char',
 		category: 'type',
+		aliases: ['karakter'],
 		teluSyntax: '<nama> : char',
 		goEquivalent: 'rune (atau byte)',
 		description: "Tipe data karakter tunggal dengan kutip tunggal (misal `'a'`).",
@@ -75,7 +76,7 @@ export const BASIC_TYPES: readonly SyntaxEntry[] = [
 	{
 		keyword: 'boolean',
 		category: 'type',
-		aliases: ['Boolean'],
+		aliases: ['Boolean', 'logikal'],
 		teluSyntax: '<nama> : boolean',
 		goEquivalent: 'bool',
 		description: 'Tipe data logika bernilai `true` atau `false`.',
@@ -245,16 +246,16 @@ export const CONTROL_FLOW_KEYWORDS: readonly SyntaxEntry[] = [
 		keyword: 'repeat',
 		category: 'control',
 		teluSyntax: 'repeat ... until <kondisi>',
-		goEquivalent: 'for { ... if <kondisi> { break } }',
-		description: 'Perulangan post-test: tubuh dijalankan minimal 1 kali dan berhenti ketika `<kondisi>` pada `until` bernilai `true`.',
+		goEquivalent: 'for selesai := false; !selesai; { ... if <kondisi> { selesai = true } }',
+		description: 'Perulangan post-test: tubuh dijalankan minimal 1 kali dan berhenti ketika `<kondisi>` pada `until` bernilai `true` (tanpa `break` sesuai aturan praktikum).',
 		examplePseudo: 'repeat\n    input(x)\nuntil x > 0',
-		exampleGo: 'for {\n    fmt.Scan(&x)\n    if x > 0 {\n        break\n    }\n}',
+		exampleGo: 'for selesai := false; !selesai; {\n    fmt.Scan(&x)\n    if x > 0 {\n        selesai = true\n    }\n}',
 	},
 	{
 		keyword: 'until',
 		category: 'control',
 		teluSyntax: 'until <kondisi_berhenti>',
-		goEquivalent: 'if <kondisi_berhenti> { break } }',
+		goEquivalent: 'if <kondisi_berhenti> { selesai = true } }',
 		description: 'Penutup blok `repeat` beserta kondisi berhenti perulangan.',
 	},
 ];
@@ -491,8 +492,10 @@ const BASIC_TYPE_TO_GO: Readonly<Record<string, string>> = {
 	integer: 'int',
 	real: 'float64',
 	char: 'rune',
+	karakter: 'rune',
 	string: 'string',
 	boolean: 'bool',
+	logikal: 'bool',
 };
 
 /** Maps a Tel-U basic type name to its Go equivalent (returns original for custom types) */
