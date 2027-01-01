@@ -14,6 +14,13 @@ interface FormatFrame {
 	containedDepend?: boolean;
 }
 
+interface ScannerState {
+	section: 'top' | 'kamus' | 'algoritma';
+	inStruct: boolean;
+	stack: FormatFrame[];
+	unit?: { closer: string; baseIndent: string; containedDepend: boolean };
+}
+
 /**
  * Produces parallel line arrays preserving exact coordinates:
  * - `maskedLines`: comments (`//`, `{...}`, `/*...*\/`) AND string/char literals replaced with spaces.
@@ -192,6 +199,7 @@ function isCaseLabelOnMaskedLine(
 interface LineStepResult {
 	openedKind?: FormatFrame['kind'];
 	closedFrame?: FormatFrame;
+	unitCloseIndent?: string;
 	matchedCase?: { frame: FormatFrame; isInline: boolean };
 	matchedElse?: FormatFrame;
 }
@@ -201,11 +209,7 @@ function stepScannerLine(
 	maskedLine: string,
 	commentStrippedLine: string,
 	indentUnit: string,
-	state: {
-		section: 'top' | 'kamus' | 'algoritma';
-		inStruct: boolean;
-		stack: FormatFrame[];
-	}
+	state: ScannerState
 ): LineStepResult {
 	const trimmed = maskedLine.trim();
 	const trimmedWithLit = commentStrippedLine.trim();
@@ -236,9 +240,11 @@ function stepScannerLine(
 		return {};
 	}
 
-	if (/^(?:program|procedure|function)\b/i.test(trimmed) && state.section !== 'kamus') {
+	const unitHeader = /^(program|procedure|function)\b/.exec(lower);
+	if (unitHeader && state.section !== 'kamus') {
 		state.section = 'top';
 		state.stack = [];
+		state.unit = { closer: `end${unitHeader[1]}`, baseIndent, containedDepend: false };
 		return {};
 	}
 	if (/^kamus\b/.test(lower)) {
@@ -250,10 +256,12 @@ function stepScannerLine(
 		state.stack = [];
 		return {};
 	}
-	if (/^(?:endprogram|endprocedure|endfunction)\b/i.test(trimmed)) {
+	if (/^(?:endprogram|endprocedure|endfunction)$/i.test(trimmedWithLit)) {
+		const unit = state.unit;
 		state.section = 'top';
 		state.stack = [];
-		return {};
+		state.unit = undefined;
+		return unit?.containedDepend && unit.closer === lower ? { unitCloseIndent: unit.baseIndent } : {};
 	}
 
 	if (state.section !== 'algoritma') {
@@ -265,6 +273,9 @@ function stepScannerLine(
 		const restLit = dependMatch[2];
 		const restMasked = maskedLine.slice(dependMatch[1].length);
 		if (restLit.trim() && !hasInlineDependCloseOnHeader(restMasked, restLit)) {
+			if (state.unit) {
+				state.unit.containedDepend = true;
+			}
 			for (const parent of state.stack) {
 				parent.containedDepend = true;
 			}
@@ -345,7 +356,7 @@ function stepScannerLine(
 
 /**
  * Pure context-aware on-type indentation calculator for `depend on` blocks (O1-09).
- * Only emits edits when `depend on` is active (or just closed), preserving VS Code's
+ * Only emits edits in `depend on` context and at enclosing block closers, preserving VS Code's
  * native indentation everywhere else and keeping `end`/`endValue`, comments, and strings safe.
  */
 export function computeOnTypeIndentEdits(
@@ -361,11 +372,7 @@ export function computeOnTypeIndentEdits(
 
 	const { maskedLines, commentStrippedLines, lineEndsInBlockComment } =
 		maskLinesForFormatting(lines);
-	const state: {
-		section: 'top' | 'kamus' | 'algoritma';
-		inStruct: boolean;
-		stack: FormatFrame[];
-	} = {
+	const state: ScannerState = {
 		section: 'top',
 		inStruct: false,
 		stack: [],
@@ -425,7 +432,7 @@ export function computeOnTypeIndentEdits(
 	);
 	const hasDependAfterPrev = state.stack.some((f) => f.kind === 'depend' || f.containedDepend);
 
-	if (!hadDependBeforePrev && !hasDependAfterPrev) {
+	if (!hadDependBeforePrev && !hasDependAfterPrev && stepRes.unitCloseIndent === undefined) {
 		return [];
 	}
 
@@ -440,6 +447,12 @@ export function computeOnTypeIndentEdits(
 			});
 		}
 	};
+
+	if (stepRes.unitCloseIndent !== undefined) {
+		pushIndentEdit(prevIdx, stepRes.unitCloseIndent);
+		pushIndentEdit(lineIdx, stepRes.unitCloseIndent);
+		return edits;
+	}
 
 	// 1. Align `prevIdx` itself if it was a closer (`end`/`endcase`/`endif`/`endwhile`/`endfor`/`until`), `else`/`else if`, or case label
 	if (stepRes.closedFrame) {

@@ -76,6 +76,11 @@
         "title": "Tel-U Pseudo: Toggle Practice / Exam Mode"
       }
     ],
+    "configurationDefaults": {
+      "[telu-pseudo]": {
+        "editor.wordBasedSuggestions": "off"
+      }
+    },
     "configuration": {
       "title": "Tel-U Pseudocode",
       "properties": {

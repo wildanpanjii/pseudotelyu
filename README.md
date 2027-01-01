@@ -59,7 +59,7 @@ Klik **Tel-U: Practice** atau **Tel-U: Exam** di bilah status saat berkas `.alg`
 
 Untuk mematikan saran inline, mode Exam mengubah `editor.inlineSuggest.enabled` khusus bahasa Tel-U Pseudocode di pengaturan VS Code. Nilai semula dikembalikan saat kamu kembali ke Practice, jadi kembalilah ke Practice sebelum mencopot ekstensi.
 
-Daftar saran kata bawaan VS Code dan ekstensi lain masih bisa muncul dalam mode Exam. Untuk mematikan saran kata bawaan khusus pseudocode, atur `editor.wordBasedSuggestions` ke `off` di bagian `[telu-pseudo]` pada pengaturan VS Code.
+Saran kata bawaan VS Code dinonaktifkan secara default untuk berkas `.alg` di mode Practice dan Exam. Pengaturan `[telu-pseudo]` dapat mengganti nilai `editor.wordBasedSuggestions` ini. Ekstensi lain masih bisa menawarkan saran.
 
 ## Pengaturan
 

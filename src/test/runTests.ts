@@ -1474,6 +1474,15 @@ runTest('exam mode snippets: snippets loaded dynamically from snippets/telu-pseu
 	assert.deepEqual(loadSnippetDefs(path.join(snippetsPath, 'nonexistent.json')), []);
 });
 
+runTest('O2-47: VS Code word-based suggestions default to off for Tel-U pseudocode', () => {
+	const pkgPath = path.resolve(__dirname, '..', '..', 'package.json');
+	const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+	assert.equal(
+		pkg.contributes?.configurationDefaults?.['[telu-pseudo]']?.['editor.wordBasedSuggestions'],
+		'off'
+	);
+});
+
 runTest('audit 38c9ae5 fix 1: unified assignment validation for =, <-, and ← while preserving comparisons', () => {
 	const invalidTemplates: { tpl: string; expectedCodes: string[] }[] = [
 		{ tpl: '5 OP x', expectedCodes: ['invalid-assignment-lhs'] },
@@ -4581,6 +4590,50 @@ runTest('v1.1.0 audit re-check 2 (O1-09 & O2-46): outer while/repeat/for/if clos
 	afterBlockClose = applyEdits(afterBlockClose, 9, '\n');
 	assert.equal(afterBlockClose[8], '             */', 'Closing `*/` line must keep its comment alignment');
 	assert.equal(afterBlockClose[9], '            ', 'New code line after closing `*/` returns to case body indent (12 spaces)');
+});
+
+runTest('O2-48: Enter aligns unit closers after a depend on block', () => {
+	const units = [
+		{ header: 'program Uji', closer: 'endprogram', action: 'output(1)', indent: '', step: '    ' },
+		{ header: 'procedure Uji()', closer: 'endprocedure', action: 'output(1)', indent: '', step: '    ' },
+		{ header: 'function Uji() -> integer', closer: 'ENDFUNCTION', action: 'return 1', indent: '\t', step: '\t' },
+	];
+	for (const { header, closer, action, indent, step } of units) {
+		const bodyIndent = indent + step;
+		const lines = [
+			indent + header,
+			indent + 'kamus',
+			indent + 'algoritma',
+			bodyIndent + 'depend on 1',
+			bodyIndent + step + `1 : ${action}`,
+			bodyIndent + 'end',
+			bodyIndent + closer + ' // penutup',
+			bodyIndent,
+		];
+		assert.deepEqual(
+			computeOnTypeIndentEdits(lines, 7, '\n', step),
+			[
+				{ line: 6, oldIndentLen: bodyIndent.length, newIndent: indent },
+				{ line: 7, oldIndentLen: bodyIndent.length, newIndent: indent },
+			],
+			`${closer} and the next line must align with the unit header`
+		);
+	}
+
+	const nextUnit = [
+		'program P',
+		'algoritma',
+		'    depend on 1',
+		'        1 : output(1)',
+		'    endcase',
+		'endprogram',
+		'procedure Q()',
+		'algoritma',
+		'    output(1)',
+		'    endprocedure',
+		'    ',
+	];
+	assert.deepEqual(computeOnTypeIndentEdits(nextUnit, 10, '\n', '    '), []);
 });
 
 console.log('\nAll Tel-U Pseudocode tests passed!');
