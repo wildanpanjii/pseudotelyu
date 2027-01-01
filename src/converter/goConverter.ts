@@ -390,20 +390,45 @@ function tryEvalConstantRealExpr(
 	};
 
 	const parseMul = (): number | undefined => {
-		let left = parseUnary();
-		if (left === undefined) {
+		const first = parseUnary();
+		if (first === undefined) {
 			return undefined;
 		}
-		while (pos < tokens.length && tokens[pos].kind === 'OP' && (tokens[pos].value === '*' || tokens[pos].value === '/')) {
+		let left: number = first;
+		while (
+			pos < tokens.length &&
+			tokens[pos].kind === 'OP' &&
+			(tokens[pos].value === '*' ||
+				tokens[pos].value === '/' ||
+				tokens[pos].value === 'div' ||
+				tokens[pos].value === 'mod' ||
+				tokens[pos].value === '%')
+		) {
 			const op = tokens[pos++].value;
 			const right = parseUnary();
 			if (right === undefined) {
 				return undefined;
 			}
-			if (op === '/' && right === 0) {
-				return undefined;
+			if (op === '*') {
+				left = left * right;
+			} else if (op === '/') {
+				if (right === 0) {
+					return undefined;
+				}
+				left = left / right;
+			} else if (op === 'div') {
+				if (right === 0 || !Number.isInteger(left) || !Number.isInteger(right)) {
+					return undefined;
+				}
+				const q = Math.trunc(left / right);
+				left = Object.is(q, -0) ? 0 : q;
+			} else {
+				if (right === 0 || !Number.isInteger(left) || !Number.isInteger(right)) {
+					return undefined;
+				}
+				const rem = left % right;
+				left = Object.is(rem, -0) ? 0 : rem;
 			}
-			left = op === '*' ? left * right : left / right;
 			if (!Number.isFinite(left)) {
 				return undefined;
 			}

@@ -3316,24 +3316,32 @@ runTest('v1.0.1 fix 7 (O2-38 & O2-39): integer(3.9) / fractional const casts com
 		'constant HALF : real = 1 / 2',
 		'const TRUNC_LIT = integer(3.9)',
 		'const TRUNC_PI : integer = int(PI + 1.5)',
+		'const TRUNC_DIV = integer(5 div 2 + 0.5)',
 		'const LETTER = char(65)',
 		'const NEXT_LETTER = \'A\' + 1',
 		'const COPY_LETTER = LETTER',
 		'',
 		'program UjiO238O239',
 		'kamus',
-		'    a, b, c, d, e : integer',
+		'    a, b, c, d, e, g, h, j, k, m, x : integer',
 		'    f : real',
 		'    T : array [1..TRUNC_LIT] of integer',
 		'algoritma',
+		'    x <- 5',
 		'    a <- integer(3.9)',
 		'    b <- integer(-3.9)',
 		'    c <- int(PI)',
 		'    d <- integer(HALF + 2.4)',
 		'    e <- integer(2.5 ^ 2)',
+		'    g <- integer(5 div 2 + 0.5)',
+		'    h <- integer(-5 div 2 + 0.5)',
+		'    j <- integer(7 mod 3 + 0.9)',
+		'    k <- integer(2 ^ 3 div 3 + 0.5)',
+		'    m <- integer(x div 2 + 0.5)',
 		'    f <- integer(3.9) + 0.5',
 		'    T[TRUNC_LIT] <- 77',
 		'    output(a, b, c, d, e, f, TRUNC_LIT, TRUNC_PI, T[3], LETTER, NEXT_LETTER, COPY_LETTER)',
+		'    output(g, h, j, k, m, TRUNC_DIV, integer(5 div 2 + 0.5))',
 		'endprogram',
 	].join('\n');
 
@@ -3343,11 +3351,15 @@ runTest('v1.0.1 fix 7 (O2-38 & O2-39): integer(3.9) / fractional const casts com
 	assert.ok(goCode.includes('b = int(-3)'), `Expected integer(-3.9) -> int(-3):\n${goCode}`);
 	assert.ok(goCode.includes('c = int(3)'), `Expected int(PI) -> int(3):\n${goCode}`);
 	assert.ok(goCode.includes('e = int(6)'), `Expected integer(2.5 ^ 2) -> int(6):\n${goCode}`);
-	assert.ok(!goCode.includes('"math"'), `Constant integer(2.5 ^ 2) must not emit unused math import:\n${goCode}`);
+	assert.ok(goCode.includes('g = int(2)'), `Expected integer(5 div 2 + 0.5) -> int(2):\n${goCode}`);
+	assert.ok(goCode.includes('h = int(-1)'), `Expected integer(-5 div 2 + 0.5) -> int(-1):\n${goCode}`);
+	assert.ok(goCode.includes('j = int(1)'), `Expected integer(7 mod 3 + 0.9) -> int(1):\n${goCode}`);
+	assert.ok(goCode.includes('k = int(2)'), `Expected integer(2 ^ 3 div 3 + 0.5) -> int(2):\n${goCode}`);
+	assert.ok(!goCode.includes('"math"'), `Constant integer(2.5 ^ 2) and integer(2 ^ 3 div 3 + 0.5) must not emit unused math import:\n${goCode}`);
 	assert.ok(goCode.includes('string(LETTER)'), `Expected const LETTER = char(65) wrapped in string(LETTER):\n${goCode}`);
 	assert.ok(goCode.includes('string(NEXT_LETTER)'), `Expected const NEXT_LETTER wrapped in string():\n${goCode}`);
 	assert.ok(goCode.includes('string(COPY_LETTER)'), `Expected const COPY_LETTER wrapped in string():\n${goCode}`);
-	verifyGoProgram('v101-o2-38-o2-39', goCode, '3 -3 3 2 6 3.5 3 4 77 A B A');
+	verifyGoProgram('v101-o2-38-o2-39', goCode, '3 -3 3 2 6 3.5 3 4 77 A B A\n2 -1 1 2 2 2 2');
 });
 
 runTest('v1.0.1 fix 8 (M26-11): docs/telu-syntax-spec.md matches strict vs relaxed rules empirically', () => {
