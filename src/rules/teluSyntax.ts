@@ -57,6 +57,7 @@ export const BASIC_TYPES: readonly SyntaxEntry[] = [
 	{
 		keyword: 'char',
 		category: 'type',
+		aliases: ['karakter'],
 		teluSyntax: '<nama> : char',
 		goEquivalent: 'rune (atau byte)',
 		description: "Tipe data karakter tunggal dengan kutip tunggal (misal `'a'`).",
@@ -75,7 +76,7 @@ export const BASIC_TYPES: readonly SyntaxEntry[] = [
 	{
 		keyword: 'boolean',
 		category: 'type',
-		aliases: ['Boolean'],
+		aliases: ['Boolean', 'logikal'],
 		teluSyntax: '<nama> : boolean',
 		goEquivalent: 'bool',
 		description: 'Tipe data logika bernilai `true` atau `false`.',
@@ -491,8 +492,10 @@ const BASIC_TYPE_TO_GO: Readonly<Record<string, string>> = {
 	integer: 'int',
 	real: 'float64',
 	char: 'rune',
+	karakter: 'rune',
 	string: 'string',
 	boolean: 'bool',
+	logikal: 'bool',
 };
 
 /** Maps a Tel-U basic type name to its Go equivalent (returns original for custom types) */

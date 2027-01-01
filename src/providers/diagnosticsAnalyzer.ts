@@ -283,11 +283,24 @@ function collectDeclaredTypeNames(maskedLines: readonly string[]): Set<string> {
 	return types;
 }
 
+/** Indonesian basic type terms from Modul 2 Tabel 2-3 accepted as aliases in Relaxed Mode */
+const RELAXED_TYPE_ALIASES: Readonly<Record<string, string>> = {
+	karakter: 'char',
+	logikal: 'boolean',
+};
+
 /** Validates a Tel-U type expression (basic type, declared custom type, or `array [...] of <elemType>`) */
 function validateTeluTypeExpr(
 	rawType: string,
-	knownTypes: ReadonlySet<string>
-): { ok: true } | { ok: false; code: 'invalid-struct-field' | 'unknown-type'; message: string } {
+	knownTypes: ReadonlySet<string>,
+	mode: ValidationMode = 'strict'
+):
+	| { ok: true }
+	| {
+			ok: false;
+			code: 'invalid-struct-field' | 'unknown-type' | 'non-standard-type';
+			message: string;
+	  } {
 	const t = rawType.trim();
 	if (!t) {
 		return {
@@ -320,7 +333,7 @@ function validateTeluTypeExpr(
 				message: "Tipe elemen array setelah 'of' belum dituliskan.",
 			};
 		}
-		return validateTeluTypeExpr(arrMatch[2].trim(), knownTypes);
+		return validateTeluTypeExpr(arrMatch[2].trim(), knownTypes, mode);
 	}
 
 	if (!/^[A-Za-z_]\w*$/.test(t)) {
@@ -331,7 +344,19 @@ function validateTeluTypeExpr(
 		};
 	}
 
-	if (!knownTypes.has(t.toLowerCase())) {
+	const lower = t.toLowerCase();
+	if (!knownTypes.has(lower)) {
+		const canonical = RELAXED_TYPE_ALIASES[lower];
+		if (canonical) {
+			if (mode === 'relaxed') {
+				return { ok: true };
+			}
+			return {
+				ok: false,
+				code: 'non-standard-type',
+				message: `Tipe data '${t}' adalah alias non-baku; pada Strict Mode gunakan '${canonical}' (atau beralih ke Relaxed Mode).`,
+			};
+		}
 		return {
 			ok: false,
 			code: 'unknown-type',
@@ -352,7 +377,8 @@ function validateStructFieldText(
 	colOffset: number,
 	structFields: Set<string>,
 	knownTypes: ReadonlySet<string>,
-	issues: LintIssue[]
+	issues: LintIssue[],
+	mode: ValidationMode = 'strict'
 ): void {
 	const trimmedAll = text.trim();
 	if (!trimmedAll) {
@@ -522,7 +548,7 @@ function validateStructFieldText(
 				continue;
 			}
 
-			const typeCheck = validateTeluTypeExpr(typePart, knownTypes);
+			const typeCheck = validateTeluTypeExpr(typePart, knownTypes, mode);
 			if (!typeCheck.ok) {
 				issues.push({
 					line: lineIdx,
@@ -667,7 +693,8 @@ function checkExpressionSyntax(
 			two === '&&' ||
 			two === '||' ||
 			two === '<<' ||
-			two === '>>'
+			two === '>>' ||
+			two === '&^'
 		) {
 			tokens.push({ kind: 'BIN_OP', value: two, start: i, end: i + 2 });
 			i += 2;
@@ -715,7 +742,9 @@ function checkExpressionSyntax(
 				endCol: exprStartCol + tok.end,
 				message: isAssignOp
 					? `Operator penugasan '${tok.value}' tidak boleh digunakan dalam ekspresi atau kondisi; gunakan '==' untuk perbandingan.`
-					: `Operator atau simbol '${tok.value}' tidak valid dalam ekspresi.`,
+					: tok.value === '!'
+						? "Operator '!' bukan operator negasi pseudocode Tel-U; gunakan kata kunci 'not'."
+						: `Operator atau simbol '${tok.value}' tidak valid dalam ekspresi.`,
 				severity: 'error',
 				code: isAssignOp ? 'assignment-in-expression' : 'invalid-expression',
 			});
@@ -1522,7 +1551,8 @@ export function analyzeTeluDocument(
 							firstCol,
 							activeStruct.fields,
 							knownTypes,
-							issues
+							issues,
+							mode
 						);
 					}
 					if (afterClose) {
@@ -1544,7 +1574,8 @@ export function analyzeTeluDocument(
 					firstCol,
 					activeStruct.fields,
 					knownTypes,
-					issues
+					issues,
+					mode
 				);
 				continue;
 			}
@@ -1584,7 +1615,7 @@ export function analyzeTeluDocument(
 					const inside = rest.slice(0, closeIdx).trim();
 					const afterClose = rest.slice(closeIdx + 1).trim();
 					if (inside) {
-						validateStructFieldText(inside, lineIdx, restCol, fields, knownTypes, issues);
+						validateStructFieldText(inside, lineIdx, restCol, fields, knownTypes, issues, mode);
 					}
 					if (afterClose) {
 						issues.push({
@@ -1599,7 +1630,7 @@ export function analyzeTeluDocument(
 				} else {
 					activeStruct = { name: structName, line: lineIdx, col: firstCol, fields };
 					if (rest.trim()) {
-						validateStructFieldText(rest, lineIdx, restCol, fields, knownTypes, issues);
+						validateStructFieldText(rest, lineIdx, restCol, fields, knownTypes, issues, mode);
 					}
 				}
 				continue;
@@ -1620,7 +1651,7 @@ export function analyzeTeluDocument(
 						code: 'invalid-type-declaration',
 					});
 				} else {
-					const typeCheck = validateTeluTypeExpr(targetType, knownTypes);
+					const typeCheck = validateTeluTypeExpr(targetType, knownTypes, mode);
 					if (!typeCheck.ok) {
 						issues.push({
 							line: lineIdx,
@@ -1628,7 +1659,10 @@ export function analyzeTeluDocument(
 							endCol: rawLine.length,
 							message: typeCheck.message,
 							severity: 'error',
-							code: typeCheck.code === 'unknown-type' ? 'unknown-type' : 'invalid-type-declaration',
+							code:
+								typeCheck.code === 'unknown-type' || typeCheck.code === 'non-standard-type'
+									? typeCheck.code
+									: 'invalid-type-declaration',
 						});
 					}
 				}
@@ -1648,15 +1682,68 @@ export function analyzeTeluDocument(
 			continue;
 		}
 
-		const constMatch = /^(?:constant|const)\s+([A-Za-z_]\w*)\b/i.exec(trimmed);
-		if (constMatch) {
-			if (currentUnit === 'none') {
-				globalDeclared.add(constMatch[1]);
-			} else {
-				scopeDeclared.add(constMatch[1]);
+		const constDeclMatch = /^(?:constant|const)\b/i.exec(trimmed);
+		if (constDeclMatch) {
+			const constParts =
+				/^(?:constant|const)\s+([A-Za-z_]\w*)(?:\s*:\s*([^=]+))?\s*=\s*(.*)$/i.exec(trimmed);
+			if (!constParts) {
+				const fallbackName = /^(?:constant|const)\s+([A-Za-z_]\w*)\b/i.exec(trimmed);
+				if (fallbackName) {
+					if (currentUnit === 'none') {
+						globalDeclared.add(fallbackName[1]);
+					} else {
+						scopeDeclared.add(fallbackName[1]);
+					}
+				}
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Format deklarasi konstanta harus 'constant <NAMA> : <tipe> = <nilai>' atau 'const <NAMA> = <nilai>'.",
+					severity: mode === 'strict' ? 'error' : 'warning',
+					code: 'invalid-declaration',
+				});
+				continue;
 			}
+
+			const constName = constParts[1];
+			const constType = constParts[2]?.trim();
+			if (currentUnit === 'none') {
+				globalDeclared.add(constName);
+			} else {
+				scopeDeclared.add(constName);
+			}
+
+			if (constType !== undefined) {
+				const typeCheck = validateTeluTypeExpr(constType, knownTypes, mode);
+				if (!typeCheck.ok) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: typeCheck.message,
+						severity: mode === 'strict' ? 'error' : 'warning',
+						code:
+							typeCheck.code === 'unknown-type' || typeCheck.code === 'non-standard-type'
+								? typeCheck.code
+								: 'invalid-declaration',
+					});
+				}
+			}
+
 			const eqIdx = rawLine.indexOf('=');
-			if (eqIdx !== -1) {
+			const rhsWithLiterals = commentStrippedLines[lineIdx].slice(eqIdx + 1);
+			if (!rhsWithLiterals.trim()) {
+				issues.push({
+					line: lineIdx,
+					startCol: eqIdx,
+					endCol: rawLine.length,
+					message: "Nilai konstanta setelah '=' belum dituliskan.",
+					severity: 'error',
+					code: 'invalid-declaration',
+				});
+			} else {
 				checkExpressionIdentifiers(
 					rawLine.slice(eqIdx + 1),
 					eqIdx + 1,
@@ -1666,13 +1753,7 @@ export function analyzeTeluDocument(
 					issues,
 					new Set<string>()
 				);
-				checkExpressionSyntax(
-					commentStrippedLines[lineIdx].slice(eqIdx + 1),
-					eqIdx + 1,
-					lineIdx,
-					issues,
-					false
-				);
+				checkExpressionSyntax(rhsWithLiterals, eqIdx + 1, lineIdx, issues, false);
 			}
 			continue;
 		}
@@ -1729,7 +1810,7 @@ export function analyzeTeluDocument(
 						code: 'missing-return-type',
 					});
 				} else if (checkReturnTypeValidity) {
-					const retCheck = validateTeluTypeExpr(returnPart, knownTypes);
+					const retCheck = validateTeluTypeExpr(returnPart, knownTypes, mode);
 					if (!retCheck.ok) {
 						issues.push({
 							line: lineIdx,
@@ -1883,6 +1964,25 @@ export function analyzeTeluDocument(
 							if (id) {
 								scopeDeclared.add(id);
 							}
+						}
+						const typeCheck = validateTeluTypeExpr(varMatch[2], knownTypes, mode);
+						if (!typeCheck.ok) {
+							const colonRel = segTrimmed.indexOf(':');
+							const typeOffset =
+								colonRel !== -1
+									? colonRel + 1 + segTrimmed.slice(colonRel + 1).search(/\S/)
+									: 0;
+							issues.push({
+								line: lineIdx,
+								startCol: absStart + Math.max(0, typeOffset),
+								endCol: absEnd,
+								message: typeCheck.message,
+								severity: mode === 'strict' ? 'error' : 'warning',
+								code:
+									typeCheck.code === 'unknown-type' || typeCheck.code === 'non-standard-type'
+										? typeCheck.code
+										: 'invalid-declaration',
+							});
 						}
 					} else {
 						invalidSegments.push({ text: segTrimmed, startCol: absStart, endCol: absEnd });
