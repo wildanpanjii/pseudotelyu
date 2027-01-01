@@ -165,7 +165,7 @@
     "keywords": {
       "patterns": [
         {
-          "match": "(?i)^\\s*(otherwise|default)\\b(?=\\s*:(?!\\s*(?:array\\b|integer\\b|real\\b|char\\b|string\\b|boolean\\b|(?!(?:return|if|while|for|repeat|depend|input|output|read|write|print|scan)\\b)[A-Za-z_]\\w*\\s*(?:$|[,;)>]|//|\\{|/\\*))))",
+          "match": "(?i)^\\s*(otherwise|default)\\b(?=\\s*:(?!\\s*(?:integer|real|char|string|boolean|array)\\b))",
           "captures": {
             "1": { "name": "keyword.control.conditional.telu-pseudo" }
           }
