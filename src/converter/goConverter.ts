@@ -2826,13 +2826,63 @@ export function convertPseudocodeToGo(source: string): string {
 					if (resolvedRaw) {
 						inferredTeluType = resolvedRaw;
 					} else {
-						const addSplit = findLastTopLevelBinaryOp(stripOuterParens(rawConstRhs), 'add');
-						if (
-							addSplit &&
-							(isCharExpr(stripOuterParens(rawConstRhs).slice(0, addSplit.index)) ||
-								isCharExpr(stripOuterParens(rawConstRhs).slice(addSplit.index + addSplit.len)))
-						) {
-							inferredTeluType = 'char';
+						const inferConstAddType = (expr: string): 'char' | 'integer' | undefined => {
+							const inner = stripOuterParens(expr);
+							if (!inner) {
+								return undefined;
+							}
+							if (charLiteralRegex.test(inner)) {
+								return 'char';
+							}
+							const resolvedPrim = normalizePrimitiveTeluType(resolveExprTeluType(inner));
+							if (resolvedPrim === 'char') {
+								return 'char';
+							}
+							if (resolvedPrim === 'integer') {
+								return 'integer';
+							}
+							const addSplit = findLastTopLevelBinaryOp(inner, 'add');
+							if (addSplit) {
+								const leftType = inferConstAddType(inner.slice(0, addSplit.index));
+								const rightType = inferConstAddType(inner.slice(addSplit.index + addSplit.len));
+								if (addSplit.op === '-') {
+									if (leftType === 'char' && rightType === 'char') {
+										return 'integer';
+									}
+									if (leftType === 'char' && rightType === 'integer') {
+										return 'char';
+									}
+									if (leftType === 'integer' && rightType === 'integer') {
+										return 'integer';
+									}
+									return undefined;
+								}
+								if (
+									(leftType === 'char' && rightType === 'integer') ||
+									(leftType === 'integer' && rightType === 'char')
+								) {
+									return 'char';
+								}
+								if (
+									(leftType === 'char' && rightType === 'char') ||
+									(leftType === 'integer' && rightType === 'integer')
+								) {
+									return 'integer';
+								}
+								return undefined;
+							}
+							if (
+								tryEvalConstantIntExpr(inner, scopeConstIntValues, scopeConstRealValues) !==
+								undefined
+							) {
+								return 'integer';
+							}
+							return undefined;
+						};
+
+						const inferredAdd = inferConstAddType(rawConstRhs);
+						if (inferredAdd) {
+							inferredTeluType = inferredAdd;
 						} else if (
 							tryEvalConstantIntExpr(rawConstRhs, scopeConstIntValues, scopeConstRealValues) !==
 							undefined

@@ -3405,4 +3405,37 @@ runTest('v1.0.1 fix 8 (M26-11): docs/telu-syntax-spec.md matches strict vs relax
 	assert.deepEqual(analyzeTeluDocument(relaxedOnlySrc, 'relaxed'), [], 'Relaxed must accept missing endprogram and karakter/logikal');
 });
 
+runTest('v1.0.1 fix 9 (O2-44): difference of two chars (const L = \'C\' - \'A\') is integer while char +/- int stays char', () => {
+	const src = [
+		"const C1 = 'A'",
+		"const C2 = 'C'",
+		"const L = 'C' - 'A'",
+		'const D = C2 - C1',
+		"const ALPHA_LEN = 'z' - 'a' + 1",
+		"const NEXT = 'A' + 1",
+		"const PREV = 'C' - 1",
+		"const SHIFTED = 'A' + L",
+		'const COPY_L = L',
+		'',
+		'program UjiO244',
+		'kamus',
+		'    half : real',
+		'algoritma',
+		'    half <- L / 2',
+		"    output(L, D, ALPHA_LEN, COPY_L, half, NEXT, PREV, SHIFTED, 'C' - 'A')",
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(!goCode.includes('string(L)'), `const L = 'C' - 'A' must NOT be wrapped in string(L):\n${goCode}`);
+	assert.ok(!goCode.includes('string(D)'), `const D = C2 - C1 must NOT be wrapped in string(D):\n${goCode}`);
+	assert.ok(!goCode.includes('string(ALPHA_LEN)'), `const ALPHA_LEN must NOT be wrapped in string():\n${goCode}`);
+	assert.ok(!goCode.includes('string(COPY_L)'), `const COPY_L must NOT be wrapped in string():\n${goCode}`);
+	assert.ok(goCode.includes('string(NEXT)'), `const NEXT = 'A' + 1 must stay char:\n${goCode}`);
+	assert.ok(goCode.includes('string(PREV)'), `const PREV = 'C' - 1 must stay char:\n${goCode}`);
+	assert.ok(goCode.includes('string(SHIFTED)'), `const SHIFTED = 'A' + L must stay char:\n${goCode}`);
+	verifyGoProgram('v101-o2-44-char-diff', goCode, '2 2 26 2 1 B B C 2');
+});
+
 console.log('\nAll Tel-U Pseudocode tests passed!');
