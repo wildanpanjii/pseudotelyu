@@ -1011,7 +1011,9 @@ runTest('converter: converts 02_percabangan_perulangan.alg cleanly', () => {
 	assert.ok(go.includes('if x % 2 == 0 && x > 0 {'));
 	assert.ok(go.includes('} else if x < 0 {'));
 	assert.ok(go.includes('for jumlahGenap > 0 {'));
-	assert.ok(go.includes('if n > 0 {\n\t\t\tbreak'));
+	assert.ok(go.includes('for selesai := false; !selesai; {'));
+	assert.ok(go.includes('if n > 0 {\n\t\t\tselesai = true'));
+	assert.ok(!go.includes('break'), 'repeat-until conversion must not use break');
 	verifyGoProgram('02_percabangan_perulangan.alg', go);
 });
 
@@ -2976,6 +2978,577 @@ runTest('audit 1a31c8d fix 2 (O2-34): multiline kamus forward function missing -
 			`[${mode}] 'hasil' and 'K' must remain declared (no undeclared-variable), got: ${JSON.stringify(issues)}`
 		);
 	}
+});
+
+runTest('repeat-until without break/continue: nested flags, custom boolean type, user selesai collision, and pointer param', () => {
+	const fibAndNestedSrc = [
+		'type Logika : boolean',
+		'',
+		'procedure cekSampai(in/out ok : Logika, in/out cnt : integer)',
+		'algoritma',
+		'    repeat',
+		'        cnt <- cnt + 1',
+		'        if cnt >= 3 then',
+		'            ok <- true',
+		'        endif',
+		'    until ok',
+		'endprocedure',
+		'',
+		'program UjiRepeatNoBreak',
+		'kamus',
+		'    selesai, valid : Logika',
+		'    selesai1, i, j, sum, cnt : integer',
+		'algoritma',
+		'    selesai <- false',
+		'    valid <- false',
+		'    selesai1 <- 10',
+		'    sum <- 0',
+		'    i <- 1',
+		'    repeat',
+		'        j <- 1',
+		'        repeat',
+		'            sum <- sum + i * j',
+		'            j <- j + 1',
+		'        until j > 2',
+		'        i <- i + 1',
+		'        if i > 2 then',
+		'            selesai <- true',
+		'        endif',
+		'    until selesai',
+		'    cnt <- 0',
+		'    cekSampai(valid, cnt)',
+		'    repeat',
+		'        selesai1 <- selesai1 + 1',
+		'    until selesai1 >= 12',
+		'    output(sum, cnt, valid, selesai1)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(fibAndNestedSrc, 'strict'), []);
+	const goCode = convertPseudocodeToGo(fibAndNestedSrc);
+	assert.ok(!/\bbreak\b/.test(goCode), `Generated Go must NOT contain break:\n${goCode}`);
+	assert.ok(!/\bcontinue\b/.test(goCode), `Generated Go must NOT contain continue:\n${goCode}`);
+	assert.ok(goCode.includes('for selesai2 := false; !selesai2; {'), `Expected collision-safe selesai2:\n${goCode}`);
+	assert.ok(goCode.includes('for selesai3 := false; !selesai3; {'), `Expected nested selesai3:\n${goCode}`);
+	assert.ok(goCode.includes('if selesai {\n\t\t\tselesai2 = true'), `Expected custom-bool condition in if:\n${goCode}`);
+	assert.ok(goCode.includes('if *ok {\n\t\t\tselesai2 = true'), `Expected pointer custom-bool condition in if:\n${goCode}`);
+	verifyGoProgram('repeat-no-break-complex', goCode, '9 3 true 12');
+
+	// Standard single + nested repeat without user `selesai` uses `selesai` and `selesai1`
+	const cleanSrc = [
+		'program UjiRepeatStandard',
+		'kamus',
+		'    a, b, total : integer',
+		'algoritma',
+		'    total <- 0',
+		'    a <- 1',
+		'    repeat',
+		'        b <- 1',
+		'        repeat',
+		'            total <- total + 1',
+		'            b <- b + 1',
+		'        until b > 3',
+		'        a <- a + 1',
+		'    until a > 2',
+		'    output(total)',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(cleanSrc, 'strict'), []);
+	const cleanGo = convertPseudocodeToGo(cleanSrc);
+	assert.ok(!/\bbreak\b/.test(cleanGo), `Must NOT contain break:\n${cleanGo}`);
+	assert.ok(cleanGo.includes('for selesai := false; !selesai; {'), `Expected outer selesai:\n${cleanGo}`);
+	assert.ok(cleanGo.includes('for selesai1 := false; !selesai1; {'), `Expected inner selesai1:\n${cleanGo}`);
+	verifyGoProgram('repeat-no-break-standard', cleanGo, '6');
+});
+
+runTest('v1.0.1 fix 1 (M26-01): input(...) for char handles consecutive chars, spaces, post-integer, and Windows CRLF newlines', () => {
+	const singleAndLoopSrc = [
+		'type Huruf : char',
+		'',
+		'procedure bacaChar(out ch : char)',
+		'algoritma',
+		'    input(ch)',
+		'endprocedure',
+		'',
+		'program HitungGo',
+		'kamus',
+		'    c : char',
+		'    h : Huruf',
+		'    T : array [1..2] of char',
+		'    counter, flag, spaces : integer',
+		'algoritma',
+		'    input(c)',
+		'    counter <- 0',
+		'    flag <- 0',
+		'    spaces <- 0',
+		'    while c != \'.\' do',
+		'        if c == \' \' then',
+		'            spaces <- spaces + 1',
+		'        endif',
+		'        if c == \'g\' then',
+		'            flag <- 1',
+		'        else if flag == 1 and c == \'o\' then',
+		'            flag <- 0',
+		'            counter <- counter + 1',
+		'        else',
+		'            flag <- 0',
+		'        endif',
+		'        input(c)',
+		'    endwhile',
+		'    bacaChar(T[1])',
+		'    input(h)',
+		'    output(counter, spaces, T[1], h)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(singleAndLoopSrc, 'strict'), []);
+	const goCode = convertPseudocodeToGo(singleAndLoopSrc);
+	assert.ok(goCode.includes('func readChar(skipSpace bool) rune {'), `Expected readChar helper:\n${goCode}`);
+	assert.ok(goCode.includes('c = readChar(false)'), `Expected c = readChar(false):\n${goCode}`);
+	assert.ok(goCode.includes('*ch = readChar(false)'), `Expected pointer char readChar:\n${goCode}`);
+	assert.ok(goCode.includes('h = Huruf(readChar(false))'), `Expected custom char alias cast:\n${goCode}`);
+	// Consecutive chars + space preservation + Windows CRLF newlines between subsequent char inputs
+	verifyGoProgram('v101-m26-01-char-loop-crlf', goCode, '3 2 Q K', 'Ini go langgolanggo.\r\nQ\r\nK\r\n');
+	verifyGoProgram('v101-m26-01-char-loop-seq', goCode, '3 0 Q K', 'Inigolanggolanggo.QK\n');
+
+	// Post-integer char input (Modul 2.5 #3 pattern) + consecutive chars with Windows CRLF & Unix LF
+	const afterIntSrc = [
+		'program UjiCharAfterInt',
+		'kamus',
+		'    n1, n2, n3 : integer',
+		'    c1, c2, c3, a, b, m : char',
+		'    readChar : integer',
+		'algoritma',
+		'    readChar <- 7',
+		'    input(n1, n2)',
+		'    input(c1)',
+		'    input(c2)',
+		'    input(c3)',
+		'    input(a, b)',
+		'    input(n3, m)',
+		'    output(readChar, n1, n2, c1, c2, c3, a, b, n3, m)',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(afterIntSrc, 'strict'), []);
+	const afterIntGo = convertPseudocodeToGo(afterIntSrc);
+	assert.ok(
+		afterIntGo.includes('func readChar_(skipSpace bool) rune {'),
+		`Expected collision-safe readChar_ when user declares readChar:\n${afterIntGo}`
+	);
+	// Windows CRLF after integers, consecutive SNO, space-separated A b, CRLF between n3 and m
+	verifyGoProgram(
+		'v101-m26-01-after-int-crlf',
+		afterIntGo,
+		'7 10 20 S N O A b 42 Z',
+		'10 20\r\nSNO\r\nA b\r\n42\r\nZ\r\n'
+	);
+	// Windows CRLF between each individual char + mixed space-separated n3 m + consecutive Ab
+	verifyGoProgram(
+		'v101-m26-01-each-line-crlf',
+		afterIntGo,
+		'7 10 20 S N O A b 42 Z',
+		'10 20\r\nS\r\nN\r\nO\r\nAb\r\n42  Z\r\n'
+	);
+	// Unix LF
+	verifyGoProgram(
+		'v101-m26-01-after-int-lf',
+		afterIntGo,
+		'7 10 20 S N O A b 42 Z',
+		'10 20\nSNO\nA\nb\n42 Z\n'
+	);
+});
+
+runTest('v1.0.1 fix 2 (M26-05): kamus validates variable types; karakter/logikal accepted in relaxed and rejected in strict', () => {
+	const indoTypesSrc = [
+		'type AliasKar : karakter',
+		'type RecIndo <',
+		'    simbol : karakter',
+		'    aktif : logikal',
+		'>',
+		'function cek(a : karakter) -> logikal',
+		'algoritma',
+		'    return a == \'A\'',
+		'endfunction',
+		'program UjiTipeIndo',
+		'kamus',
+		'    c : karakter',
+		'    b : logikal',
+		'    arr : array [1..2] of karakter',
+		'algoritma',
+		'    input(c)',
+		'    arr[1] <- c',
+		'    b <- cek(arr[1])',
+		'    output(c, b)',
+		'endprogram',
+	].join('\n');
+
+	const strictIssues = analyzeTeluDocument(indoTypesSrc, 'strict');
+	assert.ok(
+		strictIssues.filter((i) => i.code === 'non-standard-type').length >= 5,
+		`Strict mode must flag non-standard-type for karakter/logikal, got: ${JSON.stringify(strictIssues)}`
+	);
+	assert.deepEqual(
+		analyzeTeluDocument(indoTypesSrc, 'relaxed'),
+		[],
+		'Relaxed mode must accept karakter and logikal cleanly'
+	);
+
+	const goCode = convertPseudocodeToGo(indoTypesSrc);
+	assert.ok(goCode.includes('var c rune'), `Expected karakter -> rune:\n${goCode}`);
+	assert.ok(goCode.includes('var b bool'), `Expected logikal -> bool:\n${goCode}`);
+	assert.ok(goCode.includes('c = readChar(false)'), `Expected karakter input to use readChar:\n${goCode}`);
+	assert.ok(goCode.includes('string(c)'), `Expected karakter output to wrap string(c):\n${goCode}`);
+	verifyGoProgram('v101-m26-05-indo-types', goCode, 'A true', 'A\r\n');
+
+	const typoKamusSrc = [
+		'program UjiTypoKamus',
+		'kamus',
+		'    x : interger',
+		'    T : array [1..3] of strng',
+		'algoritma',
+		'    x <- 1',
+		'    output(x)',
+		'endprogram',
+	].join('\n');
+	const strictTypo = analyzeTeluDocument(typoKamusSrc, 'strict');
+	assert.equal(
+		strictTypo.filter((i) => i.code === 'unknown-type' && i.severity === 'error').length,
+		2,
+		`Strict mode must flag 2 unknown-type errors in kamus, got: ${JSON.stringify(strictTypo)}`
+	);
+	assert.ok(
+		!strictTypo.some((i) => i.code === 'undeclared-variable'),
+		'Declared variable with typo type must not trigger cascading undeclared-variable'
+	);
+	const relaxedTypo = analyzeTeluDocument(typoKamusSrc, 'relaxed');
+	assert.equal(
+		relaxedTypo.filter((i) => i.code === 'unknown-type' && i.severity === 'warning').length,
+		2,
+		`Relaxed mode must flag 2 unknown-type warnings in kamus, got: ${JSON.stringify(relaxedTypo)}`
+	);
+});
+
+runTest('v1.0.1 fix 3 (M26-04): untyped constants (const PI = 3.14159, constant MARKER = "AKHIR") lint & compile cleanly', () => {
+	const src = [
+		'const PI = 3.14',
+		'constant N = 2 ^ 3',
+		'',
+		'program UjiConstUntyped',
+		'kamus',
+		'    constant MARKER = "AKHIR"',
+		'    const CH = \'Z\'',
+		'    const HALF = 1 / 2',
+		'    r : real',
+		'    T : array [1..N] of integer',
+		'algoritma',
+		'    r <- 2.0',
+		'    T[N] <- 99',
+		'    output(PI * r, MARKER, CH, HALF, T[N])',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	assert.deepEqual(analyzeTeluDocument(src, 'relaxed'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(!goCode.includes('TODO:'), `Untyped constants must not emit TODO:\n${goCode}`);
+	assert.ok(goCode.includes('const PI = 3.14'), `Expected untyped const PI:\n${goCode}`);
+	assert.ok(goCode.includes('const N = 8'), `Expected folded untyped const N = 8:\n${goCode}`);
+	assert.ok(goCode.includes('const MARKER = "AKHIR"'), `Expected untyped const MARKER:\n${goCode}`);
+	assert.ok(!goCode.includes('"math"'), 'Folded untyped constant power must not emit unused math import');
+	verifyGoProgram('v101-m26-04-untyped-const', goCode, '6.28 AKHIR Z 0.5 99');
+
+	const malformedConst = [
+		'program UjiBadConst',
+		'kamus',
+		'    constant X',
+		'    constant Y : integer =',
+		'    constant Z : interger = 5',
+		'algoritma',
+		'    output(X, Y, Z)',
+		'endprogram',
+	].join('\n');
+	const badIssues = analyzeTeluDocument(malformedConst, 'strict');
+	assert.ok(
+		badIssues.filter((i) => i.code === 'invalid-declaration').length === 2,
+		`Malformed constants must flag invalid-declaration, got: ${JSON.stringify(badIssues)}`
+	);
+	assert.ok(
+		badIssues.some((i) => i.code === 'unknown-type'),
+		`Unknown constant type must flag unknown-type, got: ${JSON.stringify(badIssues)}`
+	);
+});
+
+runTest('v1.0.1 fix 4 (M26-06): Tel-U type casts (integer/real/char) and mixed cast expressions compile & run in Go', () => {
+	const src = [
+		'program UjiCasting',
+		'kamus',
+		'    pi, f, a, b, halfLen : real',
+		'    n, r : integer',
+		'    c : char',
+		'    s : string',
+		'algoritma',
+		'    pi <- 3.9',
+		'    n <- integer(pi)',
+		'    r <- int(2020.0) mod 19',
+		'    f <- real(n)',
+		'    c <- char(65)',
+		'    a <- int(pi) + 0.5',
+		'    b <- float64(n) ^ 2',
+		'    s <- "Telkom"',
+		'    halfLen <- len(s) / 2',
+		'    output(n, r, f, c, a, b, halfLen)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('n = int(pi)'), `Expected integer(pi) -> int(pi):\n${goCode}`);
+	assert.ok(goCode.includes('f = float64(n)'), `Expected real(n) -> float64(n):\n${goCode}`);
+	assert.ok(goCode.includes('c = rune(65)'), `Expected char(65) -> rune(65):\n${goCode}`);
+	assert.ok(goCode.includes('a = float64(int(pi)) + 0.5'), `Expected int(pi) promoted to float64:\n${goCode}`);
+	assert.ok(goCode.includes('halfLen = float64(len(s)) / 2'), `Expected len(s) promoted to float64:\n${goCode}`);
+	verifyGoProgram('v101-m26-06-casting', goCode, '3 6 3 A 3.5 9 3');
+});
+
+runTest('v1.0.1 fix 5 (M26-07): bitwise &^ stays intact without math.Pow and ! gives clear guidance toward not', () => {
+	const bitwiseSrc = [
+		'program UjiBitClear',
+		'kamus',
+		'    a, b, r1, r2 : integer',
+		'algoritma',
+		'    a <- 10',
+		'    b <- 3',
+		'    r1 <- a | b',
+		'    r2 <- a &^ b',
+		'    output(r1, r2)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(bitwiseSrc, 'strict'), []);
+	const goCode = convertPseudocodeToGo(bitwiseSrc);
+	assert.ok(goCode.includes('r2 = a &^ b'), `Expected bitwise &^ preserved:\n${goCode}`);
+	assert.ok(!goCode.includes('math.Pow'), 'Bitwise &^ must NOT be converted to math.Pow');
+	assert.ok(!goCode.includes('"math"'), 'Must NOT emit unused math import for &^');
+	verifyGoProgram('v101-m26-07-bitclear', goCode, '11 8');
+
+	const bangSrc = [
+		'program UjiBang',
+		'kamus',
+		'    ok : boolean',
+		'algoritma',
+		'    ok <- !false',
+		'    output(ok)',
+		'endprogram',
+	].join('\n');
+	const bangIssues = analyzeTeluDocument(bangSrc, 'strict');
+	assert.ok(
+		bangIssues.some((i) => i.code === 'invalid-expression' && i.message.includes("'not'")),
+		`Expected clear guidance to use 'not' instead of '!', got: ${JSON.stringify(bangIssues)}`
+	);
+});
+
+runTest('v1.0.1 fix 6 (O2-36): named real alias (Desimal) assigned/returned into plain real (float64) and vice versa compiles & runs', () => {
+	const src = [
+		'type Desimal : real',
+		'type Harga : real',
+		'',
+		'function keReal(d : Desimal, k : integer) -> real',
+		'algoritma',
+		'    return d + k',
+		'endfunction',
+		'',
+		'procedure cetakReal(in r : real)',
+		'algoritma',
+		'    output(r)',
+		'endprocedure',
+		'',
+		'program UjiO236',
+		'kamus',
+		'    x, y : Desimal',
+		'    h : Harga',
+		'    n : integer',
+		'    r1, r2, r3, r4, r5, r6, r7 : real',
+		'algoritma',
+		'    x <- 2.5',
+		'    y <- 1.5',
+		'    n <- 1',
+		'    r1 <- x',
+		'    r2 <- x + n',
+		'    r3 <- n + x',
+		'    r4 <- x + y',
+		'    r5 <- -x',
+		'    r6 <- (x + n) ^ 2',
+		'    r7 <- x + r1',
+		'    y <- r1',
+		'    h <- x',
+		'    cetakReal(x + n)',
+		'    output(r1, r2, r3, r4, r5, r6, r7, y, h, keReal(x, n))',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('r1 = float64(x)'), `Expected float64(x):\n${goCode}`);
+	assert.ok(goCode.includes('r2 = float64(x + Desimal(n))'), `Expected float64(x + Desimal(n)):\n${goCode}`);
+	assert.ok(goCode.includes('r7 = float64(x) + r1'), `Expected float64(x) + r1:\n${goCode}`);
+	assert.ok(goCode.includes('y = Desimal(r1)'), `Expected Desimal(r1):\n${goCode}`);
+	assert.ok(goCode.includes('h = Harga(x)'), `Expected Harga(x):\n${goCode}`);
+	assert.ok(goCode.includes('return float64(d + Desimal(k))'), `Expected return float64(d + Desimal(k)):\n${goCode}`);
+	verifyGoProgram('v101-o2-36-desimal-to-real', goCode, '3.5\n2.5 3.5 3.5 4 -2.5 12.25 5 2.5 2.5 3.5');
+});
+
+runTest('v1.0.1 fix 7 (O2-38 & O2-39): integer(3.9) / fractional const casts compile and const LETTER = char(65) prints A', () => {
+	const src = [
+		'const PI = 3.14',
+		'constant HALF : real = 1 / 2',
+		'const TRUNC_LIT = integer(3.9)',
+		'const TRUNC_PI : integer = int(PI + 1.5)',
+		'const TRUNC_DIV = integer(5 div 2 + 0.5)',
+		'const LETTER = char(65)',
+		'const NEXT_LETTER = \'A\' + 1',
+		'const COPY_LETTER = LETTER',
+		'',
+		'program UjiO238O239',
+		'kamus',
+		'    a, b, c, d, e, g, h, j, k, m, x : integer',
+		'    f : real',
+		'    T : array [1..TRUNC_LIT] of integer',
+		'algoritma',
+		'    x <- 5',
+		'    a <- integer(3.9)',
+		'    b <- integer(-3.9)',
+		'    c <- int(PI)',
+		'    d <- integer(HALF + 2.4)',
+		'    e <- integer(2.5 ^ 2)',
+		'    g <- integer(5 div 2 + 0.5)',
+		'    h <- integer(-5 div 2 + 0.5)',
+		'    j <- integer(7 mod 3 + 0.9)',
+		'    k <- integer(2 ^ 3 div 3 + 0.5)',
+		'    m <- integer(x div 2 + 0.5)',
+		'    f <- integer(3.9) + 0.5',
+		'    T[TRUNC_LIT] <- 77',
+		'    output(a, b, c, d, e, f, TRUNC_LIT, TRUNC_PI, T[3], LETTER, NEXT_LETTER, COPY_LETTER)',
+		'    output(g, h, j, k, m, TRUNC_DIV, integer(5 div 2 + 0.5))',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(goCode.includes('a = int(3)'), `Expected integer(3.9) -> int(3):\n${goCode}`);
+	assert.ok(goCode.includes('b = int(-3)'), `Expected integer(-3.9) -> int(-3):\n${goCode}`);
+	assert.ok(goCode.includes('c = int(3)'), `Expected int(PI) -> int(3):\n${goCode}`);
+	assert.ok(goCode.includes('e = int(6)'), `Expected integer(2.5 ^ 2) -> int(6):\n${goCode}`);
+	assert.ok(goCode.includes('g = int(2)'), `Expected integer(5 div 2 + 0.5) -> int(2):\n${goCode}`);
+	assert.ok(goCode.includes('h = int(-1)'), `Expected integer(-5 div 2 + 0.5) -> int(-1):\n${goCode}`);
+	assert.ok(goCode.includes('j = int(1)'), `Expected integer(7 mod 3 + 0.9) -> int(1):\n${goCode}`);
+	assert.ok(goCode.includes('k = int(2)'), `Expected integer(2 ^ 3 div 3 + 0.5) -> int(2):\n${goCode}`);
+	assert.ok(!goCode.includes('"math"'), `Constant integer(2.5 ^ 2) and integer(2 ^ 3 div 3 + 0.5) must not emit unused math import:\n${goCode}`);
+	assert.ok(goCode.includes('string(LETTER)'), `Expected const LETTER = char(65) wrapped in string(LETTER):\n${goCode}`);
+	assert.ok(goCode.includes('string(NEXT_LETTER)'), `Expected const NEXT_LETTER wrapped in string():\n${goCode}`);
+	assert.ok(goCode.includes('string(COPY_LETTER)'), `Expected const COPY_LETTER wrapped in string():\n${goCode}`);
+	verifyGoProgram('v101-o2-38-o2-39', goCode, '3 -3 3 2 6 3.5 3 4 77 A B A\n2 -1 1 2 2 2 2');
+});
+
+runTest('v1.0.1 fix 8 (M26-11): docs/telu-syntax-spec.md matches strict vs relaxed rules empirically', () => {
+	const specPath = path.resolve(__dirname, '..', '..', 'docs', 'telu-syntax-spec.md');
+	const specText = fs.readFileSync(specPath, 'utf8');
+	assert.ok(specText.includes('`<-`, `←`, maupun `=`'), 'Spec must document unified assignment operators in strict mode');
+	assert.ok(specText.includes('`karakter` → `char`, `logikal` → `boolean`'), 'Spec must document relaxed Indonesian type aliases');
+	assert.ok(specText.includes('const MARKER = "AKHIR"'), 'Spec must document untyped constants');
+	assert.ok(specText.includes('integer(x)'), 'Spec must document Tel-U casting');
+	assert.ok(specText.includes('for selesai := false; !selesai;'), 'Spec must document repeat-until without break');
+
+	// Verify repeat-until generates Go without break/continue and stops when condition is met
+	const repeatSpecSrc = [
+		'program UjiSpecRepeatM2611',
+		'kamus',
+		'    x, total : integer',
+		'algoritma',
+		'    x <- 0',
+		'    total <- 0',
+		'    repeat',
+		'        x <- x + 1',
+		'        total <- total + x',
+		'    until x == 4',
+		'    output(x, total)',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(repeatSpecSrc, 'strict'), []);
+	const repeatSpecGo = convertPseudocodeToGo(repeatSpecSrc);
+	assert.ok(!/\bbreak\b/.test(repeatSpecGo), `M26-11 repeat-until Go output must NOT contain break:\n${repeatSpecGo}`);
+	assert.ok(!/\bcontinue\b/.test(repeatSpecGo), `M26-11 repeat-until Go output must NOT contain continue:\n${repeatSpecGo}`);
+	assert.ok(
+		repeatSpecGo.includes('for selesai := false; !selesai; {'),
+		`M26-11 repeat-until Go output must use boolean sentinel loop:\n${repeatSpecGo}`
+	);
+	verifyGoProgram('v101-m26-11-repeat-until-no-break', repeatSpecGo, '4 10');
+
+	// Verify strict vs relaxed behavior matches the spec
+	const unifiedStrictSrc = [
+		'program UjiSpecM2611',
+		'kamus',
+		'    const K = 10',
+		'    x : integer',
+		'algoritma',
+		'    x = K',
+		'    if x == 10 then',
+		'        print(x)',
+		'    elseif x == 20 then',
+		'        write(x)',
+		'    endif',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(unifiedStrictSrc, 'strict'), [], 'Unified =/const/print/elseif must pass strict mode per updated spec');
+	assert.deepEqual(analyzeTeluDocument(unifiedStrictSrc, 'relaxed'), [], 'Unified =/const/print/elseif must pass relaxed mode per updated spec');
+
+	// Strict rejects missing endprogram & karakter/logikal; relaxed accepts both
+	const relaxedOnlySrc = [
+		'program UjiRelaxedOnly',
+		'kamus',
+		'    c : karakter',
+		'    ok : logikal',
+		'algoritma',
+		'    c = \'A\'',
+		'    ok = true',
+		'    output(c, ok)',
+	].join('\n');
+	const strictIssues = analyzeTeluDocument(relaxedOnlySrc, 'strict');
+	assert.ok(strictIssues.some((i) => i.code === 'unclosed-block'), 'Strict must require endprogram');
+	assert.ok(strictIssues.some((i) => i.code === 'non-standard-type'), 'Strict must flag karakter/logikal');
+	assert.deepEqual(analyzeTeluDocument(relaxedOnlySrc, 'relaxed'), [], 'Relaxed must accept missing endprogram and karakter/logikal');
+});
+
+runTest('v1.0.1 fix 9 (O2-44): difference of two chars (const L = \'C\' - \'A\') is integer while char +/- int stays char', () => {
+	const src = [
+		"const C1 = 'A'",
+		"const C2 = 'C'",
+		"const L = 'C' - 'A'",
+		'const D = C2 - C1',
+		"const ALPHA_LEN = 'z' - 'a' + 1",
+		"const NEXT = 'A' + 1",
+		"const PREV = 'C' - 1",
+		"const SHIFTED = 'A' + L",
+		'const COPY_L = L',
+		'',
+		'program UjiO244',
+		'kamus',
+		'    half : real',
+		'algoritma',
+		'    half <- L / 2',
+		"    output(L, D, ALPHA_LEN, COPY_L, half, NEXT, PREV, SHIFTED, 'C' - 'A')",
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(src, 'strict'), []);
+	const goCode = convertPseudocodeToGo(src);
+	assert.ok(!goCode.includes('string(L)'), `const L = 'C' - 'A' must NOT be wrapped in string(L):\n${goCode}`);
+	assert.ok(!goCode.includes('string(D)'), `const D = C2 - C1 must NOT be wrapped in string(D):\n${goCode}`);
+	assert.ok(!goCode.includes('string(ALPHA_LEN)'), `const ALPHA_LEN must NOT be wrapped in string():\n${goCode}`);
+	assert.ok(!goCode.includes('string(COPY_L)'), `const COPY_L must NOT be wrapped in string():\n${goCode}`);
+	assert.ok(goCode.includes('string(NEXT)'), `const NEXT = 'A' + 1 must stay char:\n${goCode}`);
+	assert.ok(goCode.includes('string(PREV)'), `const PREV = 'C' - 1 must stay char:\n${goCode}`);
+	assert.ok(goCode.includes('string(SHIFTED)'), `const SHIFTED = 'A' + L must stay char:\n${goCode}`);
+	verifyGoProgram('v101-o2-44-char-diff', goCode, '2 2 26 2 1 B B C 2');
 });
 
 runTest('v1.1.0 depend on (1/5): Audit #53 repro prints only matching branch without break/continue', () => {

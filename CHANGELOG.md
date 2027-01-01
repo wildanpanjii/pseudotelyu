@@ -1,5 +1,14 @@
 # Catatan perubahan
 
+## 1.0.1
+
+- Perbaikan `input(...)` untuk `char`: mendukung karakter berurutan, pembacaan setelah `integer`, dan baris baru CRLF Windows.
+- Validasi tipe variabel di `kamus` (`karakter` dan `logikal` diterima di mode Relaxed, ditolak di mode Strict).
+- Dukungan deklarasi konstanta tanpa tipe eksplisit (misalnya `const PI = 3.14`).
+- Dukungan konversi tipe `integer`, `real`, dan `char`, termasuk konstanta pecahan serta selisih dua `char` yang bertipe `integer`.
+- Operator `&^` tidak lagi diubah menjadi `math.Pow`, dan pesan kesalahan untuk `!` kini lebih jelas mengarahkan ke `not`.
+- Tipe alias dari `real` (misalnya `Desimal`) kini dapat ditukar dengan tipe `real` biasa saat penugasan, pengembalian nilai, maupun argumen.
+
 ## 1.0.0
 
 ### Menulis pseudocode

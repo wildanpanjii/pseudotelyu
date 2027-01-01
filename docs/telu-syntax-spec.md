@@ -11,8 +11,8 @@
 - **Language ID:** `telu-pseudo`
 - **Ekstensi File:** `.alg`
 - **Mode Validasi (`teluPseudo.mode`):**
-  - `strict` *(default)*: mewajibkan `endprogram`, penugasan wajib `<-`, blok wajib ditutup eksplisit, variabel wajib dideklarasikan di `kamus`.
-  - `relaxed`: mengizinkan alias umum (`const`, `read`, `write`, `print`, `elseif`, `=`), dan tidak mewajibkan `endprogram`.
+  - `strict` *(default)*: mewajibkan `endprogram`, arah parameter prosedur (`in`/`out`/`in/out`), tipe dasar baku (`integer`, `real`, `char`, `string`, `boolean`), blok ditutup eksplisit, serta variabel dideklarasikan di `kamus`. Penugasan menerima `<-`, `←`, maupun `=` (sesuai Modul 1, 2, dan 16).
+  - `relaxed`: tidak mewajibkan `endprogram`, melonggarkan severitas tipe/deklarasi menjadi peringatan, serta menerima alias tipe berbahasa Indonesia dari Modul 2 Tabel 2-3 (`karakter` → `char`, `logikal` → `boolean`).
 
 ---
 
@@ -53,9 +53,9 @@ func main() {
 |---|---|---|
 | `integer` | `int` | Bilangan bulat |
 | `real` | `float64` | Bilangan riil / desimal |
-| `char` | `rune` | Karakter tunggal dengan kutip tunggal `'a'` (beberapa slide juga memakai `byte`) |
+| `char` | `rune` | Karakter tunggal dengan kutip tunggal `'a'` (beberapa slide juga memakai `byte`; alias `karakter` diterima di `relaxed`) |
 | `string` | `string` | Teks dengan kutip ganda `"halo"`, panjang via `len(s)` |
-| `boolean` | `bool` | Literal `true`, `false` |
+| `boolean` | `bool` | Literal `true`, `false` (alias `logikal` diterima di `relaxed`) |
 
 ### 3.2 Deklarasi Variabel (di dalam `kamus`)
 ```pseudo
@@ -69,9 +69,10 @@ Padanan Go: `var suhu float64`, `var a1, a2, a3 rune`.
 ```pseudo
 constant PI : real = 3.14
 constant NMAX : integer = 2021
+const MARKER = "AKHIR"
 ```
-*(Alias di slide/ujian: `const nMax : integer = 37`)*
-Padanan Go: `const PI float64 = 3.14`, `const NMAX int = 2021`.
+*(Alias di slide/modul: `const nMax : integer = 37`, atau konstanta tanpa anotasi tipe seperti `const PI = 3.14159` pada Modul 2.3)*
+Padanan Go: `const PI float64 = 3.14`, `const NMAX int = 2021`, `const MARKER = "AKHIR"`.
 
 ### 3.4 Tipe Bentukan (`type`)
 1. **Type Alias:**
@@ -117,7 +118,7 @@ Padanan Go: `const PI float64 = 3.14`, `const NMAX int = 2021`.
 ### 4.1 Penugasan (Assignment)
 | Notasi Tel-U | Padanan Go | Catatan |
 |---|---|---|
-| `<-` (atau `←`) | `=` | Standar baku (wajib di `strict` mode) |
+| `<-` (atau `←`, `=`) | `=` | `<-` adalah standar utama; `=` juga diterima pada `strict` & `relaxed` mengikuti Modul 1, 2, dan 16 |
 
 ### 4.2 Aritmetika & Bitwise
 | Notasi Tel-U | Padanan Go | Catatan |
@@ -126,8 +127,9 @@ Padanan Go: `const PI float64 = 3.14`, `const NMAX int = 2021`.
 | `/` | `/` | Pembagian riil; di Go operand `int` perlu cast `float64(...)` |
 | `div` | `/` | Pembagian bulat pada `int` (`71 div 21` = `3`) |
 | `mod` | `%` | Sisa bagi (`71 mod 21` = `8`) |
-| `^` | `math.Pow` / `^` | Pangkat di tabel prioritas Alpro 1; XOR di bitwise |
-| `<<`, `>>`, `&`, `\|` | `<<`, `>>`, `&`, `\|` | Operator bitwise |
+| `^` | `math.Pow` | Pangkat di tabel prioritas Alpro 1 (`&^` tetap dipertahankan sebagai bitwise AND-NOT Go) |
+| `<<`, `>>`, `&`, `\|`, `&^` | `<<`, `>>`, `&`, `\|`, `&^` | Operator bitwise |
+| `integer(x)`, `real(x)`, `char(x)` | `int(x)`, `float64(x)`, `rune(x)` | Konversi tipe (casting) eksplisit, selain `int(x)` / `float64(x)` gaya Go |
 
 ### 4.3 Relasional & Logika
 | Notasi Tel-U | Padanan Go | Catatan |
@@ -156,8 +158,8 @@ Padanan Go: `const PI float64 = 3.14`, `const NMAX int = 2021`.
 
 | Notasi Tel-U | Alias | Padanan Go |
 |---|---|---|
-| `input(x, y)` | `read`, `scan` | `fmt.Scan(&x, &y)` |
-| `output(x, y)` | `write`, `print` | `fmt.Println(x, y)` |
+| `input(x, y)` | `read`, `scan` | `fmt.Scan(&x, &y)` (otomatis memakai helper `fmt.Scanf("%c", ...)` bebas newline/CRLF untuk variabel `char`) |
+| `output(x, y)` | `write`, `print` | `fmt.Println(x, y)` (otomatis `string(c)` untuk variabel bertipe `char`) |
 | `len(s)` | — | `len(s)` |
 
 ---
@@ -248,15 +250,16 @@ repeat
     aksi
 until kondisi_berhenti
 ```
-Padanan Go:
+Padanan Go (tanpa `break`/`continue`, kompatibel dengan tipe boolean bentukan):
 ```go
-for {
+for selesai := false; !selesai; {
     aksi
     if kondisi_berhenti {
-        break
+        selesai = true
     }
 }
 ```
+*(Untuk `repeat` bersarang atau jika variabel `selesai` sudah dipakai pengguna, penanda otomatis menjadi `selesai1`, `selesai2`, dst.)*
 
 ---
 

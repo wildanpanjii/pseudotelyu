@@ -114,6 +114,7 @@ Lihat [spesifikasi notasi](docs/telu-syntax-spec.md), [contoh program](https://g
 - **Kesalahan belum ditandai.** Simpan berkas dan periksa `teluPseudo.lintOnType` serta mode belajar.
 - **Go menampilkan `declared and not used`.** Ada variabel di `kamus` yang tidak pernah dipakai. Pakai atau hapus deklarasinya, lalu konversi ulang.
 - **Indentasi komentar.** Setelah penutup `F.S.` yang memuat URL atau kutipan, Enter bisa menyisakan satu spasi ekstra. Hapus spasi tersebut sebelum melanjutkan.
+- **Indentasi blok `depend on`.** Perapian indentasi saat mengetik tidak berjalan jika `editor.formatOnType` dimatikan (pengaturan bawaan VS Code), dan sengaja dinonaktifkan pada mode Exam. Aktifkan `editor.formatOnType` untuk perataan otomatis penuh pada cabang dan penutup blok, atau rapikan secara manual dengan `Shift+Tab`.
 
 ## Struktur Folder Tim
 
