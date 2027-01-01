@@ -1007,7 +1007,9 @@ runTest('converter: converts 02_percabangan_perulangan.alg cleanly', () => {
 	assert.ok(go.includes('if x % 2 == 0 && x > 0 {'));
 	assert.ok(go.includes('} else if x < 0 {'));
 	assert.ok(go.includes('for jumlahGenap > 0 {'));
-	assert.ok(go.includes('if n > 0 {\n\t\t\tbreak'));
+	assert.ok(go.includes('for selesai := false; !selesai; {'));
+	assert.ok(go.includes('if n > 0 {\n\t\t\tselesai = true'));
+	assert.ok(!go.includes('break'), 'repeat-until conversion must not use break');
 	verifyGoProgram('02_percabangan_perulangan.alg', go);
 });
 
@@ -2974,6 +2976,87 @@ runTest('audit 1a31c8d fix 2 (O2-34): multiline kamus forward function missing -
 	}
 });
 
+runTest('repeat-until without break/continue: nested flags, custom boolean type, user selesai collision, and pointer param', () => {
+	const fibAndNestedSrc = [
+		'type Logika : boolean',
+		'',
+		'procedure cekSampai(in/out ok : Logika, in/out cnt : integer)',
+		'algoritma',
+		'    repeat',
+		'        cnt <- cnt + 1',
+		'        if cnt >= 3 then',
+		'            ok <- true',
+		'        endif',
+		'    until ok',
+		'endprocedure',
+		'',
+		'program UjiRepeatNoBreak',
+		'kamus',
+		'    selesai, valid : Logika',
+		'    selesai1, i, j, sum, cnt : integer',
+		'algoritma',
+		'    selesai <- false',
+		'    valid <- false',
+		'    selesai1 <- 10',
+		'    sum <- 0',
+		'    i <- 1',
+		'    repeat',
+		'        j <- 1',
+		'        repeat',
+		'            sum <- sum + i * j',
+		'            j <- j + 1',
+		'        until j > 2',
+		'        i <- i + 1',
+		'        if i > 2 then',
+		'            selesai <- true',
+		'        endif',
+		'    until selesai',
+		'    cnt <- 0',
+		'    cekSampai(valid, cnt)',
+		'    repeat',
+		'        selesai1 <- selesai1 + 1',
+		'    until selesai1 >= 12',
+		'    output(sum, cnt, valid, selesai1)',
+		'endprogram',
+	].join('\n');
+
+	assert.deepEqual(analyzeTeluDocument(fibAndNestedSrc, 'strict'), []);
+	const goCode = convertPseudocodeToGo(fibAndNestedSrc);
+	assert.ok(!/\bbreak\b/.test(goCode), `Generated Go must NOT contain break:\n${goCode}`);
+	assert.ok(!/\bcontinue\b/.test(goCode), `Generated Go must NOT contain continue:\n${goCode}`);
+	assert.ok(goCode.includes('for selesai2 := false; !selesai2; {'), `Expected collision-safe selesai2:\n${goCode}`);
+	assert.ok(goCode.includes('for selesai3 := false; !selesai3; {'), `Expected nested selesai3:\n${goCode}`);
+	assert.ok(goCode.includes('if selesai {\n\t\t\tselesai2 = true'), `Expected custom-bool condition in if:\n${goCode}`);
+	assert.ok(goCode.includes('if *ok {\n\t\t\tselesai2 = true'), `Expected pointer custom-bool condition in if:\n${goCode}`);
+	verifyGoProgram('repeat-no-break-complex', goCode, '9 3 true 12');
+
+	// Standard single + nested repeat without user `selesai` uses `selesai` and `selesai1`
+	const cleanSrc = [
+		'program UjiRepeatStandard',
+		'kamus',
+		'    a, b, total : integer',
+		'algoritma',
+		'    total <- 0',
+		'    a <- 1',
+		'    repeat',
+		'        b <- 1',
+		'        repeat',
+		'            total <- total + 1',
+		'            b <- b + 1',
+		'        until b > 3',
+		'        a <- a + 1',
+		'    until a > 2',
+		'    output(total)',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(cleanSrc, 'strict'), []);
+	const cleanGo = convertPseudocodeToGo(cleanSrc);
+	assert.ok(!/\bbreak\b/.test(cleanGo), `Must NOT contain break:\n${cleanGo}`);
+	assert.ok(cleanGo.includes('for selesai := false; !selesai; {'), `Expected outer selesai:\n${cleanGo}`);
+	assert.ok(cleanGo.includes('for selesai1 := false; !selesai1; {'), `Expected inner selesai1:\n${cleanGo}`);
+	verifyGoProgram('repeat-no-break-standard', cleanGo, '6');
+});
+
 runTest('v1.0.1 fix 1 (M26-01): input(...) for char handles consecutive chars, spaces, post-integer, and Windows CRLF newlines', () => {
 	const singleAndLoopSrc = [
 		'type Huruf : char',
@@ -3369,6 +3452,32 @@ runTest('v1.0.1 fix 8 (M26-11): docs/telu-syntax-spec.md matches strict vs relax
 	assert.ok(specText.includes('`karakter` → `char`, `logikal` → `boolean`'), 'Spec must document relaxed Indonesian type aliases');
 	assert.ok(specText.includes('const MARKER = "AKHIR"'), 'Spec must document untyped constants');
 	assert.ok(specText.includes('integer(x)'), 'Spec must document Tel-U casting');
+	assert.ok(specText.includes('for selesai := false; !selesai;'), 'Spec must document repeat-until without break');
+
+	// Verify repeat-until generates Go without break/continue and stops when condition is met
+	const repeatSpecSrc = [
+		'program UjiSpecRepeatM2611',
+		'kamus',
+		'    x, total : integer',
+		'algoritma',
+		'    x <- 0',
+		'    total <- 0',
+		'    repeat',
+		'        x <- x + 1',
+		'        total <- total + x',
+		'    until x == 4',
+		'    output(x, total)',
+		'endprogram',
+	].join('\n');
+	assert.deepEqual(analyzeTeluDocument(repeatSpecSrc, 'strict'), []);
+	const repeatSpecGo = convertPseudocodeToGo(repeatSpecSrc);
+	assert.ok(!/\bbreak\b/.test(repeatSpecGo), `M26-11 repeat-until Go output must NOT contain break:\n${repeatSpecGo}`);
+	assert.ok(!/\bcontinue\b/.test(repeatSpecGo), `M26-11 repeat-until Go output must NOT contain continue:\n${repeatSpecGo}`);
+	assert.ok(
+		repeatSpecGo.includes('for selesai := false; !selesai; {'),
+		`M26-11 repeat-until Go output must use boolean sentinel loop:\n${repeatSpecGo}`
+	);
+	verifyGoProgram('v101-m26-11-repeat-until-no-break', repeatSpecGo, '4 10');
 
 	// Verify strict vs relaxed behavior matches the spec
 	const unifiedStrictSrc = [

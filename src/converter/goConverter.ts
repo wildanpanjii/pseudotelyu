@@ -1579,6 +1579,18 @@ export function convertPseudocodeToGo(source: string): string {
 	let inStruct = false;
 	let inBlockComment: BlockCommentKind | null = null;
 	let indentLevel = 0;
+	let repeatFlagStack: string[] = [];
+	const allocateRepeatFlag = (): string => {
+		let idx = 0;
+		while (true) {
+			const candidate = idx === 0 ? 'selesai' : `selesai${idx}`;
+			if (!usedIdents.has(candidate) && !repeatFlagStack.includes(candidate)) {
+				repeatFlagStack.push(candidate);
+				return candidate;
+			}
+			idx++;
+		}
+	};
 	let activePointerParams = new Set<string>();
 	let currentFunctionReturnType: string | undefined;
 	const globalVarTypes = new Map<string, string>();
@@ -3003,6 +3015,7 @@ export function convertPseudocodeToGo(source: string): string {
 			inSubprogram = false;
 			inKamus = false;
 			inAlgoritma = false;
+			repeatFlagStack = [];
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = undefined;
 			scopeVarTypes = new Map<string, string>(globalVarTypes);
@@ -3021,6 +3034,7 @@ export function convertPseudocodeToGo(source: string): string {
 			inProgram = false;
 			inKamus = false;
 			inAlgoritma = false;
+			repeatFlagStack = [];
 			const params = parseSubprogramParams(procMatch[2] ?? '', true, identRenameMap, globalConstIntValues);
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = undefined;
@@ -3053,6 +3067,7 @@ export function convertPseudocodeToGo(source: string): string {
 			inProgram = false;
 			inKamus = false;
 			inAlgoritma = false;
+			repeatFlagStack = [];
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = funcMatch[3].trim();
 			const params = parseSubprogramParams(funcMatch[2] ?? '', false, identRenameMap, globalConstIntValues);
@@ -3083,6 +3098,7 @@ export function convertPseudocodeToGo(source: string): string {
 			inProgram = false;
 			inKamus = false;
 			inAlgoritma = false;
+			repeatFlagStack = [];
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = undefined;
 			const params = parseSubprogramParams(
@@ -3135,6 +3151,7 @@ export function convertPseudocodeToGo(source: string): string {
 			inSubprogram = false;
 			inKamus = false;
 			inAlgoritma = false;
+			repeatFlagStack = [];
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = undefined;
 			scopeVarTypes = new Map<string, string>(globalVarTypes);
@@ -3237,7 +3254,8 @@ export function convertPseudocodeToGo(source: string): string {
 
 			// `repeat`
 			if (/^repeat$/i.test(trimmed)) {
-				emitLine(`${indent()}for {`);
+				const flagName = allocateRepeatFlag();
+				emitLine(`${indent()}for ${flagName} := false; !${flagName}; {`);
 				attachTrailingComment();
 				indentLevel++;
 				continue;
@@ -3246,10 +3264,16 @@ export function convertPseudocodeToGo(source: string): string {
 			// `until <cond>`
 			const untilMatch = /^until\s+(.+)$/i.exec(trimmed);
 			if (untilMatch) {
+				const flagName = repeatFlagStack.pop();
+				if (!flagName) {
+					emitLine(`${indent()}// TODO: ${trimmed}`);
+					attachTrailingComment();
+					continue;
+				}
 				const cond = convertTypedExpressionToGo(untilMatch[1]);
 				emitLine(`${indent()}if ${cond} {`);
 				attachTrailingComment();
-				emitLine(`${indent(indentLevel + 1)}break`);
+				emitLine(`${indent(indentLevel + 1)}${flagName} = true`);
 				emitLine(`${indent()}}`);
 				indentLevel = Math.max(1, indentLevel - 1);
 				emitLine(`${indent()}}`);
