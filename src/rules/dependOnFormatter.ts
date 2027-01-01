@@ -11,20 +11,25 @@ interface FormatFrame {
 	readonly caseBodyIndent?: string;
 	inCase?: boolean;
 	caseMode?: 'none' | 'multiline' | 'inline';
+	containedDepend?: boolean;
 }
 
 /**
- * Produces two parallel line arrays preserving exact coordinates:
+ * Produces parallel line arrays preserving exact coordinates:
  * - `maskedLines`: comments (`//`, `{...}`, `/*...*\/`) AND string/char literals replaced with spaces.
  * - `commentStrippedLines`: only comments replaced with spaces (string/char literals stay intact so
  *   case labels like `'A' :` and `"nepenthes", "drosera" :` remain recognized as non-empty labels).
+ * - `lineEndsInBlockComment`: true when line `i` ends inside an unclosed `{...}` or `/*...*\/` comment
+ *   so pressing Enter inside a multiline comment never shifts the comment's alignment (O2-46).
  */
 function maskLinesForFormatting(lines: readonly string[]): {
 	maskedLines: string[];
 	commentStrippedLines: string[];
+	lineEndsInBlockComment: boolean[];
 } {
 	const maskedLines: string[] = [];
 	const commentStrippedLines: string[] = [];
+	const lineEndsInBlockComment: boolean[] = [];
 	let blockComment: '{' | '/*' | null = null;
 
 	for (const line of lines) {
@@ -98,9 +103,10 @@ function maskLinesForFormatting(lines: readonly string[]): {
 
 		maskedLines.push(masked.join(''));
 		commentStrippedLines.push(noComment.join(''));
+		lineEndsInBlockComment.push(blockComment !== null);
 	}
 
-	return { maskedLines, commentStrippedLines };
+	return { maskedLines, commentStrippedLines, lineEndsInBlockComment };
 }
 
 function getLeadingIndent(line: string): string {
@@ -259,6 +265,9 @@ function stepScannerLine(
 		const restLit = dependMatch[2];
 		const restMasked = maskedLine.slice(dependMatch[1].length);
 		if (restLit.trim() && !hasInlineDependCloseOnHeader(restMasked, restLit)) {
+			for (const parent of state.stack) {
+				parent.containedDepend = true;
+			}
 			const frame: FormatFrame = {
 				kind: 'depend',
 				baseIndent,
@@ -350,7 +359,8 @@ export function computeOnTypeIndentEdits(
 		return [];
 	}
 
-	const { maskedLines, commentStrippedLines } = maskLinesForFormatting(lines);
+	const { maskedLines, commentStrippedLines, lineEndsInBlockComment } =
+		maskLinesForFormatting(lines);
 	const state: {
 		section: 'top' | 'kamus' | 'algoritma';
 		inStruct: boolean;
@@ -397,11 +407,15 @@ export function computeOnTypeIndentEdits(
 		return [];
 	}
 	const prevIdx = lineIdx - 1;
+	// Preserve comment alignment when Enter is pressed inside an open `{ ... }` or `/* ... */` block comment (O2-46)
+	if (lineEndsInBlockComment[prevIdx]) {
+		return [];
+	}
 	for (let i = 0; i < prevIdx; i++) {
 		stepScannerLine(lines[i], maskedLines[i], commentStrippedLines[i], indentUnit, state);
 	}
 
-	const hadDependBeforePrev = state.stack.some((f) => f.kind === 'depend');
+	const hadDependBeforePrev = state.stack.some((f) => f.kind === 'depend' || f.containedDepend);
 	const stepRes = stepScannerLine(
 		lines[prevIdx],
 		maskedLines[prevIdx],
@@ -409,7 +423,7 @@ export function computeOnTypeIndentEdits(
 		indentUnit,
 		state
 	);
-	const hasDependAfterPrev = state.stack.some((f) => f.kind === 'depend');
+	const hasDependAfterPrev = state.stack.some((f) => f.kind === 'depend' || f.containedDepend);
 
 	if (!hadDependBeforePrev && !hasDependAfterPrev) {
 		return [];
@@ -427,7 +441,7 @@ export function computeOnTypeIndentEdits(
 		}
 	};
 
-	// 1. Align `prevIdx` itself if it was a closer (`end`/`endcase`/`endif`/etc.), `else`, or case label
+	// 1. Align `prevIdx` itself if it was a closer (`end`/`endcase`/`endif`/`endwhile`/`endfor`/`until`), `else`/`else if`, or case label
 	if (stepRes.closedFrame) {
 		pushIndentEdit(prevIdx, stepRes.closedFrame.baseIndent);
 	} else if (stepRes.matchedCase?.frame.caseLabelIndent) {
@@ -436,7 +450,7 @@ export function computeOnTypeIndentEdits(
 		pushIndentEdit(prevIdx, stepRes.matchedElse.baseIndent);
 	}
 
-	// 2. Align newly created `lineIdx` (only when blank/whitespace-only or leading indent before cursor)
+	// 2. Align newly created `lineIdx`
 	const topAfter = state.stack[state.stack.length - 1];
 	let expectedCurrIndent: string | undefined;
 
@@ -450,7 +464,7 @@ export function computeOnTypeIndentEdits(
 		expectedCurrIndent = stepRes.matchedCase.isInline
 			? stepRes.matchedCase.frame.caseLabelIndent
 			: stepRes.matchedCase.frame.caseBodyIndent;
-	} else if (stepRes.closedFrame?.kind === 'depend') {
+	} else if (stepRes.closedFrame) {
 		if (topAfter?.kind === 'depend') {
 			expectedCurrIndent = topAfter.inCase ? topAfter.caseBodyIndent : topAfter.caseLabelIndent;
 		} else if (topAfter) {

@@ -3845,4 +3845,169 @@ runTest('v1.1.0 audit re-check (O1-09 & O2-43): literal header `depend on "A"` /
 	assert.equal(extractHoverTokenAtPosition(litDoc, 12, 6)?.token, 'endcase', "endcase closing depend on 'A' must hover");
 });
 
+runTest('v1.1.0 audit re-check 2 (O1-09 & O2-46): outer while/repeat/for/if closers & else align after depend on ... end, and Enter inside { } / /* */ preserves comment alignment', () => {
+	const tab = '    ';
+	const applyEdits = (lines: string[], lineIdx: number, ch: string): string[] => {
+		const out = [...lines];
+		const edits = computeOnTypeIndentEdits(out, lineIdx, ch, tab);
+		for (const e of edits) {
+			out[e.line] = e.newIndent + out[e.line].slice(e.oldIndentLen);
+		}
+		return out;
+	};
+
+	// 1. `depend on ... end` inside `while`, `repeat`, `for`, and `if` -> outer closer aligns to level 1 (4 spaces)
+	const outerBlocks: { open: string; close: string }[] = [
+		{ open: '    while i < n do', close: 'endwhile' },
+		{ open: '    repeat', close: 'until i >= n' },
+		{ open: '    for i <- 1 to n do', close: 'endfor' },
+		{ open: '    if ok then', close: 'endif' },
+	];
+	for (const blk of outerBlocks) {
+		let lines = [
+			'program UjiOuter',
+			'kamus',
+			'    i, n, x : integer',
+			'    ok : boolean',
+			'algoritma',
+			blk.open,
+			'        depend on x',
+			'            1 :',
+			'                output(1)',
+			'                end',
+			'                ',
+		];
+		lines = applyEdits(lines, 10, '\n');
+		assert.equal(lines[9], '        end', `[${blk.close}] inner end aligns to 8 spaces`);
+		assert.equal(lines[10], '        ', `[${blk.close}] line after inner end aligns to 8 spaces`);
+
+		// User types outer closer at 8 spaces and presses Enter -> must snap to 4 spaces (NOT stay at 8!)
+		lines[10] = `        ${blk.close}`;
+		lines.push('        ');
+		lines = applyEdits(lines, 11, '\n');
+		assert.equal(lines[10], `    ${blk.close}`, `Outer '${blk.close}' after depend on ... end must align to 4 spaces`);
+		assert.equal(lines[11], '    ', `Line after outer '${blk.close}' must align to 4 spaces`);
+	}
+
+	// 2. `if ... depend on ... end ... else if ... else ... endif` + double-nested `if` -> `while` -> `depend on ... end`
+	let ifElseLines = [
+		'program UjiIfElse',
+		'kamus',
+		'    a, b : boolean',
+		'    x : integer',
+		'algoritma',
+		'    if a then',
+		'        while b do',
+		'            depend on x',
+		'                1 :',
+		'                    output(1)',
+		'            end',
+		'            endwhile',
+		'            ',
+	];
+	ifElseLines = applyEdits(ifElseLines, 12, '\n');
+	assert.equal(ifElseLines[11], '        endwhile', 'Double-nested endwhile snaps from 12 -> 8 spaces');
+	assert.equal(ifElseLines[12], '        ', 'Line after endwhile aligns to outer if body (8 spaces)');
+
+	ifElseLines[12] = '        else if b then';
+	ifElseLines.push('        ');
+	ifElseLines = applyEdits(ifElseLines, 13, '\n');
+	assert.equal(ifElseLines[12], '    else if b then', 'Outer else if after depend on ... end snaps from 8 -> 4 spaces');
+	assert.equal(ifElseLines[13], '        ', 'Body after outer else if aligns to 8 spaces');
+
+	ifElseLines[13] = '        output(2)';
+	ifElseLines.push('        else');
+	ifElseLines.push('        ');
+	ifElseLines = applyEdits(ifElseLines, 15, '\n');
+	assert.equal(ifElseLines[14], '    else', 'Outer else after depend on ... end snaps from 8 -> 4 spaces');
+	assert.equal(ifElseLines[15], '        ', 'Body after outer else aligns to 8 spaces');
+
+	ifElseLines[15] = '        output(3)';
+	ifElseLines.push('        endif');
+	ifElseLines.push('        ');
+	ifElseLines = applyEdits(ifElseLines, 17, '\n');
+	assert.equal(ifElseLines[16], '    endif', 'Outer endif after depend on ... end snaps from 8 -> 4 spaces');
+	assert.equal(ifElseLines[17], '    ', 'Line after outer endif aligns to 4 spaces');
+
+	// 3. O2-46: Enter inside `{ ... }` and `/* ... */` comments in `depend on` must emit 0 edits (preserve comment alignment)
+	const curlyCommentInside = [
+		'program UjiKomentar',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    depend on x',
+		'        1 :',
+		'            { baris pertama komentar',
+		'              ', // 14 spaces aligned under text after `{ `
+	];
+	assert.deepEqual(
+		computeOnTypeIndentEdits(curlyCommentInside, 7, '\n', tab),
+		[],
+		'Enter inside open `{ ... }` comment in depend on must emit 0 edits'
+	);
+
+	// Auto-closed `{` split across Enter: `            {` + `            }`
+	const curlySplit = [...curlyCommentInside.slice(0, 6), '            {', '            }'];
+	assert.deepEqual(
+		computeOnTypeIndentEdits(curlySplit, 7, '\n', tab),
+		[],
+		'Enter splitting `{}` in depend on must emit 0 edits'
+	);
+
+	// Multiline `/* ... */` with `*` alignment inside depend on
+	const blockCommentInside = [
+		'program UjiKomentarBlock',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    depend on x',
+		'        1 :',
+		'            /*',
+		'             * baris pertama',
+		'             * ', // 13 spaces + `* `
+	];
+	assert.deepEqual(
+		computeOnTypeIndentEdits(blockCommentInside, 7, '\n', tab),
+		[],
+		'Enter right after `/*` in depend on must emit 0 edits'
+	);
+	assert.deepEqual(
+		computeOnTypeIndentEdits(blockCommentInside, 8, '\n', tab),
+		[],
+		'Enter inside `/* ... */` in depend on must emit 0 edits'
+	);
+
+	// After closing `}` or `*/`, Enter leaves the comment closer line untouched and indents the new code line to caseBodyIndent (12 spaces)
+	let afterCurlyClose = [
+		'program UjiSetelahKomentar',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    depend on x',
+		'        1 :',
+		'            { baris 1',
+		'              baris 2 }',
+		'              ',
+	];
+	afterCurlyClose = applyEdits(afterCurlyClose, 8, '\n');
+	assert.equal(afterCurlyClose[7], '              baris 2 }', 'Closing `}` line must keep its comment alignment');
+	assert.equal(afterCurlyClose[8], '            ', 'New code line after closing `}` returns to case body indent (12 spaces)');
+
+	let afterBlockClose = [
+		'program UjiSetelahBlock',
+		'kamus',
+		'    x : integer',
+		'algoritma',
+		'    depend on x',
+		'        1 :',
+		'            /*',
+		'             * baris 1',
+		'             */',
+		'             ',
+	];
+	afterBlockClose = applyEdits(afterBlockClose, 9, '\n');
+	assert.equal(afterBlockClose[8], '             */', 'Closing `*/` line must keep its comment alignment');
+	assert.equal(afterBlockClose[9], '            ', 'New code line after closing `*/` returns to case body indent (12 spaces)');
+});
+
 console.log('\nAll Tel-U Pseudocode tests passed!');
