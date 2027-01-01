@@ -2,7 +2,7 @@
   "name": "telu-pseudocode-go",
   "displayName": "Tel-U Pseudocode (Go Edition)",
   "description": "Tulis pseudocode Tel-U di berkas .alg, periksa sintaks, dan ubah ke Go. Tersedia mode Practice dan Exam.",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "publisher": "telu-pseudocode",
   "repository": {
     "type": "git",

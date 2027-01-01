@@ -1,5 +1,11 @@
 # Catatan perubahan
 
+## 1.1.0
+
+- Percabangan `depend on` mendukung beberapa nilai per cabang, `otherwise` atau `default`, serta penutup `end` atau `endcase`. Tersedia pewarnaan sintaks, pelipatan blok, snippet di mode Practice, validasi label kasus, dan konversi ke `switch` di Go.
+- Saran kata bawaan VS Code dinonaktifkan secara default untuk berkas `.alg` di mode Exam dan Practice.
+- Di mode Practice dengan `editor.formatOnType` aktif, Enter meratakan penutup blok `depend on` dan penutup blok yang membungkusnya, termasuk `endprogram`, `endprocedure`, dan `endfunction`.
+
 ## 1.0.1
 
 - Perbaikan `input(...)` untuk `char`: mendukung karakter berurutan, pembacaan setelah `integer`, dan baris baru CRLF Windows.
