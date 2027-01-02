@@ -189,7 +189,36 @@ if kondisi1 {
 }
 ```
 
-### 6.2 Perulangan `for` (Inklusif)
+### 6.2 Pemilihan Kasus (`depend on ... end` / `endcase`)
+Mendukung cabang multibaris maupun inline, multi-nilai dipisahkan koma, cabang alternatif `otherwise :` atau `default :`, serta penutup `end` (Modul 11 Tabel 11-1) maupun `endcase` (Modul 1.4):
+```pseudo
+depend on indeks
+    'A' :
+        batasA <- 100
+        batasB <- 75
+    'B', 'C' : output("Lulus")
+    otherwise :
+        batasA <- 50
+        batasB <- 0
+end
+```
+*(Bentuk dengan tanda kurung `depend on (ekspresi)` maupun tanpa spasi `depend on(ekspresi)`, cabang `default :`, serta penutup `endcase` juga didukung penuh. Nilai kasus dalam satu blok `depend on` harus unik.)*
+
+Padanan Go (tanpa `break`/`continue`):
+```go
+switch indeks {
+case 'A':
+    batasA = 100
+    batasB = 75
+case 'B', 'C':
+    fmt.Println("Lulus")
+default:
+    batasA = 50
+    batasB = 0
+}
+```
+
+### 6.3 Perulangan `for` (Inklusif)
 ```pseudo
 for i <- init to end do
     aksi
@@ -202,7 +231,7 @@ for i = init; i <= end; i++ {
 }
 ```
 
-### 6.3 Perulangan `while` (Pre-test)
+### 6.4 Perulangan `while` (Pre-test)
 ```pseudo
 while kondisi do
     aksi
@@ -215,7 +244,7 @@ for kondisi {
 }
 ```
 
-### 6.4 Perulangan `repeat ... until` (Post-test)
+### 6.5 Perulangan `repeat ... until` (Post-test)
 ```pseudo
 repeat
     aksi
@@ -296,6 +325,7 @@ kamus
 | `procedure` | `endprocedure` | Wajib ditutup |
 | `function` | `endfunction` | Wajib ditutup |
 | `if` | `endif` | Wajib ditutup |
+| `depend on` | `end` / `endcase` | Wajib ditutup (cabang `<nilai>:` dan opsional `otherwise:` / `default:`) |
 | `while` | `endwhile` | Wajib ditutup |
 | `for` | `endfor` | Wajib ditutup |
 | `repeat` | `until` | Diikuti `<kondisi>` |

@@ -19,15 +19,526 @@ export interface LintIssue {
 interface OpenBlock {
 	readonly keyword: string;
 	readonly expectedClose: string;
+	readonly acceptedCloses?: readonly string[];
 	readonly line: number;
 	readonly col: number;
 	readonly strictOnly: boolean;
 	hasElse?: boolean;
 	hasAlgoritma?: boolean;
+	hasCase?: boolean;
+	hasDefault?: boolean;
+	seenCaseValues?: Map<string, number>;
 }
 
 const OPENER_TO_PAIR = new Map(BLOCK_PAIRS.map((p) => [p.open, p]));
-const CLOSER_TO_PAIR = new Map(BLOCK_PAIRS.map((p) => [p.close, p]));
+const CLOSER_TO_PAIR = new Map<string, (typeof BLOCK_PAIRS)[number]>();
+for (const pair of BLOCK_PAIRS) {
+	CLOSER_TO_PAIR.set(pair.close, pair);
+	if (pair.closeAliases) {
+		for (const alias of pair.closeAliases) {
+			CLOSER_TO_PAIR.set(alias, pair);
+		}
+	}
+}
+
+function matchesBlockClose(block: OpenBlock, closeKw: string): boolean {
+	return block.acceptedCloses
+		? block.acceptedCloses.includes(closeKw)
+		: block.expectedClose === closeKw;
+}
+
+function formatExpectedClose(block: OpenBlock): string {
+	if (block.acceptedCloses && block.acceptedCloses.length > 1) {
+		return block.acceptedCloses.map((c) => `'${c}'`).join(' atau ');
+	}
+	return `'${block.expectedClose}'`;
+}
+
+/** Finds the first top-level `:` (not `:=`) on a masked line (strings/comments already spaces) */
+function findTopLevelCaseColon(maskedLine: string): number {
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	for (let i = 0; i < maskedLine.length; i++) {
+		const ch = maskedLine[i];
+		if (ch === '(') {
+			parenDepth++;
+		} else if (ch === ')') {
+			parenDepth = Math.max(0, parenDepth - 1);
+		} else if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+		} else if (parenDepth === 0 && bracketDepth === 0 && ch === ':' && maskedLine[i + 1] !== '=') {
+			return i;
+		}
+	}
+	return -1;
+}
+
+/** Returns true only when `depend on` has an inline case/closer on the same line (not valid expressions ending with identifier `end` like `depend on end`, `depend on data.end`, `depend on x + end`, nor string/char headers like `depend on "A"` / `depend on "end"`) */
+function hasInlineDependClose(restMasked: string, restLit?: string): boolean {
+	if (findTopLevelCaseColon(restMasked) !== -1) {
+		return true;
+	}
+	const endMatch = /(?:^|\s)(end|endcase)\s*$/i.exec(restMasked);
+	if (!endMatch) {
+		return false;
+	}
+	const src = restLit ?? restMasked;
+	const before = src.slice(0, endMatch.index).trimEnd();
+	if (!before) {
+		return false;
+	}
+	if (/[+\-*/%&|^<>=!.,([\s]$/.test(before)) {
+		return false;
+	}
+	if (/\b(?:div|mod|and|or|not)$/i.test(before)) {
+		return false;
+	}
+	return true;
+}
+
+const SINGLE_CHAR_ESCAPES: Readonly<Record<string, number>> = {
+	a: 7,
+	b: 8,
+	f: 12,
+	n: 10,
+	r: 13,
+	t: 9,
+	v: 11,
+	'\\': 92,
+	"'": 39,
+	'"': 34,
+};
+
+/** Decodes a Go-compatible single-quoted char/rune literal to its Unicode code point (O2-42) */
+function decodeGoCharLiteral(raw: string): number | undefined {
+	if (raw.length < 3 || !raw.startsWith("'") || !raw.endsWith("'")) {
+		return undefined;
+	}
+	const inner = raw.slice(1, -1);
+	if (!inner.startsWith('\\')) {
+		const cps = [...inner];
+		return cps.length === 1 ? inner.codePointAt(0) : undefined;
+	}
+	if (inner.length === 2 && inner[1] !== '"') {
+		return SINGLE_CHAR_ESCAPES[inner[1]];
+	}
+	const hex2 = /^\\x([0-9a-fA-F]{2})$/.exec(inner);
+	if (hex2) {
+		return parseInt(hex2[1], 16);
+	}
+	const uni4 = /^\\u([0-9a-fA-F]{4})$/.exec(inner);
+	if (uni4) {
+		return parseInt(uni4[1], 16);
+	}
+	const uni8 = /^\\U([0-9a-fA-F]{8})$/.exec(inner);
+	if (uni8) {
+		const cp = parseInt(uni8[1], 16);
+		return cp <= 0x10ffff ? cp : undefined;
+	}
+	const oct3 = /^\\([0-7]{3})$/.exec(inner);
+	if (oct3) {
+		const v = parseInt(oct3[1], 8);
+		return v <= 255 ? v : undefined;
+	}
+	return undefined;
+}
+
+/** Decodes a Go-compatible double-quoted string literal to canonical UTF-8 hex bytes (O2-42) */
+function decodeGoStringLiteralToHex(raw: string): string | undefined {
+	if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) {
+		return undefined;
+	}
+	const inner = raw.slice(1, -1);
+	const bytes: number[] = [];
+	for (let i = 0; i < inner.length; ) {
+		const ch = inner[i];
+		if (ch === '\\') {
+			if (i + 1 >= inner.length) {
+				return undefined;
+			}
+			const next = inner[i + 1];
+			if (next !== "'" && SINGLE_CHAR_ESCAPES[next] !== undefined) {
+				bytes.push(SINGLE_CHAR_ESCAPES[next]);
+				i += 2;
+				continue;
+			}
+			if (next === 'x' && /^[0-9a-fA-F]{2}/.test(inner.slice(i + 2, i + 4))) {
+				bytes.push(parseInt(inner.slice(i + 2, i + 4), 16));
+				i += 4;
+				continue;
+			}
+			if (next === 'u' && /^[0-9a-fA-F]{4}/.test(inner.slice(i + 2, i + 6))) {
+				const cp = parseInt(inner.slice(i + 2, i + 6), 16);
+				for (const b of Buffer.from(String.fromCodePoint(cp), 'utf8')) {
+					bytes.push(b);
+				}
+				i += 6;
+				continue;
+			}
+			if (next === 'U' && /^[0-9a-fA-F]{8}/.test(inner.slice(i + 2, i + 10))) {
+				const cp = parseInt(inner.slice(i + 2, i + 10), 16);
+				if (cp > 0x10ffff) {
+					return undefined;
+				}
+				for (const b of Buffer.from(String.fromCodePoint(cp), 'utf8')) {
+					bytes.push(b);
+				}
+				i += 10;
+				continue;
+			}
+			if (/^[0-7]{3}/.test(inner.slice(i + 1, i + 4))) {
+				const v = parseInt(inner.slice(i + 1, i + 4), 8);
+				if (v > 255) {
+					return undefined;
+				}
+				bytes.push(v);
+				i += 4;
+				continue;
+			}
+			return undefined;
+		}
+		const cp = inner.codePointAt(i);
+		if (cp === undefined) {
+			return undefined;
+		}
+		for (const b of Buffer.from(String.fromCodePoint(cp), 'utf8')) {
+			bytes.push(b);
+		}
+		i += cp > 0xffff ? 2 : 1;
+	}
+	return Buffer.from(bytes).toString('hex');
+}
+
+/** Peels matching outer parentheses outside quotes */
+function stripCaseOuterParens(expr: string): string {
+	let s = expr.trim();
+	while (s.startsWith('(') && s.endsWith(')')) {
+		let depth = 0;
+		let quote: '"' | "'" | null = null;
+		let wrapsWhole = true;
+		for (let i = 0; i < s.length; i++) {
+			const ch = s[i];
+			if (quote) {
+				if (ch === '\\' && i + 1 < s.length) {
+					i++;
+					continue;
+				}
+				if (ch === quote) {
+					quote = null;
+				}
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				quote = ch;
+			} else if (ch === '(') {
+				depth++;
+			} else if (ch === ')') {
+				depth--;
+				if (depth === 0 && i < s.length - 1) {
+					wrapsWhole = false;
+					break;
+				}
+			}
+		}
+		if (!wrapsWhole) {
+			break;
+		}
+		s = s.slice(1, -1).trim();
+	}
+	return s;
+}
+
+/** Evaluates constant numeric/char expressions (+, -, *, /, div, mod, ^, casts, char literals, parens, constants) for duplicate `depend on` case detection (O2-42) */
+function tryEvalSimpleCaseNumber(
+	rawExpr: string,
+	constNumericValues: ReadonlyMap<string, number>
+): number | undefined {
+	const s = stripCaseOuterParens(rawExpr);
+	if (!s) {
+		return undefined;
+	}
+	const tokens: (
+		| { kind: 'num'; val: number }
+		| { kind: 'op'; val: string }
+		| { kind: 'cast'; val: 'int' | 'real' }
+	)[] = [];
+	let i = 0;
+	while (i < s.length) {
+		const ch = s[i];
+		if (/\s/.test(ch)) {
+			i++;
+			continue;
+		}
+		if ('+-*/^()'.includes(ch)) {
+			tokens.push({ kind: 'op', val: ch });
+			i++;
+			continue;
+		}
+		if (ch === "'") {
+			const charMatch = /^'(?:\\.|[^'\\])*'/.exec(s.slice(i));
+			if (!charMatch) {
+				return undefined;
+			}
+			const cp = decodeGoCharLiteral(charMatch[0]);
+			if (cp === undefined) {
+				return undefined;
+			}
+			tokens.push({ kind: 'num', val: cp });
+			i += charMatch[0].length;
+			continue;
+		}
+		const radixMatch = /^0(?:[xX][0-9a-fA-F]+|[oO][0-7]+|[bB][01]+)\b/.exec(s.slice(i));
+		if (radixMatch) {
+			const n = Number(radixMatch[0]);
+			if (!Number.isFinite(n)) {
+				return undefined;
+			}
+			tokens.push({ kind: 'num', val: n });
+			i += radixMatch[0].length;
+			continue;
+		}
+		const numMatch = /^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(s.slice(i));
+		if (numMatch) {
+			const n = Number(numMatch[0]);
+			if (!Number.isFinite(n)) {
+				return undefined;
+			}
+			tokens.push({ kind: 'num', val: n });
+			i += numMatch[0].length;
+			continue;
+		}
+		const idMatch = /^[A-Za-z_]\w*/.exec(s.slice(i));
+		if (idMatch) {
+			const word = idMatch[0];
+			const low = word.toLowerCase();
+			if (low === 'div' || low === 'mod') {
+				tokens.push({ kind: 'op', val: low });
+			} else if (
+				(low === 'integer' ||
+					low === 'int' ||
+					low === 'char' ||
+					low === 'rune' ||
+					low === 'byte' ||
+					low === 'real' ||
+					low === 'float64') &&
+				s.slice(i + word.length).trimStart().startsWith('(')
+			) {
+				tokens.push({
+					kind: 'cast',
+					val: low === 'real' || low === 'float64' ? 'real' : 'int',
+				});
+			} else {
+				const cVal = constNumericValues.get(word);
+				if (cVal === undefined) {
+					return undefined;
+				}
+				tokens.push({ kind: 'num', val: cVal });
+			}
+			i += word.length;
+			continue;
+		}
+		return undefined;
+	}
+	if (tokens.length === 0) {
+		return undefined;
+	}
+
+	let pos = 0;
+	const parseExpr = (): number | undefined => {
+		let left = parseTerm();
+		if (left === undefined) {
+			return undefined;
+		}
+		while (pos < tokens.length && tokens[pos].kind === 'op' && (tokens[pos].val === '+' || tokens[pos].val === '-')) {
+			const op = tokens[pos++].val;
+			const right = parseTerm();
+			if (right === undefined) {
+				return undefined;
+			}
+			left = op === '+' ? left + right : left - right;
+		}
+		return left;
+	};
+	const parseTerm = (): number | undefined => {
+		let left = parseUnary();
+		if (left === undefined) {
+			return undefined;
+		}
+		while (
+			pos < tokens.length &&
+			tokens[pos].kind === 'op' &&
+			(tokens[pos].val === '*' || tokens[pos].val === '/' || tokens[pos].val === 'div' || tokens[pos].val === 'mod')
+		) {
+			const op = tokens[pos++].val;
+			const right = parseUnary();
+			if (right === undefined) {
+				return undefined;
+			}
+			if (op === '*') {
+				left *= right;
+			} else {
+				if (right === 0) {
+					return undefined;
+				}
+				if (op === '/') {
+					left /= right;
+				} else if (op === 'div') {
+					left = Math.trunc(left / right);
+				} else {
+					left %= right;
+				}
+			}
+		}
+		return left;
+	};
+	const parseUnary = (): number | undefined => {
+		if (pos < tokens.length && tokens[pos].kind === 'op' && (tokens[pos].val === '+' || tokens[pos].val === '-')) {
+			const op = tokens[pos++].val;
+			const v = parseUnary();
+			if (v === undefined) {
+				return undefined;
+			}
+			return op === '-' ? -v : v;
+		}
+		return parsePower();
+	};
+	const parsePower = (): number | undefined => {
+		const left = parsePrimary();
+		if (left === undefined) {
+			return undefined;
+		}
+		if (pos < tokens.length && tokens[pos].kind === 'op' && tokens[pos].val === '^') {
+			pos++;
+			const right = parseUnary();
+			if (right === undefined) {
+				return undefined;
+			}
+			const pow = Math.pow(left, right);
+			return Number.isFinite(pow) ? pow : undefined;
+		}
+		return left;
+	};
+	const parsePrimary = (): number | undefined => {
+		if (pos >= tokens.length) {
+			return undefined;
+		}
+		const tok = tokens[pos];
+		if (tok.kind === 'num') {
+			pos++;
+			return tok.val;
+		}
+		if (tok.kind === 'cast') {
+			pos++;
+			if (pos >= tokens.length || tokens[pos].kind !== 'op' || tokens[pos].val !== '(') {
+				return undefined;
+			}
+			pos++;
+			const inner = parseExpr();
+			if (inner === undefined || pos >= tokens.length || tokens[pos].kind !== 'op' || tokens[pos].val !== ')') {
+				return undefined;
+			}
+			pos++;
+			return tok.val === 'int' ? Math.trunc(inner) : inner;
+		}
+		if (tok.kind === 'op' && tok.val === '(') {
+			pos++;
+			const inner = parseExpr();
+			if (inner === undefined || pos >= tokens.length || tokens[pos].kind !== 'op' || tokens[pos].val !== ')') {
+				return undefined;
+			}
+			pos++;
+			return inner;
+		}
+		return undefined;
+	};
+
+	const result = parseExpr();
+	if (result === undefined || pos !== tokens.length || !Number.isFinite(result)) {
+		return undefined;
+	}
+	return result;
+}
+
+/** Produces a canonical duplicate-detection key for a `depend on` case value (O2-42) */
+function canonicalizeCaseValue(
+	rawItem: string,
+	constNumericValues: ReadonlyMap<string, number>,
+	constLiteralValues: ReadonlyMap<string, string>
+): string {
+	const s = stripCaseOuterParens(rawItem);
+	if (/^"(?:\\.|[^"\\])*"$/.test(s)) {
+		const hex = decodeGoStringLiteralToHex(s);
+		return hex !== undefined ? `str:${hex}` : `str:${s}`;
+	}
+	if (/^'(?:\\.|[^'\\])*'$/.test(s)) {
+		const cp = decodeGoCharLiteral(s);
+		return cp !== undefined ? `num:${cp}` : `char:${s}`;
+	}
+	if (/^(?:true|false)$/i.test(s)) {
+		return `bool:${s.toLowerCase()}`;
+	}
+	if (/^[A-Za-z_]\w*$/.test(s) && constLiteralValues.has(s)) {
+		return constLiteralValues.get(s)!;
+	}
+	const numVal = tryEvalSimpleCaseNumber(s, constNumericValues);
+	if (numVal !== undefined) {
+		return `num:${Object.is(numVal, -0) ? 0 : numVal}`;
+	}
+	// Compact whitespace outside string/char literals for general expressions (e.g. `a + 1` vs `a+1`)
+	let compact = '';
+	let quote: '"' | "'" | null = null;
+	for (let i = 0; i < s.length; i++) {
+		const ch = s[i];
+		if (quote) {
+			compact += ch;
+			if (ch === '\\' && i + 1 < s.length) {
+				compact += s[++i];
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			compact += ch;
+		} else if (!/\s/.test(ch)) {
+			compact += ch;
+		}
+	}
+	return `expr:${compact}`;
+}
+
+/** Splits a masked case-label slice by top-level commas, returning absolute `[start, end)` ranges */
+function splitTopLevelCommaRanges(
+	maskedSlice: string,
+	baseOffset: number
+): { start: number; end: number }[] {
+	const ranges: { start: number; end: number }[] = [];
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	let segStart = 0;
+	for (let i = 0; i < maskedSlice.length; i++) {
+		const ch = maskedSlice[i];
+		if (ch === '(') {
+			parenDepth++;
+		} else if (ch === ')') {
+			parenDepth = Math.max(0, parenDepth - 1);
+		} else if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+		} else if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+			ranges.push({ start: baseOffset + segStart, end: baseOffset + i });
+			segStart = i + 1;
+		}
+	}
+	ranges.push({ start: baseOffset + segStart, end: baseOffset + maskedSlice.length });
+	return ranges;
+}
 
 interface UnclosedComment {
 	readonly line: number;
@@ -253,6 +764,7 @@ function looksLikeInstruction(
 ): boolean {
 	return (
 		/^(if|else|elseif|while|for|repeat|until|return)\b/i.test(trimmed) ||
+		/^depend\s+on(?:\s+|\()/i.test(trimmed) ||
 		/^[A-Za-z_]\w*\s*\(/.test(trimmed) ||
 		/(?:<-|←|=)/.test(trimmed) ||
 		(/^[A-Za-z_]\w*$/.test(trimmed) && declaredProcedures.has(trimmed))
@@ -1500,16 +2012,273 @@ export function analyzeTeluDocument(
 	const blockStack: OpenBlock[] = [];
 
 	const globalDeclared = new Set<string>();
+	const globalConstNumeric = new Map<string, number>();
+	const globalConstLiteral = new Map<string, string>();
 	const knownTypes = collectDeclaredTypeNames(maskedLines);
 	const declaredProcedures = collectDeclaredProcedureNames(maskedLines);
 	const allSubprograms = collectAllSubprogramNames(maskedLines);
 	let scopeDeclared = new Set<string>();
+	let scopeConstNumeric = new Map<string, number>();
+	let scopeConstLiteral = new Map<string, string>();
 	let currentSection: 'top' | 'kamus' | 'algoritma' = 'top';
 	let currentUnit: 'none' | 'program' | 'procedure' | 'function' = 'none';
 	let sawKamusInProgram = false;
 	let sawAlgoritmaInUnit = false;
 	let reportedMissingAlgoritma = false;
 	let activeStruct: { name: string; line: number; col: number; fields: Set<string> } | null = null;
+
+	/**
+	 * Validates a single simple statement inside `algoritma` (used for both regular lines and
+	 * inline statements after `<nilai>:` / `otherwise:` inside `depend on`).
+	 */
+	const validateSimpleAlgoritmaStatement = (
+		stmtMasked: string,
+		stmtWithLiterals: string,
+		stmtBaseCol: number,
+		lineIdx: number,
+		reportedUndeclared: Set<string>
+	): void => {
+		const stmtTrimmed = stmtMasked.trim();
+		if (!stmtTrimmed) {
+			return;
+		}
+		const leadWs = stmtMasked.search(/\S/);
+		const stmtFirstCol = stmtBaseCol + Math.max(0, leadWs);
+		const stmtEndCol = stmtBaseCol + stmtMasked.trimEnd().length;
+		const stmtLitTrimmed = stmtWithLiterals.trim();
+
+		if (hasTrailingOperator(stmtLitTrimmed)) {
+			issues.push({
+				line: lineIdx,
+				startCol: Math.max(stmtFirstCol, stmtEndCol - 1),
+				endCol: stmtEndCol,
+				message: 'Ekspresi tidak lengkap: operator di akhir baris tanpa operand.',
+				severity: 'error',
+				code: 'trailing-operator',
+			});
+		}
+
+		const isReturnStmt = /^return\b/i.test(stmtTrimmed);
+		const isIoStmt = /^(?:input|output|read|write|print|scan)\s*\(/i.test(stmtTrimmed);
+		const assignOp = !isReturnStmt && !isIoStmt ? findAssignmentOperator(stmtMasked) : undefined;
+
+		if (isReturnStmt) {
+			checkExpressionIdentifiers(
+				stmtMasked,
+				stmtBaseCol,
+				lineIdx,
+				scopeDeclared,
+				allSubprograms,
+				issues,
+				reportedUndeclared
+			);
+			const retRelEnd = Math.max(0, leadWs) + 'return'.length;
+			const retExpr = stmtWithLiterals.slice(retRelEnd);
+			if (retExpr.trim()) {
+				checkExpressionSyntax(retExpr, stmtBaseCol + retRelEnd, lineIdx, issues, true);
+			}
+		} else if (isIoStmt) {
+			checkExpressionIdentifiers(
+				stmtMasked,
+				stmtBaseCol,
+				lineIdx,
+				scopeDeclared,
+				allSubprograms,
+				issues,
+				reportedUndeclared
+			);
+			const sliceStart = Math.max(0, leadWs);
+			checkExpressionSyntax(
+				stmtWithLiterals.slice(sliceStart),
+				stmtBaseCol + sliceStart,
+				lineIdx,
+				issues,
+				true
+			);
+		} else if (assignOp) {
+			const arrowIdx = assignOp.index;
+			const arrowLen = assignOp.len;
+			const lhsMasked = stmtMasked.slice(0, arrowIdx).trim();
+			const rhsMasked = stmtMasked.slice(arrowIdx + arrowLen);
+			const rhsWithLiterals = stmtWithLiterals.slice(arrowIdx + arrowLen);
+			const rhsLit = rhsWithLiterals.trim();
+
+			const validLhsBase = extractValidLhsBase(lhsMasked);
+			if (!validLhsBase) {
+				issues.push({
+					line: lineIdx,
+					startCol: stmtFirstCol,
+					endCol: Math.max(stmtFirstCol + 1, stmtBaseCol + arrowIdx),
+					message: `Sisi kiri operator '${assignOp.op}' harus berupa nama variabel, elemen array, atau field struct.`,
+					severity: 'error',
+					code: 'invalid-assignment-lhs',
+				});
+			} else {
+				const varName = validLhsBase;
+				if (!scopeDeclared.has(varName)) {
+					reportedUndeclared.add(varName);
+					const varCol = stmtMasked.indexOf(varName);
+					issues.push({
+						line: lineIdx,
+						startCol: stmtBaseCol + Math.max(0, varCol),
+						endCol: stmtBaseCol + Math.max(0, varCol) + varName.length,
+						message: `Variabel '${varName}' belum dideklarasikan di blok kamus.`,
+						severity: 'warning',
+						code: 'undeclared-variable',
+					});
+				}
+				const bracketIdx = stmtMasked.indexOf('[', Math.max(0, leadWs));
+				if (bracketIdx !== -1 && bracketIdx < arrowIdx) {
+					checkExpressionIdentifiers(
+						stmtMasked.slice(bracketIdx, arrowIdx),
+						stmtBaseCol + bracketIdx,
+						lineIdx,
+						scopeDeclared,
+						allSubprograms,
+						issues,
+						reportedUndeclared
+					);
+					const lhsSliceStart = Math.max(0, leadWs);
+					checkExpressionSyntax(
+						stmtWithLiterals.slice(lhsSliceStart, arrowIdx),
+						stmtBaseCol + lhsSliceStart,
+						lineIdx,
+						issues,
+						false
+					);
+				}
+			}
+
+			if (!rhsLit) {
+				issues.push({
+					line: lineIdx,
+					startCol: stmtBaseCol + arrowIdx,
+					endCol: stmtBaseCol + arrowIdx + arrowLen,
+					message: `Nilai di sebelah kanan operator '${assignOp.op}' belum dituliskan.`,
+					severity: 'error',
+					code: 'incomplete-assignment',
+				});
+			} else {
+				checkExpressionIdentifiers(
+					rhsMasked,
+					stmtBaseCol + arrowIdx + arrowLen,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
+				);
+				checkExpressionSyntax(
+					rhsWithLiterals,
+					stmtBaseCol + arrowIdx + arrowLen,
+					lineIdx,
+					issues,
+					true
+				);
+			}
+		} else if (/(?:->|→)/.test(stmtTrimmed)) {
+			issues.push({
+				line: lineIdx,
+				startCol: stmtFirstCol,
+				endCol: stmtEndCol,
+				message: "Gunakan panah '<-' untuk penugasan nilai, bukan '->'.",
+				severity: 'error',
+				code: 'invalid-assignment-arrow',
+			});
+		} else if (/<\s+-/.test(stmtTrimmed)) {
+			issues.push({
+				line: lineIdx,
+				startCol: stmtFirstCol,
+				endCol: stmtEndCol,
+				message: "Operator penugasan '<-' tidak boleh dipisah spasi ('< -').",
+				severity: 'error',
+				code: 'invalid-assignment-arrow',
+			});
+		} else {
+			const spacedParenMatch =
+				/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)\s+\(/.exec(stmtLitTrimmed);
+			const tightCallMatch = /^([A-Za-z_]\w*)\s*\((.*)\)$/.exec(stmtTrimmed);
+			const varNoAssignMatch =
+				/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)(?:\s+\S|\()/.exec(stmtLitTrimmed);
+
+			if (spacedParenMatch) {
+				const baseName = /^([A-Za-z_]\w*)/.exec(spacedParenMatch[1])![1];
+				if (allSubprograms.has(baseName)) {
+					checkExpressionIdentifiers(
+						stmtMasked,
+						stmtBaseCol,
+						lineIdx,
+						scopeDeclared,
+						allSubprograms,
+						issues,
+						reportedUndeclared
+					);
+					const sliceStart = Math.max(0, leadWs);
+					checkExpressionSyntax(
+						stmtWithLiterals.slice(sliceStart),
+						stmtBaseCol + sliceStart,
+						lineIdx,
+						issues,
+						true
+					);
+				} else {
+					issues.push({
+						line: lineIdx,
+						startCol: stmtFirstCol,
+						endCol: stmtFirstCol + spacedParenMatch[1].length,
+						message: `Operator assignment '<-' mungkin terlupa; gunakan '${spacedParenMatch[1]} <- ...'.`,
+						severity: 'error',
+						code: 'missing-assignment',
+					});
+				}
+			} else if (
+				tightCallMatch &&
+				(!scopeDeclared.has(tightCallMatch[1]) || allSubprograms.has(tightCallMatch[1]))
+			) {
+				checkExpressionIdentifiers(
+					stmtMasked,
+					stmtBaseCol,
+					lineIdx,
+					scopeDeclared,
+					allSubprograms,
+					issues,
+					reportedUndeclared
+				);
+				const sliceStart = Math.max(0, leadWs);
+				checkExpressionSyntax(
+					stmtWithLiterals.slice(sliceStart),
+					stmtBaseCol + sliceStart,
+					lineIdx,
+					issues,
+					true
+				);
+			} else if (/^[A-Za-z_]\w*$/.test(stmtTrimmed) && allSubprograms.has(stmtTrimmed)) {
+				// Valid zero-parameter procedure call without parentheses, e.g. `Cetak`
+			} else if (
+				varNoAssignMatch &&
+				scopeDeclared.has(/^([A-Za-z_]\w*)/.exec(varNoAssignMatch[1])![1]) &&
+				!allSubprograms.has(/^([A-Za-z_]\w*)/.exec(varNoAssignMatch[1])![1])
+			) {
+				issues.push({
+					line: lineIdx,
+					startCol: stmtFirstCol,
+					endCol: stmtFirstCol + varNoAssignMatch[1].length,
+					message: `Operator assignment '<-' belum ditulis setelah variabel '${varNoAssignMatch[1]}'; gunakan '${varNoAssignMatch[1]} <- ...'.`,
+					severity: 'error',
+					code: 'missing-assignment',
+				});
+			} else if (!isFreeTextProse(stmtLitTrimmed, scopeDeclared)) {
+				issues.push({
+					line: lineIdx,
+					startCol: stmtFirstCol,
+					endCol: stmtEndCol,
+					message: 'Baris instruksi tidak dikenali atau sintaks tidak valid.',
+					severity: 'error',
+					code: 'invalid-statement',
+				});
+			}
+		}
+	};
 
 	for (let lineIdx = 0; lineIdx < maskedLines.length; lineIdx++) {
 		const rawLine = maskedLines[lineIdx];
@@ -1689,11 +2458,16 @@ export function analyzeTeluDocument(
 			if (!constParts) {
 				const fallbackName = /^(?:constant|const)\s+([A-Za-z_]\w*)\b/i.exec(trimmed);
 				if (fallbackName) {
+					const fb = fallbackName[1];
 					if (currentUnit === 'none') {
-						globalDeclared.add(fallbackName[1]);
+						globalDeclared.add(fb);
+						globalConstNumeric.delete(fb);
+						globalConstLiteral.delete(fb);
 					} else {
-						scopeDeclared.add(fallbackName[1]);
+						scopeDeclared.add(fb);
 					}
+					scopeConstNumeric.delete(fb);
+					scopeConstLiteral.delete(fb);
 				}
 				issues.push({
 					line: lineIdx,
@@ -1735,6 +2509,12 @@ export function analyzeTeluDocument(
 			const eqIdx = rawLine.indexOf('=');
 			const rhsWithLiterals = commentStrippedLines[lineIdx].slice(eqIdx + 1);
 			if (!rhsWithLiterals.trim()) {
+				scopeConstNumeric.delete(constName);
+				scopeConstLiteral.delete(constName);
+				if (currentUnit === 'none') {
+					globalConstNumeric.delete(constName);
+					globalConstLiteral.delete(constName);
+				}
 				issues.push({
 					line: lineIdx,
 					startCol: eqIdx,
@@ -1744,6 +2524,62 @@ export function analyzeTeluDocument(
 					code: 'invalid-declaration',
 				});
 			} else {
+				const rhsTrim = stripCaseOuterParens(rhsWithLiterals);
+				const numVal = tryEvalSimpleCaseNumber(rhsTrim, scopeConstNumeric);
+				if (numVal !== undefined) {
+					scopeConstNumeric.set(constName, numVal);
+					scopeConstLiteral.delete(constName);
+					if (currentUnit === 'none') {
+						globalConstNumeric.set(constName, numVal);
+						globalConstLiteral.delete(constName);
+					}
+				} else if (/^"(?:\\.|[^"\\])*"$/.test(rhsTrim)) {
+					const hex = decodeGoStringLiteralToHex(rhsTrim);
+					const key = hex !== undefined ? `str:${hex}` : `str:${rhsTrim}`;
+					scopeConstLiteral.set(constName, key);
+					scopeConstNumeric.delete(constName);
+					if (currentUnit === 'none') {
+						globalConstLiteral.set(constName, key);
+						globalConstNumeric.delete(constName);
+					}
+				} else if (/^'(?:\\.|[^'\\])*'$/.test(rhsTrim)) {
+					const cp = decodeGoCharLiteral(rhsTrim);
+					if (cp !== undefined) {
+						scopeConstNumeric.set(constName, cp);
+						scopeConstLiteral.delete(constName);
+						if (currentUnit === 'none') {
+							globalConstNumeric.set(constName, cp);
+							globalConstLiteral.delete(constName);
+						}
+					} else {
+						const key = `char:${rhsTrim}`;
+						scopeConstLiteral.set(constName, key);
+						scopeConstNumeric.delete(constName);
+						if (currentUnit === 'none') {
+							globalConstLiteral.set(constName, key);
+							globalConstNumeric.delete(constName);
+						}
+					}
+				} else if (/^(?:true|false)$/i.test(rhsTrim)) {
+					const key = `bool:${rhsTrim.toLowerCase()}`;
+					scopeConstLiteral.set(constName, key);
+					scopeConstNumeric.delete(constName);
+					if (currentUnit === 'none') {
+						globalConstLiteral.set(constName, key);
+						globalConstNumeric.delete(constName);
+					}
+				} else if (/^[A-Za-z_]\w*$/.test(rhsTrim) && scopeConstLiteral.has(rhsTrim)) {
+					const key = scopeConstLiteral.get(rhsTrim)!;
+					scopeConstLiteral.set(constName, key);
+					scopeConstNumeric.delete(constName);
+					if (currentUnit === 'none') {
+						globalConstLiteral.set(constName, key);
+						globalConstNumeric.delete(constName);
+					}
+				} else {
+					scopeConstNumeric.delete(constName);
+					scopeConstLiteral.delete(constName);
+				}
 				checkExpressionIdentifiers(
 					rawLine.slice(eqIdx + 1),
 					eqIdx + 1,
@@ -1864,6 +2700,8 @@ export function analyzeTeluDocument(
 			currentUnit = kw as 'program' | 'procedure' | 'function';
 			currentSection = 'top';
 			scopeDeclared = new Set<string>(globalDeclared);
+			scopeConstNumeric = new Map<string, number>(globalConstNumeric);
+			scopeConstLiteral = new Map<string, string>(globalConstLiteral);
 			sawAlgoritmaInUnit = false;
 			reportedMissingAlgoritma = false;
 			if (kw === 'program') {
@@ -1876,6 +2714,8 @@ export function analyzeTeluDocument(
 					const paramContent = parenMatch[1].trim();
 					for (const name of extractParamNames(paramContent)) {
 						scopeDeclared.add(name);
+						scopeConstNumeric.delete(name);
+						scopeConstLiteral.delete(name);
 					}
 					if (
 						kw === 'procedure' &&
@@ -1963,6 +2803,8 @@ export function analyzeTeluDocument(
 							const id = namePart.trim();
 							if (id) {
 								scopeDeclared.add(id);
+								scopeConstNumeric.delete(id);
+								scopeConstLiteral.delete(id);
 							}
 						}
 						const typeCheck = validateTeluTypeExpr(varMatch[2], knownTypes, mode);
@@ -2034,6 +2876,287 @@ export function analyzeTeluDocument(
 					continue;
 				}
 			}
+		}
+
+		// `depend on <ekspresi>` opener (Modul 11 & 1.4; supports `depend on x`, `depend on (x)`, and `depend on(x)`)
+		const dependOpenMatch = /^depend\s+on(?=\s|\(|$)/i.exec(trimmed);
+		if (dependOpenMatch) {
+			const topBlock = blockStack[blockStack.length - 1];
+			if (currentSection === 'algoritma' && topBlock?.keyword === 'depend on' && !topBlock.hasCase) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Instruksi di dalam 'depend on' harus berada di bawah cabang kasus ('<nilai>:' atau 'otherwise:').",
+					severity: 'error',
+					code: 'statement-before-case',
+				});
+			}
+
+			const exprStartCol = firstCol + dependOpenMatch[0].length;
+			const restLit = commentStrippedLines[lineIdx].slice(exprStartCol);
+			const restMasked = rawLine.slice(exprStartCol);
+			const restTrimmed = restLit.trim();
+			const inlineClose = hasInlineDependClose(restMasked, restLit);
+
+			if (!restTrimmed || /^\(\s*\)$/.test(restTrimmed)) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Percabangan 'depend on' harus diikuti ekspresi pembanding, misal 'depend on x'.",
+					severity: 'error',
+					code: 'missing-condition',
+				});
+			} else if (/:\s*$/.test(restMasked.trim())) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message: "Header 'depend on' tidak diakhiri tanda ':'; tuliskan cabang pada baris baru.",
+					severity: 'error',
+					code: 'invalid-depend-header',
+				});
+			} else if (inlineClose) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Blok 'depend on' tidak boleh ditulis dalam satu baris; pisahkan cabang dan penutup ke baris baru.",
+					severity: 'error',
+					code: 'inline-block',
+				});
+			} else {
+				if (hasTrailingOperator(restLit)) {
+					issues.push({
+						line: lineIdx,
+						startCol: Math.max(exprStartCol, rawLine.trimEnd().length - 1),
+						endCol: rawLine.trimEnd().length,
+						message: "Ekspresi pada 'depend on' tidak lengkap: operator di akhir baris.",
+						severity: 'error',
+						code: 'trailing-operator',
+					});
+				}
+				checkExpressionSyntax(restLit, exprStartCol, lineIdx, issues, true);
+				if (currentSection === 'algoritma') {
+					checkExpressionIdentifiers(
+						restMasked,
+						exprStartCol,
+						lineIdx,
+						scopeDeclared,
+						allSubprograms,
+						issues,
+						new Set<string>()
+					);
+				}
+			}
+
+			const pair = OPENER_TO_PAIR.get('depend on');
+			if (pair && !inlineClose) {
+				blockStack.push({
+					keyword: pair.open,
+					expectedClose: pair.close,
+					acceptedCloses: pair.closeAliases ? [pair.close, ...pair.closeAliases] : [pair.close],
+					line: lineIdx,
+					col: firstCol,
+					strictOnly: Boolean(pair.strictOnly),
+					hasCase: false,
+					hasDefault: false,
+					seenCaseValues: new Map<string, number>(),
+				});
+			}
+			continue;
+		}
+
+		// Case label handling inside an active `depend on` block (`<nilai>:`, `v1, v2 : <aksi>`, `otherwise:`, `default:`)
+		const activeBlockBeforeLine = blockStack[blockStack.length - 1];
+		if (currentSection === 'algoritma' && activeBlockBeforeLine?.keyword === 'depend on') {
+			const isExplicitCloserOrControl =
+				/^(?:end$|endcase\b|endprogram\b|endprocedure\b|endfunction\b|endif\b|endwhile\b|endfor\b|until\b|else\s+if\b|elseif\b|else\b|if\b|while\b|for\b|repeat\b)/i.test(
+					trimmed
+				);
+			if (!isExplicitCloserOrControl) {
+				const caseColonIdx = findTopLevelCaseColon(rawLine);
+				if (caseColonIdx !== -1) {
+					activeBlockBeforeLine.hasCase = true;
+					const reportedOnCaseLine = new Set<string>();
+					const labelMasked = rawLine.slice(0, caseColonIdx);
+					const labelLit = commentStrippedLines[lineIdx].slice(0, caseColonIdx);
+					const labelTrimmed = labelLit.trim();
+					const inlineMasked = rawLine.slice(caseColonIdx + 1);
+					const inlineLit = commentStrippedLines[lineIdx].slice(caseColonIdx + 1);
+
+					if (!labelTrimmed) {
+						issues.push({
+							line: lineIdx,
+							startCol: firstCol,
+							endCol: caseColonIdx + 1,
+							message: "Nilai kasus sebelum tanda ':' tidak boleh kosong.",
+							severity: 'error',
+							code: 'invalid-case-label',
+						});
+					} else if (/^(?:otherwise|default)$/i.test(labelTrimmed)) {
+						if (activeBlockBeforeLine.hasDefault) {
+							issues.push({
+								line: lineIdx,
+								startCol: firstCol,
+								endCol: caseColonIdx + 1,
+								message:
+									"Cabang 'otherwise'/'default' tidak boleh lebih dari satu dalam satu blok 'depend on'.",
+								severity: 'error',
+								code: 'duplicate-default',
+							});
+						} else {
+							activeBlockBeforeLine.hasDefault = true;
+						}
+					} else {
+						const commaRanges = splitTopLevelCommaRanges(labelMasked, 0);
+						for (const rng of commaRanges) {
+							const itemMasked = rawLine.slice(rng.start, rng.end);
+							const itemLit = commentStrippedLines[lineIdx].slice(rng.start, rng.end);
+							const itemTrimmed = itemLit.trim();
+							const itemLeadWs = itemMasked.search(/\S/);
+							const itemAbsStart = rng.start + Math.max(0, itemLeadWs);
+							if (!itemTrimmed) {
+								issues.push({
+									line: lineIdx,
+									startCol: Math.max(firstCol, rng.start),
+									endCol: Math.max(rng.start + 1, rng.end),
+									message: "Nilai kasus kosong di sekitar tanda ',' pada cabang 'depend on'.",
+									severity: 'error',
+									code: 'invalid-case-label',
+								});
+								continue;
+							}
+							if (/^(?:otherwise|default)$/i.test(itemTrimmed)) {
+								issues.push({
+									line: lineIdx,
+									startCol: itemAbsStart,
+									endCol: itemAbsStart + itemTrimmed.length,
+									message:
+										"Cabang 'otherwise'/'default' tidak boleh digabung dengan nilai kasus lain.",
+									severity: 'error',
+									code: 'invalid-case-label',
+								});
+								continue;
+							}
+							if (hasTrailingOperator(itemLit)) {
+								issues.push({
+									line: lineIdx,
+									startCol: itemAbsStart,
+									endCol: rng.end,
+									message: "Ekspresi nilai kasus tidak lengkap sebelum ':' atau ','.",
+									severity: 'error',
+									code: 'trailing-operator',
+								});
+							}
+							checkExpressionSyntax(itemLit, rng.start, lineIdx, issues, false);
+							checkExpressionIdentifiers(
+								itemMasked,
+								rng.start,
+								lineIdx,
+								scopeDeclared,
+								allSubprograms,
+								issues,
+								reportedOnCaseLine
+							);
+
+							// Duplicate case label detection (O2-42)
+							const seenMap = activeBlockBeforeLine.seenCaseValues;
+							if (seenMap) {
+								const canonicalKey = canonicalizeCaseValue(
+									itemTrimmed,
+									scopeConstNumeric,
+									scopeConstLiteral
+								);
+								const prevLine = seenMap.get(canonicalKey);
+								if (prevLine !== undefined) {
+									issues.push({
+										line: lineIdx,
+										startCol: itemAbsStart,
+										endCol: itemAbsStart + itemTrimmed.length,
+										message: `Nilai kasus '${itemTrimmed}' duplikat (sudah digunakan pada baris ${prevLine + 1}).`,
+										severity: 'error',
+										code: 'duplicate-case-label',
+									});
+								} else {
+									seenMap.set(canonicalKey, lineIdx);
+								}
+							}
+						}
+					}
+
+					const inlineTrimmed = inlineLit.trim();
+					if (inlineTrimmed) {
+						const inlineLeadWs = inlineMasked.search(/\S/);
+						const inlineAbsStart = caseColonIdx + 1 + Math.max(0, inlineLeadWs);
+						if (
+							/^(?:(?:if|else\s+if|elseif|else|endif|while|endwhile|for|endfor|repeat|until|endcase)\b|depend\s+on(?:\s|\(|$)|end\s*$)/i.test(
+								inlineTrimmed
+							)
+						) {
+							issues.push({
+								line: lineIdx,
+								startCol: inlineAbsStart,
+								endCol: rawLine.length,
+								message:
+									"Struktur kontrol di dalam cabang 'depend on' harus ditulis pada baris baru.",
+								severity: 'error',
+								code: 'inline-block',
+							});
+						} else {
+							validateSimpleAlgoritmaStatement(
+								inlineMasked,
+								inlineLit,
+								caseColonIdx + 1,
+								lineIdx,
+								reportedOnCaseLine
+							);
+						}
+					}
+					continue;
+				}
+
+				if (/^(?:otherwise|default)$/i.test(trimmed)) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message: `Cabang '${trimmed}' pada 'depend on' harus diikuti tanda titik dua ':'.`,
+						severity: 'error',
+						code: 'invalid-case-label',
+					});
+					continue;
+				}
+
+				if (!activeBlockBeforeLine.hasCase) {
+					issues.push({
+						line: lineIdx,
+						startCol: firstCol,
+						endCol: rawLine.length,
+						message:
+							"Instruksi di dalam 'depend on' harus berada di bawah cabang kasus ('<nilai>:' atau 'otherwise:').",
+						severity: 'error',
+						code: 'statement-before-case',
+					});
+				}
+			}
+		} else if (
+			currentSection === 'algoritma' &&
+			/^(?:otherwise|default)\s*:/i.test(trimmed)
+		) {
+			issues.push({
+				line: lineIdx,
+				startCol: firstCol,
+				endCol: rawLine.length,
+				message: "Cabang 'otherwise'/'default' hanya boleh digunakan di dalam blok 'depend on'.",
+				severity: 'error',
+				code: 'unexpected-case-label',
+			});
+			continue;
 		}
 
 		const elseIfMatch = /^(else\s+if|elseif)\b/i.exec(trimmed);
@@ -2125,6 +3248,22 @@ export function analyzeTeluDocument(
 
 		const controlOpenMatch = !isElseIf ? /^(if|while|for|repeat)\b/i.exec(trimmed) : null;
 		if (controlOpenMatch) {
+			const topBeforeOpen = blockStack[blockStack.length - 1];
+			if (
+				currentSection === 'algoritma' &&
+				topBeforeOpen?.keyword === 'depend on' &&
+				!topBeforeOpen.hasCase
+			) {
+				issues.push({
+					line: lineIdx,
+					startCol: firstCol,
+					endCol: rawLine.length,
+					message:
+						"Instruksi di dalam 'depend on' harus berada di bawah cabang kasus ('<nilai>:' atau 'otherwise:').",
+					severity: 'error',
+					code: 'statement-before-case',
+				});
+			}
 			const kw = controlOpenMatch[1].toLowerCase();
 			if (kw === 'if' && !/\bthen\b/i.test(trimmed)) {
 				issues.push({
@@ -2268,9 +3407,18 @@ export function analyzeTeluDocument(
 			}
 		}
 
+		const hasOpenDepend = blockStack.some((b) => b.keyword === 'depend on');
+		const standaloneEndMatch =
+			/^end$/i.test(trimmed) && (hasOpenDepend || !allSubprograms.has(trimmed))
+				? (/^(end)$/i.exec(trimmed) as RegExpExecArray)
+				: null;
+
 		const closeMatch =
-			/^(endprogram|endprocedure|endfunction|endif|endwhile|endfor|until)\b/i.exec(trimmed) ??
-			/\b(endif|endwhile|endfor)\s*$/i.exec(trimmed) ??
+			/^(endprogram|endprocedure|endfunction|endif|endwhile|endfor|endcase|until)\b/i.exec(
+				trimmed
+			) ??
+			standaloneEndMatch ??
+			/\b(endif|endwhile|endfor|endcase)\s*$/i.exec(trimmed) ??
 			(/^repeat\b/i.test(trimmed) ? /\b(until)\b/i.exec(trimmed) : null);
 
 		if (closeMatch) {
@@ -2289,12 +3437,12 @@ export function analyzeTeluDocument(
 				});
 			} else {
 				const top = blockStack[blockStack.length - 1];
-				if (top.expectedClose === closeKw) {
+				if (matchesBlockClose(top, closeKw)) {
 					blockStack.pop();
 				} else {
 					const matchingIdx = [...blockStack]
 						.reverse()
-						.findIndex((b) => b.expectedClose === closeKw);
+						.findIndex((b) => matchesBlockClose(b, closeKw));
 					if (matchingIdx !== -1) {
 						const actualIdx = blockStack.length - 1 - matchingIdx;
 						for (let k = blockStack.length - 1; k > actualIdx; k--) {
@@ -2304,7 +3452,7 @@ export function analyzeTeluDocument(
 									line: unclosed.line,
 									startCol: unclosed.col,
 									endCol: unclosed.col + unclosed.keyword.length,
-									message: `Blok '${unclosed.keyword}' belum ditutup dengan '${unclosed.expectedClose}'.`,
+									message: `Blok '${unclosed.keyword}' belum ditutup dengan ${formatExpectedClose(unclosed)}.`,
 									severity: 'error',
 									code: 'unclosed-block',
 								});
@@ -2316,7 +3464,7 @@ export function analyzeTeluDocument(
 							line: lineIdx,
 							startCol: Math.max(0, closeCol),
 							endCol: Math.max(0, closeCol) + closeKw.length,
-							message: `Penutup '${closeKw}' tidak cocok dengan blok aktif '${top.keyword}' (seharusnya '${top.expectedClose}').`,
+							message: `Penutup '${closeKw}' tidak cocok dengan blok aktif '${top.keyword}' (seharusnya ${formatExpectedClose(top)}).`,
 							severity: 'error',
 							code: 'mismatched-block-close',
 						});
@@ -2337,6 +3485,9 @@ export function analyzeTeluDocument(
 				}
 				currentSection = 'top';
 				currentUnit = 'none';
+				scopeDeclared = new Set<string>(globalDeclared);
+				scopeConstNumeric = new Map<string, number>(globalConstNumeric);
+				scopeConstLiteral = new Map<string, string>(globalConstLiteral);
 				sawAlgoritmaInUnit = false;
 				reportedMissingAlgoritma = false;
 			}
@@ -2346,9 +3497,9 @@ export function analyzeTeluDocument(
 			const isConditionHeader = /^(?:if|else\s+if|elseif|while|until)\b/i.test(trimmed);
 			const isForHeader = /^for\b/i.test(trimmed);
 			const isControlCloserOrKeyword =
-				/^(?:else|endif|endwhile|endfor|repeat|endprogram|endprocedure|endfunction)\b/i.test(
+				/^(?:else|endif|endwhile|endfor|endcase|repeat|endprogram|endprocedure|endfunction)\b/i.test(
 					trimmed
-				);
+				) || Boolean(standaloneEndMatch);
 			const lineWithLiterals = commentStrippedLines[lineIdx].trim();
 			const reportedUndeclared = new Set<string>();
 
@@ -2370,31 +3521,18 @@ export function analyzeTeluDocument(
 				}
 			}
 
-			// Dangling operator at end of line (excluding `<-` / `->` which have dedicated messages)
-			if (!isControlCloserOrKeyword && hasTrailingOperator(lineWithLiterals)) {
-				issues.push({
-					line: lineIdx,
-					startCol: Math.max(0, rawLine.trimEnd().length - 1),
-					endCol: rawLine.trimEnd().length,
-					message: 'Ekspresi tidak lengkap: operator di akhir baris tanpa operand.',
-					severity: 'error',
-					code: 'trailing-operator',
-				});
-			}
-
-			const isReturnStmt = /^return\b/i.test(trimmed);
-			const isIoStmt = /^(?:input|output|read|write|print|scan)\s*\(/i.test(trimmed);
-			const assignOp =
-				!isConditionHeader &&
-				!isForHeader &&
-				!isControlCloserOrKeyword &&
-				!isReturnStmt &&
-				!isIoStmt
-					? findAssignmentOperator(rawLine)
-					: undefined;
-
 			// Check undeclared variables in conditions (`if`/`else if`/`elseif`/`while`/`until`) & `for` headers
 			if (isConditionHeader || isForHeader) {
+				if (hasTrailingOperator(lineWithLiterals)) {
+					issues.push({
+						line: lineIdx,
+						startCol: Math.max(0, rawLine.trimEnd().length - 1),
+						endCol: rawLine.trimEnd().length,
+						message: 'Ekspresi tidak lengkap: operator di akhir baris tanpa operand.',
+						severity: 'error',
+						code: 'trailing-operator',
+					});
+				}
 				checkExpressionIdentifiers(
 					rawLine,
 					0,
@@ -2405,222 +3543,15 @@ export function analyzeTeluDocument(
 					reportedUndeclared
 				);
 			} else if (isControlCloserOrKeyword) {
-				// Pure structural marker (`else`, `endif`, `repeat`, etc.) — nothing further to check
-			} else if (isReturnStmt) {
-				checkExpressionIdentifiers(
-					rawLine,
-					0,
-					lineIdx,
-					scopeDeclared,
-					allSubprograms,
-					issues,
-					reportedUndeclared
-				);
-				const retEndCol = firstCol + 'return'.length;
-				const retExpr = commentStrippedLines[lineIdx].slice(retEndCol);
-				if (retExpr.trim()) {
-					checkExpressionSyntax(retExpr, retEndCol, lineIdx, issues, true);
-				}
-			} else if (isIoStmt) {
-				checkExpressionIdentifiers(
-					rawLine,
-					0,
-					lineIdx,
-					scopeDeclared,
-					allSubprograms,
-					issues,
-					reportedUndeclared
-				);
-				checkExpressionSyntax(
-					commentStrippedLines[lineIdx].slice(firstCol),
-					firstCol,
-					lineIdx,
-					issues,
-					true
-				);
-			} else if (assignOp) {
-				const arrowIdx = assignOp.index;
-				const arrowLen = assignOp.len;
-				const lhsMasked = rawLine.slice(0, arrowIdx).trim();
-				const rhsMasked = rawLine.slice(arrowIdx + arrowLen);
-				const rhsWithLiterals = commentStrippedLines[lineIdx].slice(arrowIdx + arrowLen);
-				const rhsLit = rhsWithLiterals.trim();
-
-				const validLhsBase = extractValidLhsBase(lhsMasked);
-				if (!validLhsBase) {
-					issues.push({
-						line: lineIdx,
-						startCol: firstCol,
-						endCol: Math.max(firstCol + 1, arrowIdx),
-						message: `Sisi kiri operator '${assignOp.op}' harus berupa nama variabel, elemen array, atau field struct.`,
-						severity: 'error',
-						code: 'invalid-assignment-lhs',
-					});
-				} else {
-					const varName = validLhsBase;
-					if (!scopeDeclared.has(varName)) {
-						reportedUndeclared.add(varName);
-						const varCol = rawLine.indexOf(varName);
-						issues.push({
-							line: lineIdx,
-							startCol: Math.max(0, varCol),
-							endCol: Math.max(0, varCol) + varName.length,
-							message: `Variabel '${varName}' belum dideklarasikan di blok kamus.`,
-							severity: 'warning',
-							code: 'undeclared-variable',
-						});
-					}
-					// Check any index expressions inside LHS like `T[k] <- 1` or `T[i + ] = 1`
-					const bracketIdx = rawLine.indexOf('[', firstCol);
-					if (bracketIdx !== -1 && bracketIdx < arrowIdx) {
-						checkExpressionIdentifiers(
-							rawLine.slice(bracketIdx, arrowIdx),
-							bracketIdx,
-							lineIdx,
-							scopeDeclared,
-							allSubprograms,
-							issues,
-							reportedUndeclared
-						);
-						checkExpressionSyntax(
-							commentStrippedLines[lineIdx].slice(firstCol, arrowIdx),
-							firstCol,
-							lineIdx,
-							issues,
-							false
-						);
-					}
-				}
-
-				if (!rhsLit) {
-					issues.push({
-						line: lineIdx,
-						startCol: arrowIdx,
-						endCol: arrowIdx + arrowLen,
-						message: `Nilai di sebelah kanan operator '${assignOp.op}' belum dituliskan.`,
-						severity: 'error',
-						code: 'incomplete-assignment',
-					});
-				} else {
-					checkExpressionIdentifiers(
-						rhsMasked,
-						arrowIdx + arrowLen,
-						lineIdx,
-						scopeDeclared,
-						allSubprograms,
-						issues,
-						reportedUndeclared
-					);
-					checkExpressionSyntax(
-						rhsWithLiterals,
-						arrowIdx + arrowLen,
-						lineIdx,
-						issues,
-						true
-					);
-				}
-			} else if (/(?:->|→)/.test(trimmed)) {
-				issues.push({
-					line: lineIdx,
-					startCol: firstCol,
-					endCol: rawLine.length,
-					message: "Gunakan panah '<-' untuk penugasan nilai, bukan '->'.",
-					severity: 'error',
-					code: 'invalid-assignment-arrow',
-				});
-			} else if (/<\s+-/.test(trimmed)) {
-				issues.push({
-					line: lineIdx,
-					startCol: firstCol,
-					endCol: rawLine.length,
-					message: "Operator penugasan '<-' tidak boleh dipisah spasi ('< -').",
-					severity: 'error',
-					code: 'invalid-assignment-arrow',
-				});
+				// Pure structural marker (`else`, `endif`, `end`, `endcase`, `repeat`, etc.)
 			} else {
-				const spacedParenMatch =
-					/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)\s+\(/.exec(lineWithLiterals);
-				const tightCallMatch = /^([A-Za-z_]\w*)\s*\((.*)\)$/.exec(trimmed);
-				const varNoAssignMatch =
-					/^([A-Za-z_]\w*(?:\[[^\]]*\])*(?:\.[A-Za-z_]\w*)*)(?:\s+\S|\()/.exec(
-						lineWithLiterals
-					);
-
-				if (spacedParenMatch) {
-					const baseName = /^([A-Za-z_]\w*)/.exec(spacedParenMatch[1])![1];
-					if (allSubprograms.has(baseName)) {
-						checkExpressionIdentifiers(
-							rawLine,
-							0,
-							lineIdx,
-							scopeDeclared,
-							allSubprograms,
-							issues,
-							reportedUndeclared
-						);
-						checkExpressionSyntax(
-							commentStrippedLines[lineIdx].slice(firstCol),
-							firstCol,
-							lineIdx,
-							issues,
-							true
-						);
-					} else {
-						issues.push({
-							line: lineIdx,
-							startCol: firstCol,
-							endCol: firstCol + spacedParenMatch[1].length,
-							message: `Operator assignment '<-' mungkin terlupa; gunakan '${spacedParenMatch[1]} <- ...'.`,
-							severity: 'error',
-							code: 'missing-assignment',
-						});
-					}
-				} else if (
-					tightCallMatch &&
-					(!scopeDeclared.has(tightCallMatch[1]) || allSubprograms.has(tightCallMatch[1]))
-				) {
-					// Legitimate procedure/function call like `tukar(a, b)` or `y(x)`
-					checkExpressionIdentifiers(
-						rawLine,
-						0,
-						lineIdx,
-						scopeDeclared,
-						allSubprograms,
-						issues,
-						reportedUndeclared
-					);
-					checkExpressionSyntax(
-						commentStrippedLines[lineIdx].slice(firstCol),
-						firstCol,
-						lineIdx,
-						issues,
-						true
-					);
-				} else if (/^[A-Za-z_]\w*$/.test(trimmed) && allSubprograms.has(trimmed)) {
-					// Valid zero-parameter procedure call without parentheses, e.g. `Cetak`
-				} else if (
-					varNoAssignMatch &&
-					scopeDeclared.has(/^([A-Za-z_]\w*)/.exec(varNoAssignMatch[1])![1]) &&
-					!allSubprograms.has(/^([A-Za-z_]\w*)/.exec(varNoAssignMatch[1])![1])
-				) {
-					issues.push({
-						line: lineIdx,
-						startCol: firstCol,
-						endCol: firstCol + varNoAssignMatch[1].length,
-						message: `Operator assignment '<-' belum ditulis setelah variabel '${varNoAssignMatch[1]}'; gunakan '${varNoAssignMatch[1]} <- ...'.`,
-						severity: 'error',
-						code: 'missing-assignment',
-					});
-				} else if (!isFreeTextProse(lineWithLiterals, scopeDeclared)) {
-					issues.push({
-						line: lineIdx,
-						startCol: firstCol,
-						endCol: rawLine.length,
-						message: 'Baris instruksi tidak dikenali atau sintaks tidak valid.',
-						severity: 'error',
-						code: 'invalid-statement',
-					});
-				}
+				validateSimpleAlgoritmaStatement(
+					rawLine,
+					commentStrippedLines[lineIdx],
+					0,
+					lineIdx,
+					reportedUndeclared
+				);
 			}
 		}
 	}
@@ -2652,7 +3583,7 @@ export function analyzeTeluDocument(
 			line: unclosed.line,
 			startCol: unclosed.col,
 			endCol: unclosed.col + unclosed.keyword.length,
-			message: `Blok '${unclosed.keyword}' belum ditutup dengan '${unclosed.expectedClose}'.`,
+			message: `Blok '${unclosed.keyword}' belum ditutup dengan ${formatExpectedClose(unclosed)}.`,
 			severity: 'error',
 			code: 'unclosed-block',
 		});

@@ -6,7 +6,7 @@ Tulis notasi algoritmik Telkom University di berkas `.alg`. Saat latihan, VS Cod
 
 Gunakan VS Code versi 1.85.0 atau lebih baru. Untuk menulis pseudocode dan membuat kode Go, cukup pasang ekstensi ini. Untuk menjalankan kode hasil konversi, pasang [Go](https://go.dev/doc/install) juga.
 
-1. Siapkan berkas `telu-pseudocode-go-1.0.0.vsix` dari tim atau buat sendiri dengan [langkah pengemasan](#pengembangan-dan-pengemasan).
+1. Siapkan berkas `telu-pseudocode-go-1.1.0.vsix` dari tim atau buat sendiri dengan [langkah pengemasan](#pengembangan-dan-pengemasan).
 2. Di VS Code, buka **Extensions**, klik menu **...**, lalu pilih **Install from VSIX...**.
 3. Pilih berkas VSIX. Jika VS Code meminta, klik **Reload**.
 4. Buat dan simpan `latihan.alg`. Pastikan bahasa di bilah status menunjukkan **Tel-U Pseudocode**.
@@ -14,7 +14,7 @@ Gunakan VS Code versi 1.85.0 atau lebih baru. Untuk menulis pseudocode dan membu
 Jika perintah `code` tersedia di terminal, jalankan perintah ini dari folder tempat VSIX disimpan.
 
 ```sh
-code --install-extension telu-pseudocode-go-1.0.0.vsix
+code --install-extension telu-pseudocode-go-1.1.0.vsix
 ```
 
 ## Coba program pertama
@@ -59,7 +59,7 @@ Klik **Tel-U: Practice** atau **Tel-U: Exam** di bilah status saat berkas `.alg`
 
 Untuk mematikan saran inline, mode Exam mengubah `editor.inlineSuggest.enabled` khusus bahasa Tel-U Pseudocode di pengaturan VS Code. Nilai semula dikembalikan saat kamu kembali ke Practice, jadi kembalilah ke Practice sebelum mencopot ekstensi.
 
-Daftar saran kata bawaan VS Code dan ekstensi lain masih bisa muncul dalam mode Exam. Untuk mematikan saran kata bawaan khusus pseudocode, atur `editor.wordBasedSuggestions` ke `off` di bagian `[telu-pseudo]` pada pengaturan VS Code.
+Saran kata bawaan VS Code dinonaktifkan secara default untuk berkas `.alg` di mode Practice dan Exam. Pengaturan `[telu-pseudo]` dapat mengganti nilai `editor.wordBasedSuggestions` ini. Ekstensi lain masih bisa menawarkan saran.
 
 ## Pengaturan
 
@@ -106,7 +106,7 @@ Di editor Markdown, beri label `alg`, `pseudo`, atau `telu-pseudo` pada blok kod
 | `arr : array [1..10] of integer` | `var arr [11]int` agar indeks 1 sampai 10 tetap bisa dipakai |
 | `procedure tukar(in/out a, b : integer)` | Parameter pointer Go memungkinkan prosedur mengubah nilai pemanggil. |
 
-Lihat [spesifikasi notasi](docs/telu-syntax-spec.md), [contoh program](https://github.com/wildanpanjii/pseudotelyu/tree/dev/examples) dan [catatan perubahan](CHANGELOG.md).
+Lihat [spesifikasi notasi](docs/telu-syntax-spec.md), [contoh program](https://github.com/wildanpanjii/pseudotelyu/tree/main/examples) dan [catatan perubahan](CHANGELOG.md).
 
 ## Kendala umum
 
@@ -114,12 +114,13 @@ Lihat [spesifikasi notasi](docs/telu-syntax-spec.md), [contoh program](https://g
 - **Kesalahan belum ditandai.** Simpan berkas dan periksa `teluPseudo.lintOnType` serta mode belajar.
 - **Go menampilkan `declared and not used`.** Ada variabel di `kamus` yang tidak pernah dipakai. Pakai atau hapus deklarasinya, lalu konversi ulang.
 - **Indentasi komentar.** Setelah penutup `F.S.` yang memuat URL atau kutipan, Enter bisa menyisakan satu spasi ekstra. Hapus spasi tersebut sebelum melanjutkan.
+- **Indentasi blok `depend on`.** Perapian indentasi saat mengetik tidak berjalan jika `editor.formatOnType` dimatikan (pengaturan bawaan VS Code), dan sengaja dinonaktifkan pada mode Exam. Aktifkan `editor.formatOnType` untuk perataan otomatis penuh pada cabang dan penutup blok, atau rapikan secara manual dengan `Shift+Tab`.
 
 ## Struktur Folder Tim
 
 Untuk meminimalkan *merge conflict*, modul kerja dibagi sebagai berikut:
 
-- `src/` — **Orang 2 (Core Extension & Go Converter)**: TypeScript providers (`CompletionItemProvider`, `HoverProvider`, `Diagnostics/Linter`) dan perintah `Convert to Go`.
+- `src/`, `docs/`, `images/` — **Orang 2 (Core Extension & Go Converter)**: TypeScript providers (`CompletionItemProvider`, `HoverProvider`, `Diagnostics/Linter`), perintah `Convert to Go`, spesifikasi notasi, dan aset gambar.
 - `syntaxes/`, `snippets/`, `language-configuration.json` — **Orang 1 (Grammar & Declarative)**: TextMate Grammar, konfigurasi bahasa, dan code snippets.
 - `examples/`, `README.md`, `CHANGELOG.md` — **Orang 3 (QA, Dokumentasi & Rilis)**: Berkas uji `.alg`, dokumentasi, dan packaging `.vsix`.
 

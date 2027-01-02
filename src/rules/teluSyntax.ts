@@ -31,6 +31,7 @@ export interface SyntaxEntry {
 export interface BlockPair {
 	readonly open: string;
 	readonly close: string;
+	readonly closeAliases?: readonly string[];
 	readonly strictOnly?: boolean;
 	readonly label: string;
 }
@@ -195,6 +196,48 @@ export const CONTROL_FLOW_KEYWORDS: readonly SyntaxEntry[] = [
 		teluSyntax: 'endif',
 		goEquivalent: '} (penutup blok if)',
 		description: 'Penutup blok percabangan `if`.',
+	},
+	{
+		keyword: 'depend on',
+		category: 'control',
+		teluSyntax: 'depend on <ekspresi> ... <nilai>: ... otherwise: ... end',
+		goEquivalent: 'switch <ekspresi> { case <nilai>: ... default: ... }',
+		description:
+			'Struktur pemilihan kasus berbasis nilai (Modul 11 & 1.4). Mendukung multi-nilai dipisah koma, cabang `otherwise:`/`default:`, dan penutup `end` atau `endcase` (di Go tanpa `break`).',
+		examplePseudo:
+			"depend on indeks\n    'A' :\n        output(\"Sangat Baik\")\n    'B', 'C' :\n        output(\"Lulus\")\n    otherwise :\n        output(\"Mengulang\")\nend",
+		exampleGo:
+			'switch indeks {\ncase \'A\':\n    fmt.Println("Sangat Baik")\ncase \'B\', \'C\':\n    fmt.Println("Lulus")\ndefault:\n    fmt.Println("Mengulang")\n}',
+	},
+	{
+		keyword: 'otherwise',
+		category: 'control',
+		teluSyntax: 'otherwise : <aksi>',
+		goEquivalent: 'default:',
+		description:
+			'Cabang alternatif default pada blok `depend on` jika tidak ada nilai kasus yang cocok (sinonim `default:`).',
+	},
+	{
+		keyword: 'default',
+		category: 'control',
+		teluSyntax: 'default : <aksi>',
+		goEquivalent: 'default:',
+		description:
+			'Cabang alternatif default pada blok `depend on` jika tidak ada nilai kasus yang cocok (sinonim `otherwise:`).',
+	},
+	{
+		keyword: 'endcase',
+		category: 'control',
+		teluSyntax: 'endcase',
+		goEquivalent: '} (penutup blok switch)',
+		description: 'Penutup blok pemilihan `depend on` (alternatif baku selain `end`, Modul 1.4).',
+	},
+	{
+		keyword: 'end',
+		category: 'control',
+		teluSyntax: 'end',
+		goEquivalent: '} (penutup blok switch)',
+		description: 'Penutup blok pemilihan `depend on` (Modul 11 Tabel 11-1, sinonim `endcase`).',
 	},
 	{
 		keyword: 'for',
@@ -469,6 +512,7 @@ export const BLOCK_PAIRS: readonly BlockPair[] = [
 	{ open: 'procedure', close: 'endprocedure', label: 'procedure ... endprocedure' },
 	{ open: 'function', close: 'endfunction', label: 'function ... endfunction' },
 	{ open: 'if', close: 'endif', label: 'if ... endif' },
+	{ open: 'depend on', close: 'end', closeAliases: ['endcase'], label: 'depend on ... end / endcase' },
 	{ open: 'while', close: 'endwhile', label: 'while ... endwhile' },
 	{ open: 'for', close: 'endfor', label: 'for ... endfor' },
 	{ open: 'repeat', close: 'until', label: 'repeat ... until' },
@@ -520,4 +564,363 @@ export function mapExpressionOperatorsToGo(expr: string): string {
 /** Looks up a SyntaxEntry by keyword or alias (case-insensitive) */
 export function findSyntaxEntry(token: string): SyntaxEntry | undefined {
 	return SYNTAX_LOOKUP.get(token.trim().toLowerCase());
+}
+
+const HOVER_SPECIAL_TOKEN_PATTERNS: readonly RegExp[] = [
+	/\bin\/out\b/gi,
+	/\belse\s+if\b/gi,
+	/\bdepend\s+on(?=\s|\()/gi,
+	/<-|←|->|→|!=|<>|==/g,
+];
+
+const CONTROL_AND_SWITCH_HOVER_KEYWORDS = new Set([
+	'if',
+	'then',
+	'else',
+	'else if',
+	'elseif',
+	'endif',
+	'depend on',
+	'otherwise',
+	'default',
+	'endcase',
+	'end',
+	'for',
+	'to',
+	'do',
+	'endfor',
+	'while',
+	'endwhile',
+	'repeat',
+	'until',
+]);
+
+/** Masks comments (`//`, `{...}`, `/*...*\/`) and string/char literals with spaces while preserving coordinates; also returns comment-only stripped lines so literal headers like `depend on "A"` keep their expression context */
+function maskDocumentForHover(documentText: string): {
+	maskedLines: string[];
+	commentStrippedLines: string[];
+} {
+	const rawLines = documentText.split(/\r?\n/);
+	const maskedLines: string[] = [];
+	const commentStrippedLines: string[] = [];
+	let blockComment: '{' | '/*' | null = null;
+
+	for (const line of rawLines) {
+		const out = line.split('');
+		const noComment = line.split('');
+		let quote: '"' | "'" | null = null;
+		for (let i = 0; i < out.length; i++) {
+			const ch = out[i];
+			const next = out[i + 1];
+			if (blockComment === '{') {
+				out[i] = ' ';
+				noComment[i] = ' ';
+				if (ch === '}') {
+					blockComment = null;
+				}
+				continue;
+			}
+			if (blockComment === '/*') {
+				out[i] = ' ';
+				noComment[i] = ' ';
+				if (ch === '*' && next === '/') {
+					out[i + 1] = ' ';
+					noComment[i + 1] = ' ';
+					i++;
+					blockComment = null;
+				}
+				continue;
+			}
+			if (quote) {
+				out[i] = ' ';
+				if (ch === '\\' && i + 1 < out.length) {
+					out[i + 1] = ' ';
+					i++;
+					continue;
+				}
+				if (ch === quote) {
+					quote = null;
+				}
+				continue;
+			}
+			if (ch === '/' && next === '/') {
+				for (let j = i; j < out.length; j++) {
+					out[j] = ' ';
+					noComment[j] = ' ';
+				}
+				break;
+			}
+			if (ch === '{') {
+				out[i] = ' ';
+				noComment[i] = ' ';
+				blockComment = '{';
+				continue;
+			}
+			if (ch === '/' && next === '*') {
+				out[i] = ' ';
+				out[i + 1] = ' ';
+				noComment[i] = ' ';
+				noComment[i + 1] = ' ';
+				i++;
+				blockComment = '/*';
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				out[i] = ' ';
+				quote = ch;
+				continue;
+			}
+		}
+		maskedLines.push(out.join(''));
+		commentStrippedLines.push(noComment.join(''));
+	}
+	return { maskedLines, commentStrippedLines };
+}
+
+/**
+ * Document-aware hover token resolver (O2-43):
+ * - Suppresses hover inside comments (`//`, `{...}`, `/*...*\/`) and string/char literals.
+ * - Suppresses control-flow/switch hover on variable/field/type/const declarations in `kamus`/`struct`
+ *   (e.g. `default : Ukuran`, `otherwise : Ukuran`, `end : integer`, `type End < ... >`).
+ * - Resolves composite tokens (`depend on`, `else if`, `in/out`) and context-guarded `end`/`otherwise`/`default`.
+ */
+export function extractHoverTokenAtPosition(
+	documentText: string,
+	line: number,
+	character: number,
+	assumeAlgoritmaContext = false
+): { token: string; startCol: number; endCol: number } | undefined {
+	const { maskedLines, commentStrippedLines } = maskDocumentForHover(documentText);
+	if (line < 0 || line >= maskedLines.length) {
+		return undefined;
+	}
+
+	// Determine section (`top` / `kamus` / `algoritma`), `inStruct`, and active `depend on` depth at `line`
+	let section: 'top' | 'kamus' | 'algoritma' = assumeAlgoritmaContext ? 'algoritma' : 'top';
+	let inStruct = false;
+	let dependDepth = assumeAlgoritmaContext ? 1 : 0;
+
+	for (let i = 0; i < line; i++) {
+		const t = maskedLines[i].trim();
+		const tWithLit = commentStrippedLines[i].trim();
+		if (!tWithLit) {
+			continue;
+		}
+		if (inStruct) {
+			if (t.includes('>')) {
+				inStruct = false;
+			} else if (
+				/^(?:program|procedure|function|kamus|algoritma|endprogram|endprocedure|endfunction)\b/i.test(
+					t
+				)
+			) {
+				inStruct = false;
+			} else {
+				continue;
+			}
+		}
+		if (/^type\s+[A-Za-z_]\w*\s*:?\s*</i.test(t)) {
+			if (!t.includes('>')) {
+				inStruct = true;
+			}
+			continue;
+		}
+		if (/^kamus\b/i.test(t)) {
+			section = 'kamus';
+			continue;
+		}
+		if (/^algoritma\b/i.test(t)) {
+			section = 'algoritma';
+			dependDepth = 0;
+			continue;
+		}
+		if (/^(?:endprogram|endprocedure|endfunction)\b/i.test(t)) {
+			section = 'top';
+			dependDepth = 0;
+			continue;
+		}
+		if (section === 'algoritma') {
+			const depHeader = /^(\s*depend\s+on(?:\s+|(?=\()))(.*)$/i.exec(commentStrippedLines[i]);
+			if (depHeader) {
+				const restLit = depHeader[2];
+				const restMasked = maskedLines[i].slice(depHeader[1].length);
+				if (restLit.trim()) {
+					const inlineEnd =
+						restMasked.includes(':') ||
+						(() => {
+							const em = /(?:^|\s)(end|endcase)\s*$/i.exec(restMasked);
+							if (!em) {
+								return false;
+							}
+							const before = restLit.slice(0, em.index).trimEnd();
+							return (
+								before.length > 0 &&
+								!/[+\-*/%&|^<>=!.,([\s]$/.test(before) &&
+								!/\b(?:div|mod|and|or|not)$/i.test(before)
+							);
+						})();
+					if (!inlineEnd) {
+						dependDepth++;
+					}
+				}
+			} else if (/^(?:end|endcase)$/i.test(t) && dependDepth > 0) {
+				dependDepth--;
+			}
+		}
+	}
+
+	const maskedLine = maskedLines[line];
+	const commentStrippedLine = commentStrippedLines[line];
+	if (character < 0 || character > maskedLine.length) {
+		return undefined;
+	}
+
+	// Detect declared identifier positions on declaration lines (variable/field/type/const/subprogram names)
+	const lineTrimmed = maskedLine.trim();
+	const isKamusOrStructDecl = section === 'kamus' || inStruct;
+	const firstColonIdx = (() => {
+		let p = 0;
+		let b = 0;
+		for (let i = 0; i < maskedLine.length; i++) {
+			const c = maskedLine[i];
+			if (c === '(') {
+				p++;
+			} else if (c === ')') {
+				p = Math.max(0, p - 1);
+			} else if (c === '[') {
+				b++;
+			} else if (c === ']') {
+				b = Math.max(0, b - 1);
+			} else if (p === 0 && b === 0 && c === ':' && maskedLine[i + 1] !== '=') {
+				return i;
+			}
+		}
+		return -1;
+	})();
+
+	const declNameMatch =
+		/^\s*(?:program|procedure|function|type|constant|const)\s+([A-Za-z_]\w*)\b/i.exec(maskedLine);
+	const isOnDeclaredHeaderName = (start: number, end: number): boolean => {
+		if (!declNameMatch) {
+			return false;
+		}
+		const nameStart = maskedLine.indexOf(declNameMatch[1], declNameMatch.index + declNameMatch[0].length - declNameMatch[1].length);
+		return start >= nameStart && end <= nameStart + declNameMatch[1].length;
+	};
+
+	const isOnKamusVarName = (start: number): boolean => {
+		if (!isKamusOrStructDecl || firstColonIdx === -1) {
+			return false;
+		}
+		if (/^(?:procedure|function|type|constant|const)\b/i.test(lineTrimmed)) {
+			return false;
+		}
+		return start < firstColonIdx;
+	};
+
+	const checkAllowed = (
+		token: string,
+		startCol: number,
+		endCol: number
+	): { token: string; startCol: number; endCol: number } | undefined => {
+		const lower = token.toLowerCase();
+		// Never show keyword hover on struct field names after `.` (e.g. `data.end`, `data.default`, `data.to`)
+		if (startCol > 0 && maskedLine[startCol - 1] === '.') {
+			return undefined;
+		}
+		if (isOnDeclaredHeaderName(startCol, endCol)) {
+			return undefined;
+		}
+		if (isOnKamusVarName(startCol)) {
+			return undefined;
+		}
+		if (isKamusOrStructDecl && CONTROL_AND_SWITCH_HOVER_KEYWORDS.has(lower)) {
+			return undefined;
+		}
+		const isLeadingToken = maskedLine.slice(0, startCol).trim() === '';
+		if (lower === 'depend on') {
+			if (
+				section !== 'algoritma' ||
+				!isLeadingToken ||
+				!/^\s*depend\s+on(?:\s+|(?=\())\S/i.test(commentStrippedLine)
+			) {
+				return undefined;
+			}
+		} else if (lower === 'end') {
+			if (section !== 'algoritma' || dependDepth <= 0 || !/^\s*end\s*$/i.test(maskedLine)) {
+				return undefined;
+			}
+		} else if (lower === 'endcase') {
+			if (section !== 'algoritma' || !/^\s*endcase\s*$/i.test(maskedLine)) {
+				return undefined;
+			}
+		} else if (lower === 'otherwise' || lower === 'default') {
+			if (
+				section !== 'algoritma' ||
+				dependDepth <= 0 ||
+				!isLeadingToken ||
+				!/^\s*(?:otherwise|default)\s*:(?!\s*(?:integer|real|char|string|boolean|array)\b)/i.test(
+					maskedLine
+				)
+			) {
+				return undefined;
+			}
+		}
+		return { token, startCol, endCol };
+	};
+
+	for (const pattern of HOVER_SPECIAL_TOKEN_PATTERNS) {
+		pattern.lastIndex = 0;
+		let match: RegExpExecArray | null;
+		while ((match = pattern.exec(maskedLine)) !== null) {
+			const start = match.index;
+			const end = start + match[0].length;
+			if (character >= start && character <= end) {
+				const normalized = match[0].replace(/\s+/g, ' ');
+				return checkAllowed(normalized, start, end);
+			}
+		}
+	}
+
+	const wordRe = /[A-Za-z_]\w*/g;
+	let wordMatch: RegExpExecArray | null;
+	while ((wordMatch = wordRe.exec(maskedLine)) !== null) {
+		const start = wordMatch.index;
+		const end = start + wordMatch[0].length;
+		if (character < start || character > end) {
+			continue;
+		}
+		return checkAllowed(wordMatch[0], start, end);
+	}
+
+	return undefined;
+}
+
+/**
+ * Single-line hover token resolver (delegates to `extractHoverTokenAtPosition` with single-line context).
+ */
+export function extractHoverTokenFromLine(
+	lineText: string,
+	character: number
+): { token: string; startCol: number; endCol: number } | undefined {
+	return extractHoverTokenAtPosition(lineText, 0, character, true);
+}
+
+/**
+ * Determines whether a keyword completion entry is already covered by a loaded snippet prefix
+ * (preventing duplicate completion items when Orang 1 defines snippets such as `depend`/`dependon`).
+ */
+export function isKeywordManagedBySnippets(
+	keyword: string,
+	staticManaged: ReadonlySet<string>,
+	loadedSnippetPrefixes: ReadonlySet<string>
+): boolean {
+	const lower = keyword.toLowerCase();
+	if (staticManaged.has(lower) || loadedSnippetPrefixes.has(lower)) {
+		return true;
+	}
+	if (lower === 'depend on') {
+		return loadedSnippetPrefixes.has('depend') || loadedSnippetPrefixes.has('dependon');
+	}
+	return false;
 }

@@ -1548,6 +1548,61 @@ function findLastTopLevelDot(expr: string): number {
 }
 
 /**
+ * Splits a `depend on` case line into its label before the first top-level `:` (not `:=`)
+ * and optional inline statement after `:`, preserving string/char literals and nested `()`/`[]`.
+ */
+function splitDependCaseLine(
+	codeLine: string
+): { labelPart: string; inlineStmt: string } | undefined {
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	let quote: '"' | "'" | null = null;
+
+	for (let i = 0; i < codeLine.length; i++) {
+		const ch = codeLine[i];
+		if (quote) {
+			if (ch === '\\' && i + 1 < codeLine.length) {
+				i++;
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			continue;
+		}
+		if (ch === '(') {
+			parenDepth++;
+			continue;
+		}
+		if (ch === ')') {
+			parenDepth = Math.max(0, parenDepth - 1);
+			continue;
+		}
+		if (ch === '[') {
+			bracketDepth++;
+			continue;
+		}
+		if (ch === ']') {
+			bracketDepth = Math.max(0, bracketDepth - 1);
+			continue;
+		}
+		if (parenDepth === 0 && bracketDepth === 0 && ch === ':' && codeLine[i + 1] !== '=') {
+			const labelPart = codeLine.slice(0, i).trim();
+			const inlineStmt = codeLine.slice(i + 1).trim();
+			if (!labelPart) {
+				return undefined;
+			}
+			return { labelPart, inlineStmt };
+		}
+	}
+	return undefined;
+}
+
+/**
  * Converts a Tel-U algorithmic pseudocode document into a Go (`.go`) skeleton.
  * Unrecognized free-text lines are automatically wrapped as `// TODO: ...`.
  */
@@ -1579,6 +1634,8 @@ export function convertPseudocodeToGo(source: string): string {
 	let inStruct = false;
 	let inBlockComment: BlockCommentKind | null = null;
 	let indentLevel = 0;
+	let controlStack: Array<'if' | 'while' | 'for' | 'repeat' | 'depend'> = [];
+	let dependStack: Array<{ switchIndent: number; exprType?: string; inCase: boolean }> = [];
 	let repeatFlagStack: string[] = [];
 	const allocateRepeatFlag = (): string => {
 		let idx = 0;
@@ -3015,6 +3072,8 @@ export function convertPseudocodeToGo(source: string): string {
 			inSubprogram = false;
 			inKamus = false;
 			inAlgoritma = false;
+			controlStack = [];
+			dependStack = [];
 			repeatFlagStack = [];
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = undefined;
@@ -3034,6 +3093,8 @@ export function convertPseudocodeToGo(source: string): string {
 			inProgram = false;
 			inKamus = false;
 			inAlgoritma = false;
+			controlStack = [];
+			dependStack = [];
 			repeatFlagStack = [];
 			const params = parseSubprogramParams(procMatch[2] ?? '', true, identRenameMap, globalConstIntValues);
 			activePointerParams = new Set<string>();
@@ -3067,6 +3128,8 @@ export function convertPseudocodeToGo(source: string): string {
 			inProgram = false;
 			inKamus = false;
 			inAlgoritma = false;
+			controlStack = [];
+			dependStack = [];
 			repeatFlagStack = [];
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = funcMatch[3].trim();
@@ -3098,6 +3161,8 @@ export function convertPseudocodeToGo(source: string): string {
 			inProgram = false;
 			inKamus = false;
 			inAlgoritma = false;
+			controlStack = [];
+			dependStack = [];
 			repeatFlagStack = [];
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = undefined;
@@ -3151,6 +3216,8 @@ export function convertPseudocodeToGo(source: string): string {
 			inSubprogram = false;
 			inKamus = false;
 			inAlgoritma = false;
+			controlStack = [];
+			dependStack = [];
 			repeatFlagStack = [];
 			activePointerParams = new Set<string>();
 			currentFunctionReturnType = undefined;
@@ -3191,6 +3258,58 @@ export function convertPseudocodeToGo(source: string): string {
 
 		// Statements inside `algoritma`
 		if (inAlgoritma) {
+			// `depend on <expr>` or `depend on(<expr>)` -> Go `switch <expr> {` (without break/continue)
+			const dependMatch = /^depend\s+on(?:\s+|(?=\())(.+)$/i.exec(trimmed);
+			if (dependMatch) {
+				const rawSwitchExpr = stripOuterParens(dependMatch[1].trim());
+				const exprType = resolveExprRawTeluType(rawSwitchExpr);
+				const goSwitchExpr = convertTypedExpressionToGo(rawSwitchExpr);
+				emitLine(`${indent()}switch ${goSwitchExpr} {`);
+				attachTrailingComment();
+				dependStack.push({ switchIndent: indentLevel, exprType, inCase: false });
+				controlStack.push('depend');
+				indentLevel++;
+				continue;
+			}
+
+			// Closer (`end` / `endcase`) or case branch (`v1, v2 : [stmt]`, `otherwise : [stmt]`, `default : [stmt]`) inside active `depend on`
+			if (controlStack[controlStack.length - 1] === 'depend' && dependStack.length > 0) {
+				if (/^(?:end|endcase)$/i.test(trimmed)) {
+					controlStack.pop();
+					const frame = dependStack.pop()!;
+					indentLevel = frame.switchIndent;
+					emitLine(`${indent()}}`);
+					attachTrailingComment();
+					continue;
+				}
+
+				const isNestedControlHeader =
+					/^(?:if|else\s+if|elseif|else|endif|while|endwhile|for|endfor|repeat|until)\b/i.test(
+						trimmed
+					);
+				if (!isNestedControlHeader) {
+					const caseParts = splitDependCaseLine(trimmed);
+					if (caseParts) {
+						const frame = dependStack[dependStack.length - 1];
+						frame.inCase = true;
+						indentLevel = frame.switchIndent;
+						if (/^(?:otherwise|default)$/i.test(caseParts.labelPart)) {
+							emitLine(`${indent()}default:`);
+						} else {
+							const rawVals = splitTopLevelArgs(caseParts.labelPart);
+							const goVals = rawVals.map((v) => convertTypedExpressionToGo(v, frame.exprType));
+							emitLine(`${indent()}case ${goVals.join(', ')}:`);
+						}
+						attachTrailingComment();
+						indentLevel = frame.switchIndent + 1;
+						if (caseParts.inlineStmt) {
+							emitSimpleStatement(caseParts.inlineStmt);
+						}
+						continue;
+					}
+				}
+			}
+
 			// `else if <cond> then` or `elseif <cond> then`
 			const elseIfMatch = /^(?:else\s+if|elseif)\s+(.+?)\s+then$/i.exec(trimmed);
 			if (elseIfMatch) {
@@ -3217,6 +3336,7 @@ export function convertPseudocodeToGo(source: string): string {
 				const cond = convertTypedExpressionToGo(ifMatch[1]);
 				emitLine(`${indent()}if ${cond} {`);
 				attachTrailingComment();
+				controlStack.push('if');
 				indentLevel++;
 				continue;
 			}
@@ -3227,6 +3347,7 @@ export function convertPseudocodeToGo(source: string): string {
 				const cond = convertTypedExpressionToGo(whileMatch[1]);
 				emitLine(`${indent()}for ${cond} {`);
 				attachTrailingComment();
+				controlStack.push('while');
 				indentLevel++;
 				continue;
 			}
@@ -3248,6 +3369,7 @@ export function convertPseudocodeToGo(source: string): string {
 					emitLine(`${indent()}for ${loopVar} = ${startExpr}; ${loopVar} <= ${endExpr}; ${loopVar}++ {`);
 				}
 				attachTrailingComment();
+				controlStack.push('for');
 				indentLevel++;
 				continue;
 			}
@@ -3257,6 +3379,7 @@ export function convertPseudocodeToGo(source: string): string {
 				const flagName = allocateRepeatFlag();
 				emitLine(`${indent()}for ${flagName} := false; !${flagName}; {`);
 				attachTrailingComment();
+				controlStack.push('repeat');
 				indentLevel++;
 				continue;
 			}
@@ -3264,6 +3387,9 @@ export function convertPseudocodeToGo(source: string): string {
 			// `until <cond>`
 			const untilMatch = /^until\s+(.+)$/i.exec(trimmed);
 			if (untilMatch) {
+				if (controlStack[controlStack.length - 1] === 'repeat') {
+					controlStack.pop();
+				}
 				const flagName = repeatFlagStack.pop();
 				if (!flagName) {
 					emitLine(`${indent()}// TODO: ${trimmed}`);
@@ -3282,6 +3408,15 @@ export function convertPseudocodeToGo(source: string): string {
 
 			// `endif` / `endwhile` / `endfor`
 			if (/^(endif|endwhile|endfor)$/i.test(trimmed)) {
+				const expectedKind =
+					trimmed.toLowerCase() === 'endif'
+						? 'if'
+						: trimmed.toLowerCase() === 'endwhile'
+							? 'while'
+							: 'for';
+				if (controlStack[controlStack.length - 1] === expectedKind) {
+					controlStack.pop();
+				}
 				indentLevel = Math.max(1, indentLevel - 1);
 				emitLine(`${indent()}}`);
 				attachTrailingComment();

@@ -85,6 +85,26 @@
     ],
     "description": "Kerangka dasar kosong cabang else if ... then."
   },
+  "Percabangan Depend On": {
+    "prefix": ["depend", "dependon"],
+    "body": [
+      "depend on ($1)",
+      "\t$2 : $3",
+      "\totherwise : $0",
+      "end"
+    ],
+    "description": "Kerangka dasar kosong percabangan depend on ... otherwise ... end (Modul 11)."
+  },
+  "Percabangan Depend On (endcase)": {
+    "prefix": ["dependcase", "switch"],
+    "body": [
+      "depend on ($1)",
+      "\t$2 : $3",
+      "\tdefault : $0",
+      "endcase"
+    ],
+    "description": "Kerangka dasar kosong percabangan depend on ... default ... endcase (Modul 1.4)."
+  },
   "Perulangan For": {
     "prefix": ["for"],
     "body": [
