@@ -2,20 +2,32 @@
 
 Tulis notasi algoritmik Telkom University di berkas `.alg`. Saat latihan, VS Code dapat menandai kesalahan, melengkapi kode, dan membuat kerangka program Go. Untuk mengerjakan soal tanpa bantuan otomatis saat mengetik, gunakan mode **Exam**.
 
-## Pasang dari VSIX
+Ini proyek mahasiswa, bukan produk resmi Telkom University.
 
-Gunakan VS Code versi 1.85.0 atau lebih baru. Untuk menulis pseudocode dan membuat kode Go, cukup pasang ekstensi ini. Untuk menjalankan kode hasil konversi, pasang [Go](https://go.dev/doc/install) juga.
+## Pasang
 
-1. Siapkan berkas `telu-pseudocode-go-1.1.0.vsix` dari tim atau buat sendiri dengan [langkah pengemasan](#pengembangan-dan-pengemasan).
-2. Di VS Code, buka **Extensions**, klik menu **...**, lalu pilih **Install from VSIX...**.
-3. Pilih berkas VSIX. Jika VS Code meminta, klik **Reload**.
-4. Buat dan simpan `latihan.alg`. Pastikan bahasa di bilah status menunjukkan **Tel-U Pseudocode**.
+Butuh VS Code 1.85.0 atau lebih baru.
 
-Jika perintah `code` tersedia di terminal, jalankan perintah ini dari folder tempat VSIX disimpan.
+1. Buka tab **Extensions** (`Ctrl+Shift+X`).
+2. Cari `Tel-U Pseudocode`.
+3. Pilih **Tel-U Pseudocode (Go Edition)**, lalu klik **Install**.
 
-```sh
-code --install-extension telu-pseudocode-go-1.1.0.vsix
-```
+Untuk menulis pseudocode dan membuat kode Go, cukup pasang ekstensi ini. Untuk menjalankan kode Go hasil konversi, pasang juga [Go](https://go.dev/doc/install).
+
+Tanpa koneksi ke Marketplace, pasang dari berkas `telu-pseudocode-go-1.1.0.vsix`: buka **Extensions**, klik menu **...**, lalu pilih **Install from VSIX...**.
+
+## Cara pakai
+
+1. Buka sebuah folder (**File → Open Folder**).
+2. Buat berkas baru berakhiran `.alg`, misalnya `latihan.alg`. Bilah status harus menunjukkan **Tel-U Pseudocode**.
+3. Di baris kosong, ketik `prog`, tekan **Ctrl+Space**, lalu pilih snippet untuk membuat kerangka program.
+4. Isi `kamus` dengan deklarasi variabel dan `algoritma` dengan langkah program.
+5. Simpan (`Ctrl+S`). Kesalahan ditandai garis bawah dan terdaftar di panel **Problems** (`Ctrl+Shift+M`).
+6. Arahkan kursor ke kata kunci untuk melihat penjelasannya.
+7. Klik **Convert to Go** di bilah status, atau tekan `Ctrl+Shift+P` lalu jalankan `Tel-U Pseudo: Convert to Go`.
+8. Saat ujian atau latihan mandiri, klik **Tel-U: Practice** di bilah status untuk berpindah ke mode **Exam**.
+
+Agar indentasi blok `depend on` rata otomatis saat menekan Enter, aktifkan pengaturan `editor.formatOnType`.
 
 ## Coba program pertama
 
@@ -84,6 +96,7 @@ Dalam mode Practice, ketik awalan seperti `prog` pada baris kosong, tekan **Ctrl
 | Prosedur dan fungsi | `proc`, `procedure`, `func`, `function` |
 | Percabangan | `if`, `ifelse`, `ifelseif`, `elif`, `elseif` |
 | Perulangan | `for`, `while`, `repeat` |
+| Percabangan `depend on` | `depend`, `dependon`, `dependcase`, `switch` |
 | Komentar spesifikasi | `isfs` |
 
 Di editor Markdown, beri label `alg`, `pseudo`, atau `telu-pseudo` pada blok kode agar sintaks pseudocode diberi warna.
@@ -95,6 +108,7 @@ Di editor Markdown, beri label `alg`, `pseudo`, atau `telu-pseudo` pada blok kod
 - Gunakan `/` untuk pembagian riil, `div` untuk pembagian bulat, `mod` untuk sisa pembagian, dan `^` untuk pangkat.
 - Gunakan `not` untuk membalik kondisi dan `!=` untuk memeriksa dua nilai yang berbeda.
 - Tutup percabangan dan perulangan dengan `endif`, `endwhile`, `endfor`, atau `until` diikuti kondisi.
+- Percabangan banyak pilihan memakai `depend on`, ditutup dengan `end` atau `endcase`. Cabang sisanya ditulis `otherwise` atau `default`.
 - Gunakan `//` untuk komentar satu baris atau `{ ... }` untuk komentar blok.
 
 | Notasi Tel-U | Padanan Go |
